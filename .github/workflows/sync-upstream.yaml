@@ -18,7 +18,7 @@ env:
   # CI, Windows/arm64 builds, their docker and release pipelines) is deleted
   # on every sync, so an upstream workflow can never start running here
   # unnoticed. Extended regex, anchored to .github/workflows/<name>.
-  KEEP_WORKFLOWS: 'build-image\.yaml|sync-upstream\.yaml'
+  KEEP_WORKFLOWS: 'build-image\.yaml|sync-upstream\.yaml|release-after-sync\.yaml'
 
 jobs:
   sync:
@@ -59,13 +59,14 @@ jobs:
         run: |
           set -euo pipefail
           git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
-          git fetch upstream "refs/tags/${UPSTREAM_TAG}:refs/tags/${UPSTREAM_TAG}"
+          # Own namespace: our fork releases reuse the upstream tag names.
+          git fetch --no-tags upstream "refs/tags/${UPSTREAM_TAG}:refs/upstream-tags/${UPSTREAM_TAG}"
 
           # Nothing to do if the default branch already contains this release.
           # `--is-ancestor` exits 1 for "no" but 128 for a bad revision, so the
           # two cases are told apart instead of both meaning "not up to date".
           ANCESTOR_RC=0
-          git merge-base --is-ancestor "refs/tags/${UPSTREAM_TAG}" "origin/${TARGET_BRANCH}" || ANCESTOR_RC=$?
+          git merge-base --is-ancestor "refs/upstream-tags/${UPSTREAM_TAG}" "origin/${TARGET_BRANCH}" || ANCESTOR_RC=$?
           if [ "${ANCESTOR_RC}" -eq 0 ]; then
             echo "up_to_date=true" >> "$GITHUB_OUTPUT"
             echo "Default branch already contains ${UPSTREAM_TAG}."
@@ -78,7 +79,7 @@ jobs:
           git checkout -B "${SYNC_BRANCH}" "origin/${TARGET_BRANCH}"
 
           MERGE_RC=0
-          git merge --no-edit "refs/tags/${UPSTREAM_TAG}" || MERGE_RC=$?
+          git merge --no-edit "refs/upstream-tags/${UPSTREAM_TAG}" || MERGE_RC=$?
           if [ "${MERGE_RC}" -ne 0 ] && [ -z "$(git ls-files --unmerged)" ]; then
             # Merge failed for a reason other than conflicts (bad ref, dirty
             # tree, ...). Fail loudly rather than push a bogus branch.
@@ -149,7 +150,7 @@ jobs:
           {
             printf '%s\n' "Merges upstream release ${UPSTREAM_TAG} (${UPSTREAM_REPO}) into ${TARGET_BRANCH}."
             printf '%s\n' ""
-            printf '%s\n' "Workflows upstream ships are deleted by the sync job; this fork runs only \`build-image.yaml\` and \`sync-upstream.yaml\`."
+            printf '%s\n' "Workflows upstream ships are deleted by the sync job; this fork runs only \`build-image.yaml\`, \`sync-upstream.yaml\` and \`release-after-sync.yaml\`."
             printf '%s\n' ""
             if [ "${CONFLICTS}" = "true" ]; then
               printf '%s\n' "**This branch contains conflict markers and does NOT build.** Resolve it locally:"
@@ -169,7 +170,7 @@ jobs:
               printf '%s\n' "Keep this fork's custom changes intact while taking the upstream changes."
             else
               printf '%s\n' "No conflicts. Review the upstream changes, then merge."
-              printf '%s\n' "After merge, publish a new Release to build the image."
+              printf '%s\n' "After merge, the release ${UPSTREAM_TAG} and its image are created automatically."
             fi
           } > pr-body.md
 

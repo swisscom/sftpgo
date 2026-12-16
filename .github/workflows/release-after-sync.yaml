@@ -1,0 +1,37 @@
+---
+name: Release after upstream sync
+on:  # yamllint disable-line rule:truthy
+  pull_request:
+    types: [closed]
+    branches: [main]
+jobs:
+  release:
+    if: github.event.pull_request.merged && startsWith(github.event.pull_request.head.ref, 'upstream-sync/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Create release on the merge commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Via env, not inline: the branch name comes from an upstream tag.
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -euo pipefail
+          TAG="${HEAD_REF#upstream-sync/}"
+          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::unexpected branch name ${HEAD_REF}"
+            exit 1
+          fi
+          # Stop if the tag exists, so a release always points to our main.
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" > /dev/null 2>&1; then
+            echo "::error::tag ${TAG} already exists"
+            exit 1
+          fi
+          gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+            --target "${MERGE_SHA}" --title "${TAG}" \
+            --notes "Upstream ${TAG} plus our changes on main."
+          # GITHUB_TOKEN may start workflow_dispatch runs; building on the tag pins the exact commit.
+          gh workflow run build-image.yaml --repo "${GITHUB_REPOSITORY}" --ref "${TAG}"
