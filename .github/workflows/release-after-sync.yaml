@@ -25,7 +25,7 @@ jobs:
             echo "::error::unexpected branch name ${HEAD_REF}"
             exit 1
           fi
-          # Old fork tags point at upstream commits without our changes: never reuse one.
+          # Stop if the tag exists, so a release always points to our main.
           if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" > /dev/null 2>&1; then
             echo "::error::tag ${TAG} already exists"
             exit 1
