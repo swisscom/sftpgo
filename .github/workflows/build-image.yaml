@@ -6,12 +6,8 @@ on:  # yamllint disable-line rule:truthy
       - main
     tags:
       - v*
-  # Tags created with GITHUB_TOKEN don't start other workflows, so listen for the release run instead.
-  workflow_run:
-    workflows: ["Release after upstream sync"]
-    types: [completed]
-    # Matches the head branch of the triggering PR, not main.
-    branches: ["upstream-sync/**"]
+  # Started on the tag by release-after-sync: GITHUB_TOKEN tag pushes don't trigger workflows.
+  workflow_dispatch:
   pull_request:
 env:
   IMAGE_NAME: sftpgo
@@ -19,7 +15,6 @@ env:
 jobs:
   push:
     runs-on: ubuntu-latest
-    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name != 'workflow_run' }}
     permissions:
       packages: write
       contents: read
@@ -60,7 +55,7 @@ jobs:
             type=sha,enable=true
             # (for tagged commits only) the exact git tag verbatim, e.g. v2.7.0
             type=ref,event=tag
-            # (for tagged commits only) the git tag verbatim, also when started by the release run
+            # (for tagged commits only) the git tag verbatim, also when started by release-after-sync
             type=semver,pattern={{raw}},enable=${{ steps.tag_info.outputs.latest_tag != 'no-tag' }},value=${{ steps.tag_info.outputs.latest_tag }}
             # (for tagged commits only) semver-normalized form, e.g. 2.7.0
             type=semver,pattern={{version}},enable=${{ steps.tag_info.outputs.latest_tag != 'no-tag' }},value=${{ steps.tag_info.outputs.latest_tag }}

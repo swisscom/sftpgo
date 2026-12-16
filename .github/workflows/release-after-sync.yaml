@@ -10,6 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
     steps:
       - name: Create release on the merge commit
         env:
@@ -32,3 +33,5 @@ jobs:
           gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" \
             --target "${MERGE_SHA}" --title "${TAG}" \
             --notes "Upstream ${TAG} plus our changes on main."
+          # GITHUB_TOKEN may start workflow_dispatch runs; building on the tag pins the exact commit.
+          gh workflow run build-image.yaml --repo "${GITHUB_REPOSITORY}" --ref "${TAG}"
