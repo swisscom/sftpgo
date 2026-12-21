@@ -1,4 +1,8 @@
+<<<<<<< HEAD
 FROM golang:1.26-alpine3.22 AS builder
+=======
+FROM golang:1.27-alpine3.24 AS builder
+>>>>>>> refs/upstream-tags/v2.8.0
 
 ENV GOFLAGS="-mod=readonly"
 
@@ -25,7 +29,11 @@ RUN set -xe && \
     export COMMIT_SHA=${COMMIT_SHA:-$(git describe --always --abbrev=8 --dirty)} && \
     go build $(if [ -n "${FEATURES}" ]; then echo "-tags ${FEATURES}"; fi) -trimpath -ldflags "-s -w -X github.com/drakkan/sftpgo/v2/internal/version.commit=${COMMIT_SHA} -X github.com/drakkan/sftpgo/v2/internal/version.date=`date -u +%FT%TZ`" -v -o sftpgo
 
+<<<<<<< HEAD
 FROM alpine:3.22
+=======
+FROM alpine:3.24
+>>>>>>> refs/upstream-tags/v2.8.0
 
 # Set to "true" to install jq
 ARG INSTALL_OPTIONAL_PACKAGES=false

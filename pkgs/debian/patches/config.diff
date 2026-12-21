@@ -11,7 +11,11 @@ Index: sftpgo/sftpgo.json
      "ca_endpoint": "https://acme-v02.api.letsencrypt.org/directory",
      "renew_days": 30,
      "http01_challenge": {
+<<<<<<< HEAD
 @@ -201,7 +201,7 @@
+=======
+@@ -200,7 +200,7 @@
+>>>>>>> refs/upstream-tags/v2.8.0
    },
    "data_provider": {
      "driver": "sqlite",
@@ -20,7 +24,11 @@ Index: sftpgo/sftpgo.json
      "host": "",
      "port": 0,
      "username": "",
+<<<<<<< HEAD
 @@ -217,7 +217,7 @@
+=======
+@@ -216,7 +216,7 @@
+>>>>>>> refs/upstream-tags/v2.8.0
      "track_quota": 2,
      "delayed_quota_update": 0,
      "pool_size": 0,
@@ -29,7 +37,11 @@ Index: sftpgo/sftpgo.json
      "actions": {
        "execute_on": [],
        "execute_for": [],
+<<<<<<< HEAD
 @@ -259,7 +259,7 @@
+=======
+@@ -258,7 +258,7 @@
+>>>>>>> refs/upstream-tags/v2.8.0
        "port": 0,
        "proto": "http"
      },

@@ -15,6 +15,7 @@
 package common
 
 import (
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -25,15 +26,18 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/alexedwards/argon2id"
 	"github.com/pires/go-proxyproto"
+	"github.com/pkg/sftp"
 	"github.com/sftpgo/sdk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/crypto/ssh"
 
 	"github.com/drakkan/sftpgo/v2/internal/dataprovider"
 	"github.com/drakkan/sftpgo/v2/internal/kms"
@@ -99,6 +103,446 @@ func (c *customNetConn) Close() error {
 	Connections.RemoveSSHConnection(c.id)
 	c.isClosed = true
 	return c.Conn.Close()
+}
+
+func TestCloseConnectionClosesSSHConnection(t *testing.T) {
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username: "ssh_close_user",
+			Status:   1,
+		},
+	}
+	addSSHConn := func(id string) *customNetConn {
+		conn, _ := net.Pipe()
+		netConn := &customNetConn{Conn: conn, id: id}
+		Connections.AddSSHConnection(NewSSHConnection(id, netConn, &dataprovider.User{}, "", ""))
+		return netConn
+	}
+	sshSFTP := addSSHConn("sshsftp")
+	sshExec := addSSHConn("sshexec")
+	sshOther := addSSHConn("sshother")
+
+	sftpConn := &fakeConnection{BaseConnection: NewBaseConnection("sshsftp_1", ProtocolSFTP, "", "", user)}
+	require.NoError(t, Connections.Add(sftpConn))
+	// SSH commands are created with a placeholder protocol, their ID has no protocol prefix
+	execConn := &fakeConnection{BaseConnection: NewBaseConnection("sshexec_2", "sshd_exec", "", "", user)}
+	execConn.SetProtocol(ProtocolSCP)
+	require.NoError(t, Connections.Add(execConn))
+	// an ID with the same shape on another protocol is not an SSH channel
+	ftpConn := &fakeConnection{BaseConnection: NewBaseConnection("sshother_1", ProtocolFTP, "", "", user)}
+	require.NoError(t, Connections.Add(ftpConn))
+
+	assert.True(t, Connections.Close(sftpConn.GetID(), ""))
+	assert.True(t, sshSFTP.isClosed)
+	assert.True(t, Connections.Close(execConn.GetID(), ""))
+	assert.True(t, sshExec.isClosed)
+	assert.True(t, Connections.Close(ftpConn.GetID(), ""))
+	assert.False(t, sshOther.isClosed)
+
+	Connections.RLock()
+	assert.Len(t, Connections.sshConnections, 1)
+	Connections.RUnlock()
+	require.NoError(t, sshOther.Close())
+	assert.Len(t, Connections.GetStats(""), 0)
+}
+
+type closerFunc func() error
+
+func (f closerFunc) Close() error {
+	return f()
+}
+
+type blockingDisconnectConn struct {
+	*fakeConnection
+	transportClosed chan struct{}
+}
+
+func (c *blockingDisconnectConn) Disconnect() error {
+	<-c.transportClosed
+	return c.fakeConnection.Disconnect()
+}
+
+func TestCloseSessionBlockedChannel(t *testing.T) {
+	transportClosed := make(chan struct{})
+	sshConn := NewSSHConnection("sshblocked", closerFunc(func() error {
+		Connections.RemoveSSHConnection("sshblocked")
+		close(transportClosed)
+		return nil
+	}), &dataprovider.User{}, "", "")
+	Connections.AddSSHConnection(sshConn)
+	c := &blockingDisconnectConn{
+		fakeConnection: &fakeConnection{BaseConnection: NewBaseConnection("sshblocked_1", ProtocolSFTP, "", "",
+			dataprovider.User{BaseUser: sdk.BaseUser{Username: "blocked_user"}})},
+		transportClosed: transportClosed,
+	}
+	require.NoError(t, Connections.Add(c))
+	done := make(chan bool, 1)
+	go func() { done <- Connections.Close(c.GetID(), "") }()
+	select {
+	case closed := <-done:
+		assert.True(t, closed)
+	case <-time.After(2 * time.Second):
+		assert.Fail(t, "closing the session is blocked")
+	}
+	assert.Len(t, Connections.GetStats(""), 0)
+}
+
+func TestIdleChannelKeepsSSHConnection(t *testing.T) {
+	configCopy := Config
+	Config.IdleTimeout = 1
+	Config.idleTimeoutAsDuration = time.Minute
+	defer func() { Config = configCopy }()
+
+	pipeConn, _ := net.Pipe()
+	sshNetConn := &customNetConn{Conn: pipeConn, id: "sshtwochannels"}
+	sshConn := NewSSHConnection(sshNetConn.id, sshNetConn, &dataprovider.User{}, "", "")
+	sshConn.lastActivity.Store(time.Now().Add(-time.Hour).UnixNano())
+	Connections.AddSSHConnection(sshConn)
+	user := dataprovider.User{BaseUser: sdk.BaseUser{Username: "two_channels_user", Status: 1}}
+	idle := &fakeConnection{BaseConnection: NewBaseConnection("sshtwochannels_1", ProtocolSFTP, "", "", user)}
+	idle.lastActivity.Store(time.Now().Add(-time.Hour).UnixNano())
+	active := &fakeConnection{BaseConnection: NewBaseConnection("sshtwochannels_2", ProtocolSFTP, "", "", user)}
+	require.NoError(t, Connections.Add(idle))
+	require.NoError(t, Connections.Add(active))
+
+	Connections.checkIdles()
+	stats := Connections.GetStats("")
+	require.Len(t, stats, 1)
+	assert.Equal(t, active.GetID(), stats[0].ConnectionID)
+	assert.False(t, sshNetConn.isClosed)
+
+	Connections.Remove(active.GetID())
+	require.NoError(t, sshNetConn.Close())
+}
+
+func TestIdleSSHConnectionClosedBeforeChannels(t *testing.T) {
+	configCopy := Config
+	Config.IdleTimeout = 1
+	Config.idleTimeoutAsDuration = time.Minute
+	defer func() { Config = configCopy }()
+
+	// the channels close only after the transport is closed, as when the
+	// client stops reading
+	transportClosed := make(chan struct{})
+	sshConn := NewSSHConnection("sshstuck", closerFunc(func() error {
+		Connections.RemoveSSHConnection("sshstuck")
+		close(transportClosed)
+		return nil
+	}), &dataprovider.User{}, "", "")
+	sshConn.lastActivity.Store(time.Now().Add(-time.Hour).UnixNano())
+	Connections.AddSSHConnection(sshConn)
+	user := dataprovider.User{BaseUser: sdk.BaseUser{Username: "stuck_user", Status: 1}}
+	for _, id := range []string{"sshstuck_1", "sshstuck_2"} {
+		c := &blockingDisconnectConn{
+			fakeConnection:  &fakeConnection{BaseConnection: NewBaseConnection(id, ProtocolSFTP, "", "", user)},
+			transportClosed: transportClosed,
+		}
+		c.lastActivity.Store(time.Now().Add(-time.Hour).UnixNano())
+		require.NoError(t, Connections.Add(c))
+	}
+	done := make(chan struct{})
+	go func() {
+		Connections.checkIdles()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		assert.Fail(t, "the idle check is blocked")
+	}
+	assert.Len(t, Connections.GetStats(""), 0)
+	Connections.RLock()
+	assert.Len(t, Connections.sshConnections, 0)
+	Connections.RUnlock()
+}
+
+func TestCheckAccounts(t *testing.T) {
+	addUser := func(name string) dataprovider.User {
+		u := &dataprovider.User{
+			BaseUser: sdk.BaseUser{
+				Username:    name,
+				Password:    "pwd",
+				HomeDir:     filepath.Join(os.TempDir(), name),
+				Status:      1,
+				Permissions: map[string][]string{"/": {dataprovider.PermAny}},
+			},
+		}
+		require.NoError(t, dataprovider.AddUser(u, "", "", ""))
+		stored, err := dataprovider.UserExists(name, "")
+		require.NoError(t, err)
+		return stored
+	}
+	valid := addUser("acc_valid")
+	disabled := addUser("acc_disabled")
+	expired := addUser("acc_expired")
+	deleted := addUser("acc_deleted")
+	recreated := addUser("acc_recreated")
+	// the state changes after the login
+	u := disabled
+	u.Status = 0
+	require.NoError(t, dataprovider.UpdateUser(&u, "", "", ""))
+	u = expired
+	u.ExpirationDate = util.GetTimeAsMsSinceEpoch(time.Now().Add(-time.Hour))
+	require.NoError(t, dataprovider.UpdateUser(&u, "", "", ""))
+	require.NoError(t, dataprovider.DeleteUser(deleted.Username, "", "", ""))
+	require.NoError(t, dataprovider.DeleteUser(recreated.Username, "", "", ""))
+	time.Sleep(5 * time.Millisecond)
+	newRecreated := addUser(recreated.Username)
+	require.NotEqual(t, recreated.CreatedAt, newRecreated.CreatedAt)
+
+	addConn := func(id, protocol string, user dataprovider.User) {
+		require.NoError(t, Connections.Add(&fakeConnection{BaseConnection: NewBaseConnection(id, protocol, "", "", user)}))
+	}
+	addConn("acc_1", ProtocolFTP, valid)
+	addConn("acc_2", ProtocolWebDAV, valid)
+	addConn("acc_3", ProtocolFTP, expired)
+	addConn("acc_4", ProtocolHTTP, deleted)
+	addConn("acc_5", ProtocolFTP, recreated)
+	addConn("acc_6", ProtocolFTP, newRecreated)
+	addConn("acc_7", ProtocolFTP, dataprovider.User{})
+
+	pipeConn, _ := net.Pipe()
+	sshNetConn := &customNetConn{Conn: pipeConn, id: "accssh"}
+	Connections.AddSSHConnection(NewSSHConnection(sshNetConn.id, sshNetConn, &dataprovider.User{}, "", ""))
+	addConn("accssh_1", ProtocolSFTP, disabled)
+	addConn("accssh_2", ProtocolSFTP, disabled)
+	require.Len(t, Connections.GetStats(""), 9)
+
+	Connections.checkAccounts()
+	var remaining []string
+	for _, stat := range Connections.GetStats("") {
+		remaining = append(remaining, stat.ConnectionID)
+	}
+	assert.ElementsMatch(t, []string{"FTP_acc_1", "DAV_acc_2", "FTP_acc_6", "FTP_acc_7"}, remaining)
+	assert.True(t, sshNetConn.isClosed)
+
+	for _, id := range remaining {
+		Connections.Remove(id)
+	}
+	for _, name := range []string{valid.Username, disabled.Username, expired.Username, recreated.Username} {
+		require.NoError(t, dataprovider.DeleteUser(name, "", "", ""))
+	}
+}
+
+func TestIdleSSHConnections(t *testing.T) {
+	user1 := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username: "idle_ssh_user1",
+			Status:   1,
+			Role:     "role1",
+		},
+	}
+	user2 := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username: "idle_ssh_user2",
+			Status:   1,
+			Role:     "role2",
+		},
+	}
+	addSSHConn := func(id string, user *dataprovider.User) *customNetConn {
+		conn, _ := net.Pipe()
+		netConn := &customNetConn{Conn: conn, id: id}
+		Connections.AddSSHConnection(NewSSHConnection(id, netConn, user, "SSH-2.0-client", "127.0.0.1:2222"))
+		return netConn
+	}
+	withChannel := addSSHConn("idlessh1", &user1)
+	idle1 := addSSHConn("idlessh2", &user1)
+	idle2 := addSSHConn("idlessh3", &user2)
+	anonymous := addSSHConn("idlessh4", &dataprovider.User{})
+	channel := &fakeConnection{BaseConnection: NewBaseConnection("idlessh1_1", ProtocolSFTP, "", "", user1)}
+	require.NoError(t, Connections.Add(channel))
+
+	getIDs := func(role string) []string {
+		var ids []string
+		for _, stat := range Connections.GetStats(role) {
+			ids = append(ids, stat.ConnectionID)
+		}
+		return ids
+	}
+	assert.ElementsMatch(t, []string{channel.GetID(), "idlessh2", "idlessh3"}, getIDs(""))
+	assert.ElementsMatch(t, []string{channel.GetID(), "idlessh2"}, getIDs(user1.Role))
+	for _, stat := range Connections.GetStats(user2.Role) {
+		assert.Equal(t, user2.Username, stat.Username)
+		assert.Equal(t, ProtocolSSH, stat.Protocol)
+		assert.Equal(t, "SSH-2.0-client", stat.ClientVersion)
+		assert.Equal(t, "127.0.0.1:2222", stat.RemoteAddress)
+		assert.Greater(t, stat.ConnectionTime, int64(0))
+		assert.Greater(t, stat.LastActivity, int64(0))
+		assert.Empty(t, stat.Transfers)
+	}
+	assert.False(t, Connections.Close("idlessh2", user2.Role))
+	assert.False(t, idle1.isClosed)
+	assert.True(t, Connections.Close("idlessh2", user1.Role))
+	assert.True(t, idle1.isClosed)
+	// a channel closed after the listing: its SSH connection is closed
+	assert.False(t, Connections.Close("SFTP_idlessh3_2", user1.Role))
+	assert.True(t, Connections.Close("SFTP_idlessh3_2", ""))
+	assert.True(t, idle2.isClosed)
+	assert.False(t, Connections.Close("SFTP_idlessh5_1", ""))
+	assert.False(t, Connections.Close("FTP_1", ""))
+
+	// an SSH connection listed without channels can open one before the close
+	assert.True(t, Connections.Close("idlessh1", user1.Role))
+	assert.True(t, withChannel.isClosed)
+	assert.False(t, anonymous.isClosed)
+	require.NoError(t, anonymous.Close())
+	Connections.Remove(channel.GetID())
+	assert.Len(t, Connections.GetStats(""), 0)
+	Connections.RLock()
+	assert.Len(t, Connections.sshConnections, 0)
+	Connections.RUnlock()
+}
+
+func TestCheckAccountsIdleSSHConnections(t *testing.T) {
+	addUser := func(name string) dataprovider.User {
+		u := &dataprovider.User{
+			BaseUser: sdk.BaseUser{
+				Username:    name,
+				Password:    "pwd",
+				HomeDir:     filepath.Join(os.TempDir(), name),
+				Status:      1,
+				Permissions: map[string][]string{"/": {dataprovider.PermAny}},
+			},
+		}
+		require.NoError(t, dataprovider.AddUser(u, "", "", ""))
+		stored, err := dataprovider.UserExists(name, "")
+		require.NoError(t, err)
+		return stored
+	}
+	valid := addUser("accidle_valid")
+	disabled := addUser("accidle_disabled")
+	deleted := addUser("accidle_deleted")
+	recreated := addUser("accidle_recreated")
+	u := disabled
+	u.Status = 0
+	require.NoError(t, dataprovider.UpdateUser(&u, "", "", ""))
+	require.NoError(t, dataprovider.DeleteUser(deleted.Username, "", "", ""))
+	require.NoError(t, dataprovider.DeleteUser(recreated.Username, "", "", ""))
+	time.Sleep(5 * time.Millisecond)
+	newRecreated := addUser(recreated.Username)
+	require.NotEqual(t, recreated.CreatedAt, newRecreated.CreatedAt)
+
+	addSSHConn := func(id string, user dataprovider.User) *customNetConn {
+		conn, _ := net.Pipe()
+		netConn := &customNetConn{Conn: conn, id: id}
+		Connections.AddSSHConnection(NewSSHConnection(id, netConn, &user, "", ""))
+		return netConn
+	}
+	sshValid := addSSHConn("accidlessh1", valid)
+	sshDisabled := addSSHConn("accidlessh2", disabled)
+	sshDeleted := addSSHConn("accidlessh3", deleted)
+	sshRecreated := addSSHConn("accidlessh4", recreated)
+	sshNewRecreated := addSSHConn("accidlessh5", newRecreated)
+	sshWithChannel := addSSHConn("accidlessh6", disabled)
+	require.NoError(t, Connections.Add(&fakeConnection{
+		BaseConnection: NewBaseConnection("accidlessh6_1", ProtocolSFTP, "", "", disabled),
+	}))
+
+	Connections.checkAccounts()
+	assert.False(t, sshValid.isClosed)
+	assert.True(t, sshDisabled.isClosed)
+	assert.True(t, sshDeleted.isClosed)
+	assert.True(t, sshRecreated.isClosed)
+	assert.False(t, sshNewRecreated.isClosed)
+	assert.True(t, sshWithChannel.isClosed)
+	assert.ElementsMatch(t, []string{"accidlessh1", "accidlessh5"}, func() []string {
+		var ids []string
+		for _, stat := range Connections.GetStats("") {
+			ids = append(ids, stat.ConnectionID)
+		}
+		return ids
+	}())
+
+	require.NoError(t, sshValid.Close())
+	require.NoError(t, sshNewRecreated.Close())
+	Connections.RLock()
+	assert.Len(t, Connections.sshConnections, 0)
+	Connections.RUnlock()
+	for _, name := range []string{valid.Username, disabled.Username, recreated.Username} {
+		require.NoError(t, dataprovider.DeleteUser(name, "", "", ""))
+	}
+}
+
+func TestCheckAccountsClosesIdleSSHConnection(t *testing.T) {
+	username := "user_idle_ssh_check"
+	password := rand.Text()
+	user := &dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username:    username,
+			Password:    password,
+			HomeDir:     filepath.Join(os.TempDir(), username),
+			Status:      1,
+			Permissions: map[string][]string{"/": {dataprovider.PermAny}},
+		},
+	}
+	require.NoError(t, dataprovider.AddUser(user, "", "", ""))
+	config := &ssh.ClientConfig{
+		User:            username,
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Auth:            []ssh.AuthMethod{ssh.Password(password)},
+		Timeout:         5 * time.Second,
+	}
+	conn, err := ssh.Dial("tcp", "127.0.0.1:4022", config)
+	require.NoError(t, err)
+	defer conn.Close()
+	sftpClient, err := sftp.NewClient(conn)
+	require.NoError(t, err)
+	_, err = sftpClient.ReadDir(".")
+	assert.NoError(t, err)
+	require.NoError(t, sftpClient.Close())
+	assert.Eventually(t, func() bool {
+		stats := Connections.GetStats("")
+		return len(stats) == 1 && stats[0].Protocol == ProtocolSSH
+	}, 2*time.Second, 50*time.Millisecond)
+
+	stored, err := dataprovider.UserExists(username, "")
+	require.NoError(t, err)
+	stored.Status = 0
+	require.NoError(t, dataprovider.UpdateUser(&stored, "", "", ""))
+	Connections.checkAccounts()
+	waitErr := make(chan error, 1)
+	go func() { waitErr <- conn.Wait() }()
+	select {
+	case <-waitErr:
+	case <-time.After(2 * time.Second):
+		assert.Fail(t, "the SSH connection is still open")
+	}
+	assert.Eventually(t, func() bool { return len(Connections.GetStats("")) == 0 },
+		2*time.Second, 50*time.Millisecond)
+
+	require.NoError(t, dataprovider.DeleteUser(username, "", "", ""))
+	require.NoError(t, os.RemoveAll(user.GetHomeDir()))
+}
+
+func TestGetUsersAccountStateBatches(t *testing.T) {
+	var usernames []string
+	for idx := range 250 {
+		usernames = append(usernames, fmt.Sprintf("acc_missing_%d", idx))
+	}
+	for _, idx := range []int{0, 130, 249} {
+		usernames[idx] = fmt.Sprintf("acc_batch_%d", idx)
+		u := &dataprovider.User{
+			BaseUser: sdk.BaseUser{
+				Username:    usernames[idx],
+				Password:    "pwd",
+				HomeDir:     filepath.Join(os.TempDir(), usernames[idx]),
+				Status:      idx % 2,
+				Permissions: map[string][]string{"/": {dataprovider.PermAny}},
+			},
+		}
+		require.NoError(t, dataprovider.AddUser(u, "", "", ""))
+	}
+	users, err := dataprovider.GetUsersAccountState(usernames)
+	require.NoError(t, err)
+	require.Len(t, users, 3)
+	for _, u := range users {
+		var idx int
+		_, err := fmt.Sscanf(u.Username, "acc_batch_%d", &idx)
+		require.NoError(t, err)
+		assert.Equal(t, idx%2, u.Status)
+		assert.Greater(t, u.CreatedAt, int64(0))
+		require.NoError(t, dataprovider.DeleteUser(u.Username, "", "", ""))
+	}
 }
 
 func TestConnections(t *testing.T) {
@@ -215,6 +659,23 @@ func TestConnections(t *testing.T) {
 	assert.Len(t, Connections.connections, 0)
 	assert.Len(t, Connections.mapping, 0)
 	Connections.RUnlock()
+}
+
+func TestIdleTimeoutInitialization(t *testing.T) {
+	configCopy := Config
+	defer func() {
+		require.NoError(t, Initialize(configCopy, 0))
+	}()
+
+	for _, idleTimeout := range []int{0, -1} {
+		err := Initialize(Configuration{IdleTimeout: idleTimeout}, 0)
+		assert.NoError(t, err)
+		assert.Equal(t, defaultIdleTimeout, Config.IdleTimeout)
+		assert.Equal(t, time.Duration(defaultIdleTimeout)*time.Minute, Config.idleTimeoutAsDuration)
+	}
+	err := Initialize(Configuration{IdleTimeout: 1}, 0)
+	assert.NoError(t, err)
+	assert.Equal(t, 1, Config.IdleTimeout)
 }
 
 func TestEventManagerCommandsInitialization(t *testing.T) {
@@ -337,9 +798,9 @@ func TestInitializationClosedProvider(t *testing.T) {
 func TestSSHConnections(t *testing.T) {
 	conn1, conn2 := net.Pipe()
 	now := time.Now()
-	sshConn1 := NewSSHConnection("id1", conn1)
-	sshConn2 := NewSSHConnection("id2", conn2)
-	sshConn3 := NewSSHConnection("id3", conn2)
+	sshConn1 := NewSSHConnection("id1", conn1, &dataprovider.User{}, "", "")
+	sshConn2 := NewSSHConnection("id2", conn2, &dataprovider.User{}, "", "")
+	sshConn3 := NewSSHConnection("id3", conn2, &dataprovider.User{}, "", "")
 	assert.Equal(t, "id1", sshConn1.GetID())
 	assert.Equal(t, "id2", sshConn2.GetID())
 	assert.Equal(t, "id3", sshConn3.GetID())
@@ -609,7 +1070,7 @@ func TestRateLimitersIntegration(t *testing.T) {
 	assert.NoError(t, err)
 	_, err = LimitRate(ProtocolSSH, source2)
 	assert.NoError(t, err)
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		_, err = LimitRate(ProtocolWebDAV, source3)
 		assert.NoError(t, err)
 	}
@@ -652,16 +1113,17 @@ func TestMaxConnections(t *testing.T) {
 	Config.MaxPerHostConnections = 0
 
 	ipAddr := "192.168.7.8"
+	tConn := NewBaseConnection("id", ProtocolSFTP, "", ipAddr, dataprovider.User{})
 	assert.NoError(t, Connections.IsNewConnectionAllowed(ipAddr, ProtocolFTP))
-	assert.NoError(t, Connections.IsNewTransferAllowed(userTestUsername))
+	assert.NoError(t, Connections.IsNewTransferAllowed(tConn))
 
 	Config.MaxTotalConnections = 1
 	Config.MaxPerHostConnections = perHost
 
 	assert.NoError(t, Connections.IsNewConnectionAllowed(ipAddr, ProtocolHTTP))
-	assert.NoError(t, Connections.IsNewTransferAllowed(userTestUsername))
+	assert.NoError(t, Connections.IsNewTransferAllowed(tConn))
 	isShuttingDown.Store(true)
-	assert.ErrorIs(t, Connections.IsNewTransferAllowed(userTestUsername), ErrShuttingDown)
+	assert.ErrorIs(t, Connections.IsNewTransferAllowed(tConn), ErrShuttingDown)
 	isShuttingDown.Store(false)
 
 	c := NewBaseConnection("id", ProtocolSFTP, "", "", dataprovider.User{})
@@ -673,7 +1135,7 @@ func TestMaxConnections(t *testing.T) {
 	assert.Len(t, Connections.GetStats(""), 1)
 	assert.Error(t, Connections.IsNewConnectionAllowed(ipAddr, ProtocolSSH))
 	Connections.transfers.add(userTestUsername)
-	assert.Error(t, Connections.IsNewTransferAllowed(userTestUsername))
+	assert.Error(t, Connections.IsNewTransferAllowed(tConn))
 	Connections.transfers.remove(userTestUsername)
 	assert.Equal(t, int32(0), Connections.GetTotalTransfers())
 
@@ -693,6 +1155,100 @@ func TestMaxConnections(t *testing.T) {
 	Connections.RemoveClientConnection(ipAddr)
 
 	Config.MaxTotalConnections = oldValue
+}
+
+func TestIsNewTransferAllowedPerHost(t *testing.T) {
+	oldMaxTotal := Config.MaxTotalConnections
+	oldMaxPerHost := Config.MaxPerHostConnections
+	t.Cleanup(func() {
+		Config.MaxTotalConnections = oldMaxTotal
+		Config.MaxPerHostConnections = oldMaxPerHost
+		isShuttingDown.Store(false)
+	})
+
+	newConn := func(connID, username, ipAddr string, maxSessions int) *BaseConnection {
+		return NewBaseConnection(connID, ProtocolSFTP, "", ipAddr, dataprovider.User{
+			BaseUser: sdk.BaseUser{
+				Username:    username,
+				MaxSessions: maxSessions,
+			},
+		})
+	}
+
+	// all limits disabled: never denied, even with active transfers tracked
+	Config.MaxTotalConnections = 0
+	Config.MaxPerHostConnections = 0
+	Connections.transfers.add("u-disabled")
+	Connections.transfersPerIP.add("10.0.0.1")
+	assert.NoError(t, Connections.IsNewTransferAllowed(newConn("c0", "u-disabled", "10.0.0.1", 0)))
+	Connections.transfers.remove("u-disabled")
+	Connections.transfersPerIP.remove("10.0.0.1")
+
+	// per-IP cap: keyed by client IP, not username, consistent with MaxPerHostConnections
+	Config.MaxPerHostConnections = 1
+	ip1 := "192.0.2.10"
+	ip2 := "192.0.2.11"
+	Connections.transfersPerIP.add(ip1)
+	// the per-username counter being saturated must NOT affect the per-IP decision
+	Connections.transfers.add("other-user")
+	assert.Error(t, Connections.IsNewTransferAllowed(newConn("ci", "user-a", ip1, 0)))
+	assert.NoError(t, Connections.IsNewTransferAllowed(newConn("ci", "user-a", ip2, 0)))
+	assert.NoError(t, Connections.IsNewTransferAllowed(newConn("ci", "user-a", "", 0)))
+	Connections.transfers.remove("other-user")
+	Connections.transfersPerIP.remove(ip1)
+	assert.NoError(t, Connections.IsNewTransferAllowed(newConn("ci", "user-a", ip1, 0)))
+	Config.MaxPerHostConnections = 0
+
+	// per-user cap: keyed by username via User.MaxSessions, independent of the config
+	// limits. With both config limits disabled the guard must NOT short-circuit when
+	// maxSessions > 0: this closes the SFTP multiplexing hole (many concurrent
+	// transfers on a single connection).
+	Config.MaxTotalConnections = 0
+	Config.MaxPerHostConnections = 0
+	userM := "user-m"
+	Connections.transfers.add(userM)
+	Connections.transfers.add(userM)
+	// same username, two active transfers, MaxSessions=2: a new transfer is denied
+	assert.Error(t, Connections.IsNewTransferAllowed(newConn("cm", userM, "198.51.100.30", 2)))
+	// a different user on the same IP is unaffected: the cap is per-username
+	assert.NoError(t, Connections.IsNewTransferAllowed(newConn("cm", "user-n", "198.51.100.30", 2)))
+	// the same user below its own limit is allowed
+	Connections.transfers.remove(userM)
+	assert.NoError(t, Connections.IsNewTransferAllowed(newConn("cm", userM, "198.51.100.30", 2)))
+	// MaxSessions=0 disables the per-user cap even with transfers tracked
+	assert.NoError(t, Connections.IsNewTransferAllowed(newConn("cm", userM, "198.51.100.30", 0)))
+	// an empty username is never subject to the per-user cap
+	assert.NoError(t, Connections.IsNewTransferAllowed(newConn("cm", "", "198.51.100.30", 2)))
+	Connections.transfers.remove(userM)
+	assert.Equal(t, int32(0), Connections.GetTotalTransfers())
+
+	// global cap: active transfers count toward MaxTotalConnections
+	Config.MaxTotalConnections = 1
+	Connections.transfers.add("user-a")
+	assert.Error(t, Connections.IsNewTransferAllowed(newConn("cg", "user-a", "203.0.113.5", 0)))
+	Connections.transfers.remove("user-a")
+	assert.NoError(t, Connections.IsNewTransferAllowed(newConn("cg", "user-a", "203.0.113.5", 0)))
+	assert.Equal(t, int32(0), Connections.GetTotalTransfers())
+	Config.MaxTotalConnections = 0
+
+	// shutdown takes precedence
+	isShuttingDown.Store(true)
+	assert.ErrorIs(t, Connections.IsNewTransferAllowed(newConn("cs", "user-a", "198.51.100.7", 0)), ErrShuttingDown)
+	isShuttingDown.Store(false)
+
+	// Add() enforces only the session count, not active transfers
+	userC := "user-c"
+	Connections.transfers.add(userC)
+	conn1 := &fakeConnection{BaseConnection: newConn("uc1", userC, "198.51.100.20", 1)}
+	assert.NoError(t, Connections.Add(conn1))
+	conn2 := &fakeConnection{BaseConnection: newConn("uc2", userC, "198.51.100.20", 1)}
+	err := Connections.Add(conn2)
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "too many open sessions")
+	}
+	Connections.Remove(conn1.GetID())
+	Connections.transfers.remove(userC)
+	assert.Equal(t, int32(0), Connections.GetTotalTransfers())
 }
 
 func TestConnectionRoles(t *testing.T) {
@@ -796,8 +1352,8 @@ func TestIdleConnections(t *testing.T) {
 		Conn: conn2,
 		id:   "id2",
 	}
-	sshConn1 := NewSSHConnection(customConn1.id, customConn1)
-	sshConn2 := NewSSHConnection(customConn2.id, customConn2)
+	sshConn1 := NewSSHConnection(customConn1.id, customConn1, &dataprovider.User{}, "", "")
+	sshConn2 := NewSSHConnection(customConn2.id, customConn2, &dataprovider.User{}, "", "")
 
 	username := "test_user"
 	user := dataprovider.User{
@@ -1014,7 +1570,7 @@ func TestConnectionStatus(t *testing.T) {
 
 	err = fakeConn3.SignalTransfersAbort()
 	assert.NoError(t, err)
-	assert.True(t, t3.AbortTransfer.Load())
+	assert.True(t, t3.abortTransfer.Load())
 	err = t3.Close()
 	assert.NoError(t, err)
 	err = fakeConn3.SignalTransfersAbort()
@@ -1150,6 +1706,37 @@ func TestProxyPolicy(t *testing.T) {
 	assert.Equal(t, proxyproto.REJECT, policy)
 }
 
+func TestGetIPFromRemoteAddress(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"192.168.1.10:54321", "192.168.1.10"},
+		{"192.168.1.10", "192.168.1.10"},
+		{"[2001:db8::1]:2022", "2001:db8::1"},
+		{"[2001:db8::1]", "2001:db8::1"},
+		{"2001:db8::1", "2001:db8::1"},
+		{"[fe80::1%eth0]:2022", "fe80::1"},
+		{"fe80::1%eth0", "fe80::1"},
+		{"[fe80::1%a]b]:2022", "fe80::1"},
+		{"[fe80::1%a]b]", "fe80::1"},
+		{"[::ffff:1.2.3.4]:80", "::ffff:1.2.3.4"},
+		{"@", "@"},
+		{"", ""},
+		{"[2001:db8::1", "[2001:db8::1"},
+		{"[2001:db8::1]x", "[2001:db8::1]x"},
+	} {
+		assert.Equal(t, tc.want, util.GetIPFromRemoteAddress(tc.in), tc.in)
+	}
+	ip, err := util.GetIPFromNetAddr(&net.TCPAddr{IP: net.ParseIP("fe80::1"), Port: 2022, Zone: "eth0"})
+	assert.NoError(t, err)
+	assert.True(t, ip.Equal(net.ParseIP("fe80::1")))
+	_, err = util.GetIPFromNetAddr(&net.UnixAddr{Name: "@", Net: "unix"})
+	assert.Error(t, err)
+	_, err = util.GetIPFromNetAddr(nil)
+	assert.Error(t, err)
+}
+
 func TestProxyProtocolVersion(t *testing.T) {
 	c := Configuration{
 		ProxyProtocol: 0,
@@ -1269,6 +1856,45 @@ func TestPostConnectHook(t *testing.T) {
 	Config.PostConnectHook = ""
 }
 
+func TestOpenNonRegularFile(t *testing.T) {
+	if runtime.GOOS == osWindows {
+		t.Skip("this test is not available on Windows")
+	}
+	dir := t.TempDir()
+	fifoPath := filepath.Join(dir, "fifo")
+	require.NoError(t, exec.Command("mkfifo", fifoPath).Run())
+	// a writer keeps the FIFO open without writing, so reading would block
+	r, err := os.OpenFile(fifoPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	require.NoError(t, err)
+	w, err := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+	require.NoError(t, err)
+	defer w.Close()
+	require.NoError(t, r.Close())
+	testFile := filepath.Join(dir, "file.txt")
+	require.NoError(t, os.WriteFile(testFile, []byte("some text"), 0644))
+
+	osFs := vfs.NewOsFs("id", dir, "", nil)
+	cryptFs, err := vfs.NewCryptFs("id", dir, "", vfs.CryptFsConfig{Passphrase: kms.NewPlainSecret("secret")})
+	require.NoError(t, err)
+	for _, fs := range []vfs.Fs{osFs, cryptFs} {
+		for _, name := range []string{fifoPath, dir} {
+			_, _, _, err = fs.Open(name, 0)
+			assert.True(t, fs.IsNotSupported(err), "%s open %q: %v", fs.Name(), name, err)
+			_, err = fs.GetMimeType(name)
+			assert.True(t, fs.IsNotSupported(err), "%s mime type %q: %v", fs.Name(), name, err)
+		}
+	}
+	f, _, _, err := osFs.Open(testFile, 0)
+	if assert.NoError(t, err) {
+		assert.NoError(t, f.Close())
+	}
+	mimeType, err := osFs.GetMimeType(testFile)
+	assert.NoError(t, err)
+	assert.Equal(t, "text/plain; charset=utf-8", mimeType)
+	assert.NoError(t, osFs.Close())
+	assert.NoError(t, cryptFs.Close())
+}
+
 func TestCryptoConvertFileInfo(t *testing.T) {
 	name := "name"
 	fs, err := vfs.NewCryptFs("connID1", os.TempDir(), "", vfs.CryptFsConfig{
@@ -1352,6 +1978,12 @@ func TestCachedFs(t *testing.T) {
 	_, p, err = conn.GetFsAndResolvedPath("/")
 	assert.NoError(t, err)
 	assert.Equal(t, filepath.Clean(os.TempDir()), p)
+	// close the filesystems before removing the home dir: on Windows the
+	// open root prevents the directory from being deleted
+	err = user.CloseFs()
+	assert.NoError(t, err)
+	err = conn.CloseFS()
+	assert.NoError(t, err)
 	user = dataprovider.User{}
 	user.HomeDir = filepath.Join(os.TempDir(), "temp")
 	user.FsConfig.Provider = sdk.S3FilesystemProvider
@@ -1563,29 +2195,120 @@ func TestVfsSameResource(t *testing.T) {
 	assert.NoError(t, err)
 	res = fs.IsSameResource(other)
 	assert.False(t, res)
-	fs = vfs.Filesystem{
-		Provider: sdk.HTTPFilesystemProvider,
-		HTTPConfig: vfs.HTTPFsConfig{
-			BaseHTTPFsConfig: sdk.BaseHTTPFsConfig{
-				Endpoint: "http://127.0.0.1/httpfs",
-				Username: "a",
-			},
-		},
-	}
-	other = vfs.Filesystem{
-		Provider: sdk.HTTPFilesystemProvider,
-		HTTPConfig: vfs.HTTPFsConfig{
-			BaseHTTPFsConfig: sdk.BaseHTTPFsConfig{
-				Endpoint: "http://127.0.0.1/httpfs",
-				Username: "b",
-			},
-		},
-	}
+	fs.AzBlobConfig.SASURL = nil
+	other.AzBlobConfig.SASURL = nil
+	fs.AzBlobConfig.Container = "c1"
+	other.AzBlobConfig.Container = "c1"
 	res = fs.IsSameResource(other)
 	assert.True(t, res)
-	fs.HTTPConfig.EqualityCheckMode = 1
+	other.AzBlobConfig.Container = "c2"
 	res = fs.IsSameResource(other)
 	assert.False(t, res)
+}
+
+func TestVfsSameResourceEqualityCheckMode(t *testing.T) {
+	newSFTPFs := func(endpoint, username string, mode int) vfs.Filesystem {
+		return vfs.Filesystem{
+			Provider: sdk.SFTPFilesystemProvider,
+			SFTPConfig: vfs.SFTPFsConfig{
+				BaseSFTPFsConfig: sdk.BaseSFTPFsConfig{
+					Endpoint:          endpoint,
+					Username:          username,
+					EqualityCheckMode: mode,
+				},
+			},
+		}
+	}
+	newHTTPFs := func(endpoint, username string, mode int) vfs.Filesystem {
+		return vfs.Filesystem{
+			Provider: sdk.HTTPFilesystemProvider,
+			HTTPConfig: vfs.HTTPFsConfig{
+				BaseHTTPFsConfig: sdk.BaseHTTPFsConfig{
+					Endpoint:          endpoint,
+					Username:          username,
+					EqualityCheckMode: mode,
+				},
+			},
+		}
+	}
+	for _, provider := range []struct {
+		name     string
+		endpoint string
+		newFs    func(string, string, int) vfs.Filesystem
+	}{
+		{"sftp", "127.0.0.1:2022", newSFTPFs},
+		{"http", "http://127.0.0.1/httpfs", newHTTPFs},
+	} {
+		for _, tc := range []struct {
+			mode, otherMode int
+			sameUsername    bool
+			expected        bool
+		}{
+			{0, 0, false, false},
+			{0, 1, false, false},
+			{1, 0, false, false},
+			{1, 1, false, true},
+			{0, 0, true, true},
+			{0, 1, true, true},
+			{1, 0, true, true},
+			{1, 1, true, true},
+		} {
+			otherUsername := "b"
+			if tc.sameUsername {
+				otherUsername = "a"
+			}
+			fs := provider.newFs(provider.endpoint, "a", tc.mode)
+			other := provider.newFs(provider.endpoint, otherUsername, tc.otherMode)
+			assert.Equal(t, tc.expected, fs.IsSameResource(other), "%s modes %d/%d same username %t",
+				provider.name, tc.mode, tc.otherMode, tc.sameUsername)
+			assert.Equal(t, tc.expected, other.IsSameResource(fs), "%s modes %d/%d same username %t",
+				provider.name, tc.otherMode, tc.mode, tc.sameUsername)
+			// a different endpoint is a different resource whatever the mode
+			other = provider.newFs(provider.endpoint+"1", "a", tc.otherMode)
+			assert.False(t, fs.IsSameResource(other), "%s modes %d/%d different endpoint",
+				provider.name, tc.mode, tc.otherMode)
+		}
+	}
+}
+
+func TestVfsSameResourceHTTPFsAPIKey(t *testing.T) {
+	newHTTPFs := func(apiKey string, mode int) vfs.Filesystem {
+		fs := vfs.Filesystem{
+			Provider: sdk.HTTPFilesystemProvider,
+			HTTPConfig: vfs.HTTPFsConfig{
+				BaseHTTPFsConfig: sdk.BaseHTTPFsConfig{
+					Endpoint:          "http://127.0.0.1/httpfs",
+					EqualityCheckMode: mode,
+				},
+				APIKey: kms.NewPlainSecret(apiKey),
+			},
+		}
+		err := fs.Validate("data")
+		require.NoError(t, err)
+		require.True(t, fs.HTTPConfig.APIKey.IsEncrypted())
+		return fs
+	}
+	// the same API key encrypted twice is the same resource
+	fs := newHTTPFs("key1", 0)
+	assert.True(t, fs.IsSameResource(newHTTPFs("key1", 0)))
+	// different API keys identify different accounts
+	assert.False(t, fs.IsSameResource(newHTTPFs("key2", 0)))
+	assert.False(t, fs.IsSameResource(newHTTPFs("key2", 1)))
+	// unless the relaxed equality check is set on both sides
+	fs = newHTTPFs("key1", 1)
+	assert.True(t, fs.IsSameResource(newHTTPFs("key2", 1)))
+	// a decrypted API key can be compared with an encrypted one
+	fs = newHTTPFs("key1", 0)
+	err := fs.HTTPConfig.APIKey.TryDecrypt()
+	require.NoError(t, err)
+	assert.True(t, fs.IsSameResource(newHTTPFs("key1", 0)))
+	assert.False(t, fs.IsSameResource(newHTTPFs("key2", 0)))
+	// a missing API key is not the same as a set one
+	other := newHTTPFs("key1", 0)
+	other.HTTPConfig.APIKey = nil
+	assert.False(t, fs.IsSameResource(other))
+	fs.HTTPConfig.APIKey = nil
+	assert.True(t, fs.IsSameResource(other))
 }
 
 func TestUpdateTransferTimestamps(t *testing.T) {
@@ -1707,6 +2430,10 @@ func TestIPList(t *testing.T) {
 		{ip: "2001:4860:4860:0000:0000:0000:0000:8989", protocol: ProtocolFTP, expectedMatch: true, expectedMode: dataprovider.ListModeAllow, expectedErr: false},
 		{ip: "2001:4860:4860:0000:0000:0000:0000:89F1", protocol: ProtocolSSH, expectedMatch: true, expectedMode: dataprovider.ListModeAllow, expectedErr: false},
 		{ip: "2001:4860:4860:0000:0000:0000:0000:89F1", protocol: ProtocolHTTP, expectedMatch: false, expectedMode: 0, expectedErr: false},
+		// IPv4-mapped IPv6 addresses must be matched against the IPv4 entries only
+		{ip: "::ffff:1.1.1.1", protocol: ProtocolWebDAV, expectedMatch: false, expectedMode: 0, expectedErr: false},
+		{ip: "::ffff:192.168.0.3", protocol: ProtocolWebDAV, expectedMatch: true, expectedMode: dataprovider.ListModeAllow, expectedErr: false},
+		{ip: "::ffff:192.168.0.156", protocol: ProtocolSSH, expectedMatch: true, expectedMode: dataprovider.ListModeDeny, expectedErr: false},
 	}
 
 	for _, tc := range tests {
@@ -1751,7 +2478,7 @@ func TestSQLPlaceholderLimits(t *testing.T) {
 	err := dataprovider.AddFolder(&folder, "", "", "")
 	assert.NoError(t, err)
 
-	for i := 0; i < numGroups; i++ {
+	for i := range numGroups {
 		group := dataprovider.Group{
 			BaseGroup: sdk.BaseGroup{
 				Name: fmt.Sprintf("testgroup%d", i),
@@ -1794,7 +2521,7 @@ func TestSQLPlaceholderLimits(t *testing.T) {
 	users, err := dataprovider.GetUsersForQuotaCheck(map[string]bool{user.Username: true})
 	assert.NoError(t, err)
 	if assert.Len(t, users, 1) {
-		for i := 0; i < numGroups; i++ {
+		for i := range numGroups {
 			_, ok := users[0].Permissions[fmt.Sprintf("/dir%d", i)]
 			assert.True(t, ok)
 		}
@@ -1803,7 +2530,7 @@ func TestSQLPlaceholderLimits(t *testing.T) {
 	err = dataprovider.DeleteUser(user.Username, "", "", "")
 	assert.NoError(t, err)
 
-	for i := 0; i < numUsers; i++ {
+	for i := range numUsers {
 		user := dataprovider.User{
 			BaseUser: sdk.BaseUser{
 				Username: fmt.Sprintf("testusername%d", i),
@@ -1826,10 +2553,13 @@ func TestSQLPlaceholderLimits(t *testing.T) {
 
 	time.Sleep(100 * time.Millisecond)
 
-	err = dataprovider.DeleteFolder(folder.Name, "", "", "")
+	f, err := dataprovider.GetFolderByName(folder.Name)
+	assert.NoError(t, err)
+	assert.Len(t, f.Groups, numGroups)
+	err = dataprovider.UpdateFolder(&f, f.Users, f.Groups, "", "", "")
 	assert.NoError(t, err)
 
-	for i := 0; i < numUsers; i++ {
+	for i := range numUsers {
 		username := fmt.Sprintf("testusername%d", i)
 		user, err := dataprovider.UserExists(username, "")
 		assert.NoError(t, err)
@@ -1838,11 +2568,14 @@ func TestSQLPlaceholderLimits(t *testing.T) {
 		assert.NoError(t, err)
 	}
 
-	for i := 0; i < numGroups; i++ {
+	for i := range numGroups {
 		groupName := fmt.Sprintf("testgroup%d", i)
 		err = dataprovider.DeleteGroup(groupName, "", "", "")
 		assert.NoError(t, err)
 	}
+
+	err = dataprovider.DeleteFolder(folder.Name, "", "", "")
+	assert.NoError(t, err)
 }
 
 func TestALPNProtocols(t *testing.T) {
@@ -1873,7 +2606,7 @@ func TestServerVersion(t *testing.T) {
 
 func BenchmarkBcryptHashing(b *testing.B) {
 	bcryptPassword := "bcryptpassword"
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, err := bcrypt.GenerateFromPassword([]byte(bcryptPassword), 10)
 		if err != nil {
 			panic(err)
@@ -1883,7 +2616,7 @@ func BenchmarkBcryptHashing(b *testing.B) {
 
 func BenchmarkCompareBcryptPassword(b *testing.B) {
 	bcryptPassword := "$2a$10$lPDdnDimJZ7d5/GwL6xDuOqoZVRXok6OHHhivCnanWUtcgN0Zafki"
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		err := bcrypt.CompareHashAndPassword([]byte(bcryptPassword), []byte("password"))
 		if err != nil {
 			panic(err)
@@ -1893,7 +2626,7 @@ func BenchmarkCompareBcryptPassword(b *testing.B) {
 
 func BenchmarkArgon2Hashing(b *testing.B) {
 	argonPassword := "argon2password"
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, err := argon2id.CreateHash(argonPassword, argon2id.DefaultParams)
 		if err != nil {
 			panic(err)
@@ -1903,7 +2636,7 @@ func BenchmarkArgon2Hashing(b *testing.B) {
 
 func BenchmarkCompareArgon2Password(b *testing.B) {
 	argon2Password := "$argon2id$v=19$m=65536,t=1,p=2$aOoAOdAwvzhOgi7wUFjXlw$wn/y37dBWdKHtPXHR03nNaKHWKPXyNuVXOknaU+YZ+s"
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, err := argon2id.ComparePasswordAndHash("password", argon2Password)
 		if err != nil {
 			panic(err)
@@ -1913,7 +2646,7 @@ func BenchmarkCompareArgon2Password(b *testing.B) {
 
 func BenchmarkAddRemoveConnections(b *testing.B) {
 	var conns []ActiveConnection
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		conns = append(conns, &fakeConnection{
 			BaseConnection: NewBaseConnection(fmt.Sprintf("id%d", i), ProtocolSFTP, "", "", dataprovider.User{
 				BaseUser: sdk.BaseUser{
@@ -1923,14 +2656,14 @@ func BenchmarkAddRemoveConnections(b *testing.B) {
 		})
 	}
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		for _, c := range conns {
 			if err := Connections.Add(c); err != nil {
 				panic(err)
 			}
 		}
 		var wg sync.WaitGroup
-		for idx := len(conns) - 1; idx >= 0; idx-- {
+		for idx := range slices.Backward(conns) {
 			wg.Add(1)
 			go func(index int) {
 				defer wg.Done()
@@ -1944,16 +2677,16 @@ func BenchmarkAddRemoveConnections(b *testing.B) {
 func BenchmarkAddRemoveSSHConnections(b *testing.B) {
 	conn1, conn2 := net.Pipe()
 	var conns []*SSHConnection
-	for i := 0; i < 2000; i++ {
-		conns = append(conns, NewSSHConnection(fmt.Sprintf("id%d", i), conn1))
+	for i := range 2000 {
+		conns = append(conns, NewSSHConnection(fmt.Sprintf("id%d", i), conn1, &dataprovider.User{}, "", ""))
 	}
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		for _, c := range conns {
 			Connections.AddSSHConnection(c)
 		}
-		for idx := len(conns) - 1; idx >= 0; idx-- {
-			Connections.RemoveSSHConnection(conns[idx].GetID())
+		for _, conn := range slices.Backward(conns) {
+			Connections.RemoveSSHConnection(conn.GetID())
 		}
 	}
 	conn1.Close()

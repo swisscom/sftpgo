@@ -106,7 +106,10 @@ const (
 	I18nErrorPermissionsRequired       = "general.permissions_required"
 	I18nErrorGetUser                   = "general.err_user"
 	I18nErrorPwdResetForbidded         = "login.reset_pwd_forbidden"
+<<<<<<< HEAD
 	I18nErrorPwdResetSendEmail         = "login.reset_pwd_send_email_err"
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	I18nErrorPwdResetGeneric           = "login.reset_pwd_err_generic"
 	I18nErrorProtocolForbidden         = "general.err_protocol_forbidden"
 	I18nErrorPwdLoginForbidden         = "general.pwd_login_forbidden"
@@ -122,7 +125,6 @@ const (
 	I18nErrorPubKeyInvalid             = "user.pub_key_invalid"
 	I18nErrorPrivKeyInvalid            = "user.priv_key_invalid"
 	I18nErrorKeySizeInvalid            = "user.key_invalid_size"
-	I18nErrorKeyInsecure               = "user.key_insecure"
 	I18nErrorPrimaryGroup              = "user.err_primary_group"
 	I18nErrorDuplicateGroup            = "user.err_duplicate_group"
 	I18nErrorNoPermission              = "user.no_permissions"
@@ -134,10 +136,14 @@ const (
 	I18nErrorFolderMountPathRequired   = "user.folder_path_required"
 	I18nErrorDuplicatedFolders         = "user.folder_duplicated"
 	I18nErrorOverlappedFolders         = "user.folder_overlapped"
+	I18nErrorFolderQuotaMismatch       = "user.folder_quota_mismatch"
 	I18nErrorFolderQuotaSizeInvalid    = "user.folder_quota_size_invalid"
 	I18nErrorFolderQuotaFileInvalid    = "user.folder_quota_file_invalid"
 	I18nErrorFolderQuotaInvalid        = "user.folder_quota_invalid"
 	I18nErrorPasswordComplexity        = "general.err_password_complexity"
+	I18nErrorPasswordHash              = "general.err_password_hash"
+	I18nErrorPasswordTooLong           = "general.err_password_too_long"
+	I18nErrorSecretTooLong             = "general.err_secret_too_long"
 	I18nErrorIPFiltersInvalid          = "user.ip_filters_invalid"
 	I18nErrorSourceBWLimitInvalid      = "user.src_bw_limits_invalid"
 	I18nErrorShareExpirationInvalid    = "user.share_expiration_invalid"
@@ -185,6 +191,7 @@ const (
 	I18nOIDCTokenInvalidRoleAdmin      = "oidc.role_admin_err"
 	I18nOIDCTokenInvalidRoleUser       = "oidc.role_user_err"
 	I18nOIDCErrGetUser                 = "oidc.get_user_err"
+	I18nOIDCEmailNotVerified           = "oidc.email_not_verified"
 	I18nErrorInvalidQuotaSize          = "user.invalid_quota_size"
 	I18nErrorTimeOfDayInvalid          = "user.time_of_day_invalid"
 	I18nErrorTimeOfDayConflict         = "user.time_of_day_conflict"
@@ -373,7 +380,7 @@ func (e *I18nError) Args() string {
 	if len(e.args) > 0 {
 		data, err := json.Marshal(e.args)
 		if err == nil {
-			return BytesToString(data)
+			return string(data)
 		}
 	}
 	return "{}"

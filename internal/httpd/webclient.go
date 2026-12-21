@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/render"
@@ -194,7 +195,8 @@ type clientProfilePage struct {
 
 type changeClientPasswordPage struct {
 	baseClientPage
-	Error *util.I18nError
+	Error          *util.I18nError
+	RequiredAction *util.I18nError
 }
 
 type clientMFAPage struct {
@@ -207,6 +209,7 @@ type clientMFAPage struct {
 	RecCodesURL       string
 	Protocols         []string
 	RequiredProtocols []string
+	RequiredAction    *util.I18nError
 }
 
 type clientSharesPage struct {
@@ -691,6 +694,23 @@ func (s *httpdServer) renderClientMFAPage(w http.ResponseWriter, r *http.Request
 	}
 	data.TOTPConfig = user.Filters.TOTPConfig
 	data.RequiredProtocols = user.Filters.TwoFactorAuthProtocols
+	if claims, claimsErr := jwt.FromContext(r.Context()); claimsErr == nil && claims.MustSetTwoFactorAuth {
+		if len(claims.RequiredTwoFactorProtocols) > 0 {
+			protocols := strings.Join(claims.RequiredTwoFactorProtocols, ", ")
+			data.RequiredAction = util.NewI18nError(
+				util.NewGenericError("Two-factor authentication setup required"),
+				util.I18nError2FARequired,
+				util.I18nErrorArgs(map[string]any{
+					"val": protocols,
+				}),
+			)
+		} else {
+			data.RequiredAction = util.NewI18nError(
+				util.NewGenericError("Two-factor authentication setup required"),
+				util.I18nError2FARequiredGeneric,
+			)
+		}
+	}
 	renderClientTemplate(w, templateClientMFA, data)
 }
 
@@ -735,7 +755,7 @@ func (s *httpdServer) renderAddUpdateSharePage(w http.ResponseWriter, r *http.Re
 
 func getDirMapping(dirName, baseWebPath string) []dirMapping {
 	paths := []dirMapping{}
-	if dirName != "/" {
+	if dirName != "/" && len(dirName) <= util.MaxPathLength {
 		paths = append(paths, dirMapping{
 			DirName: path.Base(dirName),
 			Href:    getFileObjectURL("/", dirName, baseWebPath),
@@ -874,12 +894,17 @@ func (s *httpdServer) renderClientChangePasswordPage(w http.ResponseWriter, r *h
 		baseClientPage: s.getBaseClientPageData(util.I18nChangePwdTitle, webChangeClientPwdPath, w, r),
 		Error:          err,
 	}
-
+	if claims, claimsErr := jwt.FromContext(r.Context()); claimsErr == nil && claims.MustChangePassword {
+		data.RequiredAction = util.NewI18nError(
+			util.NewGenericError("Password change required"),
+			util.I18nErrorChangePwdRequired,
+		)
+	}
 	renderClientTemplate(w, templateChangePwd, data)
 }
 
 func (s *httpdServer) handleWebClientDownloadZip(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxMultipartMem)
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestSize)
 	claims, err := jwt.FromContext(r.Context())
 	if err != nil || claims.Username == "" {
 		s.renderClientForbiddenPage(w, r, util.NewI18nError(errInvalidTokenClaims, util.I18nErrorInvalidToken))
@@ -925,14 +950,18 @@ func (s *httpdServer) handleWebClientDownloadZip(w http.ResponseWriter, r *http.
 		s.renderClientBadRequestPage(w, r, err)
 		return
 	}
+	if err := checkZipFileNames(filesList); err != nil {
+		s.renderClientBadRequestPage(w, r, err)
+		return
+	}
 
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"",
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q",
 		getCompressedFileName(connection.GetUsername(), filesList)))
-	renderCompressedFiles(w, connection, name, filesList, nil)
+	renderCompressedFiles(w, connection, name, filesList)
 }
 
 func (s *httpdServer) handleClientSharePartialDownload(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxMultipartMem)
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestSize)
 	if err := r.ParseForm(); err != nil {
 		s.renderClientBadRequestPage(w, r, util.NewI18nError(err, util.I18nErrorInvalidForm))
 		return
@@ -974,14 +1003,22 @@ func (s *httpdServer) handleClientSharePartialDownload(w http.ResponseWriter, r 
 		s.renderClientBadRequestPage(w, r, err)
 		return
 	}
+	if err := checkZipFileNames(filesList); err != nil {
+		s.renderClientBadRequestPage(w, r, err)
+		return
+	}
 
 	if err := dataprovider.UpdateShareLastUse(&share, 1); err != nil {
 		s.renderClientMessagePage(w, r, util.I18nShareAccessErrorTitle, getRespStatus(err), err, "")
 		return
 	}
+<<<<<<< HEAD
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"",
+=======
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q",
+>>>>>>> refs/upstream-tags/v2.8.0
 		getCompressedFileName(fmt.Sprintf("share-%s", share.Name), filesList)))
-	renderCompressedFiles(w, connection, name, filesList, &share)
+	renderCompressedFiles(w, connection, name, filesList)
 }
 
 func (s *httpdServer) handleShareGetDirContents(w http.ResponseWriter, r *http.Request) {
@@ -1398,10 +1435,19 @@ func (s *httpdServer) handleClientEditFile(w http.ResponseWriter, r *http.Reques
 	defer reader.Close()
 
 	var b bytes.Buffer
-	_, err = io.Copy(&b, reader)
+	_, err = io.Copy(&b, io.LimitReader(reader, httpdMaxEditFileSize+1))
 	if err != nil {
 		s.renderClientMessagePage(w, r, util.I18nErrorEditorTitle, getRespStatus(err),
 			util.NewI18nError(err, util.I18nError500Message), "")
+		return
+	}
+	// the file can grow after the size check
+	if int64(b.Len()) > httpdMaxEditFileSize {
+		s.renderClientMessagePage(w, r, util.I18nErrorEditorTitle, http.StatusBadRequest,
+			util.NewI18nError(
+				util.NewValidationError(fmt.Sprintf("The file %q exceeds the maximum allowed size", name)),
+				util.I18nErrorEditSize,
+			), "")
 		return
 	}
 
@@ -1440,9 +1486,20 @@ func (s *httpdServer) handleClientAddShareGet(w http.ResponseWriter, r *http.Req
 			s.renderClientBadRequestPage(w, r, err)
 			return
 		}
+		if len(filesList) > dataprovider.MaxSharePaths {
+			s.renderClientBadRequestPage(w, r, util.NewValidationError(
+				fmt.Sprintf("too many shared paths, the maximum allowed is %d", dataprovider.MaxSharePaths)))
+			return
+		}
 		for _, f := range filesList {
 			if f != "" {
-				share.Paths = append(share.Paths, path.Join(dirName, f))
+				sharedPath := path.Join(dirName, f)
+				if len(sharedPath) > util.MaxPathLength {
+					s.renderClientBadRequestPage(w, r, util.NewI18nError(
+						util.NewValidationError("shared path too long"), util.I18nErrorPathInvalid))
+					return
+				}
+				share.Paths = append(share.Paths, sharedPath)
 			}
 		}
 	}
@@ -1489,6 +1546,7 @@ func (s *httpdServer) handleClientAddSharePost(w http.ResponseWriter, r *http.Re
 	share.ShareID = util.GenerateUniqueID()
 	share.LastUseAt = 0
 	share.Username = claims.Username
+	share.SetPlainPassword(share.Password)
 	if share.Password == "" {
 		if slices.Contains(claims.Permissions, sdk.WebClientShareNoPasswordDisabled) {
 			s.renderAddUpdateSharePage(w, r, share,
@@ -1517,6 +1575,10 @@ func (s *httpdServer) handleClientAddSharePost(w http.ResponseWriter, r *http.Re
 				},
 			),
 		), true)
+		return
+	}
+	if err := dataprovider.CheckShareLimits(nil, share); err != nil {
+		s.renderAddUpdateSharePage(w, r, share, util.NewI18nError(err, util.I18nErrorInvalidInput), true)
 		return
 	}
 	err = dataprovider.AddShare(share, claims.Username, ipAddr, claims.Role)
@@ -1557,6 +1619,8 @@ func (s *httpdServer) handleClientUpdateSharePost(w http.ResponseWriter, r *http
 	updatedShare.Username = claims.Username
 	if updatedShare.Password == redactedSecret {
 		updatedShare.Password = share.Password
+	} else {
+		updatedShare.SetPlainPassword(updatedShare.Password)
 	}
 	if updatedShare.Password == "" {
 		if slices.Contains(claims.Permissions, sdk.WebClientShareNoPasswordDisabled) {
@@ -1586,6 +1650,10 @@ func (s *httpdServer) handleClientUpdateSharePost(w http.ResponseWriter, r *http
 				},
 			),
 		), false)
+		return
+	}
+	if err := dataprovider.CheckShareLimits(&share, updatedShare); err != nil {
+		s.renderAddUpdateSharePage(w, r, updatedShare, util.NewI18nError(err, util.I18nErrorInvalidInput), false)
 		return
 	}
 	err = dataprovider.UpdateShare(updatedShare, claims.Username, ipAddr, claims.Role)
@@ -1666,18 +1734,26 @@ func (s *httpdServer) handleWebClientProfilePost(w http.ResponseWriter, r *http.
 		return
 	}
 	if userMerged.CanManagePublicKeys() {
-		for k := range r.Form {
+		for _, k := range sortedRepeaterKeys(r.Form) {
 			if hasPrefixAndSuffix(k, "public_keys[", "][public_key]") {
 				r.Form.Add("public_keys", r.Form.Get(k))
 			}
 		}
+		if err := dataprovider.CheckProfileItems(user.PublicKeys, r.Form["public_keys"]); err != nil {
+			s.renderClientProfilePage(w, r, util.NewI18nError(err, util.I18nErrorInvalidInput))
+			return
+		}
 		user.PublicKeys = r.Form["public_keys"]
 	}
 	if userMerged.CanManageTLSCerts() {
-		for k := range r.Form {
+		for _, k := range sortedRepeaterKeys(r.Form) {
 			if hasPrefixAndSuffix(k, "tls_certs[", "][tls_cert]") {
 				r.Form.Add("tls_certs", r.Form.Get(k))
 			}
+		}
+		if err := dataprovider.CheckProfileItems(user.Filters.TLSCerts, r.Form["tls_certs"]); err != nil {
+			s.renderClientProfilePage(w, r, util.NewI18nError(err, util.I18nErrorInvalidInput))
+			return
 		}
 		user.Filters.TLSCerts = r.Form["tls_certs"]
 	}
@@ -1685,9 +1761,13 @@ func (s *httpdServer) handleWebClientProfilePost(w http.ResponseWriter, r *http.
 		user.Filters.AllowAPIKeyAuth = r.Form.Get("allow_api_key_auth") != ""
 	}
 	if userMerged.CanChangeInfo() {
+		if err := dataprovider.CheckDescription(user.Description, r.Form.Get("description")); err != nil {
+			s.renderClientProfilePage(w, r, util.NewI18nError(err, util.I18nErrorInvalidInput))
+			return
+		}
 		user.Email = strings.TrimSpace(r.Form.Get("email"))
 		user.Description = r.Form.Get("description")
-		for k := range r.Form {
+		for _, k := range sortedRepeaterKeys(r.Form) {
 			if hasPrefixAndSuffix(k, "additional_emails[", "][additional_email]") {
 				email := strings.TrimSpace(r.Form.Get(k))
 				if email != "" {
@@ -1725,7 +1805,7 @@ func getShareFromPostFields(r *http.Request) (*dataprovider.Share, error) {
 	if err := r.ParseForm(); err != nil {
 		return share, util.NewI18nError(err, util.I18nErrorInvalidForm)
 	}
-	for k := range r.Form {
+	for _, k := range sortedRepeaterKeys(r.Form) {
 		if hasPrefixAndSuffix(k, "paths[", "][path]") {
 			r.Form.Add("paths", r.Form.Get(k))
 		}
@@ -1914,7 +1994,10 @@ func (s *httpdServer) handleClientShareLoginPost(w http.ResponseWriter, r *http.
 		s.renderShareLoginPage(w, r, util.NewI18nError(err, util.I18nErrorInvalidCSRF))
 		return
 	}
+<<<<<<< HEAD
 	_ = invalidateToken(r) // best effort: invalidates the pre-login token
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	shareID := getURLParam(r, "id")
 	share, err := dataprovider.ShareExists(shareID, "")
 	if err != nil {
@@ -1990,12 +2073,20 @@ func (s *httpdServer) handleClientCheckExist(w http.ResponseWriter, r *http.Requ
 	defer common.Connections.Remove(connection.GetID())
 
 	name := connection.User.GetCleanedPath(r.URL.Query().Get("path"))
+	files, err := getFilesToCheck(w, r)
+	if err != nil {
+		return
+	}
 
-	doCheckExist(w, r, connection, name)
+	doCheckExist(w, r, connection, name, files)
 }
 
 func (s *httpdServer) handleClientShareCheckExist(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestSize)
+	files, err := getFilesToCheck(w, r)
+	if err != nil {
+		return
+	}
 	validScopes := []dataprovider.ShareScope{dataprovider.ShareScopeReadWrite}
 	share, connection, err := s.checkPublicShare(w, r, validScopes)
 	if err != nil {
@@ -2019,23 +2110,40 @@ func (s *httpdServer) handleClientShareCheckExist(w http.ResponseWriter, r *http
 	}
 	defer common.Connections.Remove(connection.GetID())
 
-	doCheckExist(w, r, connection, name)
+	doCheckExist(w, r, connection, name, files)
 }
 
 type filesToCheck struct {
 	Files []string `json:"files"`
 }
 
-func doCheckExist(w http.ResponseWriter, r *http.Request, connection *Connection, name string) {
+func getExistKey(name string, foldNames bool) string {
+	if !foldNames {
+		return name
+	}
+	return util.FoldASCII(name)
+}
+
+func getFilesToCheck(w http.ResponseWriter, r *http.Request) ([]string, error) {
 	var filesList filesToCheck
 	err := render.DecodeJSON(r.Body, &filesList)
 	if err != nil {
 		sendAPIResponse(w, r, err, "", http.StatusBadRequest)
-		return
+		return nil, err
 	}
 	if len(filesList.Files) == 0 {
-		sendAPIResponse(w, r, errors.New("files to be checked are mandatory"), "", http.StatusBadRequest)
-		return
+		err = errors.New("files to be checked are mandatory")
+		sendAPIResponse(w, r, err, "", http.StatusBadRequest)
+		return nil, err
+	}
+	return filesList.Files, nil
+}
+
+func doCheckExist(w http.ResponseWriter, r *http.Request, connection *Connection, name string, files []string) {
+	foldNames := connection.User.FoldsNamesAt(name)
+	filesToFind := make(map[string]bool, len(files))
+	for _, f := range files {
+		filesToFind[getExistKey(f, foldNames)] = true
 	}
 
 	lister, err := connection.ListDir(name)
@@ -2048,7 +2156,11 @@ func doCheckExist(w http.ResponseWriter, r *http.Request, connection *Connection
 	found := 0
 	dataGetter := func(limit, _ int) ([]byte, int, error) {
 		contents, finished, err := nextRenderableEntries(lister, limit, func(info os.FileInfo) bool {
+<<<<<<< HEAD
 			return slices.Contains(filesList.Files, info.Name())
+=======
+			return filesToFind[getExistKey(info.Name(), foldNames)]
+>>>>>>> refs/upstream-tags/v2.8.0
 		})
 		if err != nil {
 			return nil, 0, err
@@ -2071,7 +2183,11 @@ func doCheckExist(w http.ResponseWriter, r *http.Request, connection *Connection
 		count := limit
 		// proving that a name is missing requires the whole listing, finding
 		// every checked one does not
+<<<<<<< HEAD
 		if finished || found >= len(filesList.Files) {
+=======
+		if finished || found >= len(filesToFind) {
+>>>>>>> refs/upstream-tags/v2.8.0
 			count = len(existing)
 		}
 		return data, count, err
@@ -2114,7 +2230,7 @@ func getWebTask(w http.ResponseWriter, r *http.Request) {
 
 func taskDeleteDir(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestSize)
-	connection, err := getUserConnection(w, r)
+	connection, err := getUserTaskConnection(w, r)
 	if err != nil {
 		return
 	}
@@ -2138,7 +2254,7 @@ func taskDeleteDir(w http.ResponseWriter, r *http.Request) {
 
 func taskRenameFsEntry(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestSize)
-	connection, err := getUserConnection(w, r)
+	connection, err := getUserTaskConnection(w, r)
 	if err != nil {
 		return
 	}
@@ -2163,7 +2279,7 @@ func taskRenameFsEntry(w http.ResponseWriter, r *http.Request) {
 
 func taskCopyFsEntry(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestSize)
-	connection, err := getUserConnection(w, r)
+	connection, err := getUserTaskConnection(w, r)
 	if err != nil {
 		return
 	}
@@ -2197,43 +2313,33 @@ func taskCopyFsEntry(w http.ResponseWriter, r *http.Request) {
 }
 
 func executeDeleteTask(conn *Connection, task webTaskData) {
-	done := make(chan bool)
+	defer common.Connections.Remove(conn.GetID())
 
-	defer func() {
-		close(done)
-		common.Connections.Remove(conn.GetID())
-	}()
-
-	go keepAliveTask(task, done, 2*time.Minute)
+	stopKeepAlive := startKeepAliveTask(task, conn, 2*time.Minute)
 
 	status := http.StatusOK
 	if err := conn.RemoveAll(task.Path); err != nil {
 		status = getMappedStatusCode(err)
 	}
 
-	task.Timestamp = util.GetTimeAsMsSinceEpoch(time.Now())
-	task.Status = status
+	stopKeepAlive()
+	task.setFinished(status)
 	err := webTaskMgr.Add(task)
 	conn.Log(logger.LevelDebug, "delete task finished, status: %d, update task err: %v", status, err)
 }
 
 func executeRenameTask(conn *Connection, task webTaskData) {
-	done := make(chan bool)
+	defer common.Connections.Remove(conn.GetID())
 
-	defer func() {
-		close(done)
-		common.Connections.Remove(conn.GetID())
-	}()
-
-	go keepAliveTask(task, done, 2*time.Minute)
+	stopKeepAlive := startKeepAliveTask(task, conn, 2*time.Minute)
 
 	status := http.StatusOK
 
 	if !conn.IsSameResource(task.Path, task.Target) {
 		if err := conn.Copy(task.Path, task.Target); err != nil {
 			status = getMappedStatusCode(err)
-			task.Timestamp = util.GetTimeAsMsSinceEpoch(time.Now())
-			task.Status = status
+			stopKeepAlive()
+			task.setFinished(status)
 			err = webTaskMgr.Add(task)
 			conn.Log(logger.LevelDebug, "copy step for rename task finished, status: %d, update task err: %v", status, err)
 			return
@@ -2247,34 +2353,43 @@ func executeRenameTask(conn *Connection, task webTaskData) {
 		}
 	}
 
-	task.Timestamp = util.GetTimeAsMsSinceEpoch(time.Now())
-	task.Status = status
+	stopKeepAlive()
+	task.setFinished(status)
 	err := webTaskMgr.Add(task)
 	conn.Log(logger.LevelDebug, "rename task finished, status: %d, update task err: %v", status, err)
 }
 
 func executeCopyTask(conn *Connection, task webTaskData) {
-	done := make(chan bool)
+	defer common.Connections.Remove(conn.GetID())
 
-	defer func() {
-		close(done)
-		common.Connections.Remove(conn.GetID())
-	}()
-
-	go keepAliveTask(task, done, 2*time.Minute)
+	stopKeepAlive := startKeepAliveTask(task, conn, 2*time.Minute)
 
 	status := http.StatusOK
 	if err := conn.Copy(task.Path, task.Target); err != nil {
 		status = getMappedStatusCode(err)
 	}
 
-	task.Timestamp = util.GetTimeAsMsSinceEpoch(time.Now())
-	task.Status = status
+	stopKeepAlive()
+	task.setFinished(status)
 	err := webTaskMgr.Add(task)
 	conn.Log(logger.LevelDebug, "copy task finished, status: %d, update task err: %v", status, err)
 }
 
-func keepAliveTask(task webTaskData, done chan bool, interval time.Duration) {
+func startKeepAliveTask(task webTaskData, conn *Connection, interval time.Duration) func() {
+	done := make(chan bool)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		keepAliveTask(task, conn, done, interval)
+	})
+	return func() {
+		close(done)
+		wg.Wait()
+	}
+}
+
+// keepAliveTask refreshes the task timestamp and the connection activity until
+// done is closed.
+func keepAliveTask(task webTaskData, conn *Connection, done chan bool, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer func() {
 		ticker.Stop()
@@ -2285,6 +2400,7 @@ func keepAliveTask(task webTaskData, done chan bool, interval time.Duration) {
 		case <-done:
 			return
 		case <-ticker.C:
+			conn.UpdateLastActivity()
 			task.Timestamp = util.GetTimeAsMsSinceEpoch(time.Now())
 			err := webTaskMgr.Add(task)
 			logger.Debug(logSender, task.ID, "task timestamp updated, err: %v", err)

@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bmatcuk/doublestar/v4"
 	"github.com/robfig/cron/v3"
 
 	"github.com/drakkan/sftpgo/v2/internal/kms"
@@ -304,14 +305,14 @@ type EventActionHTTPConfig struct {
 	Parts           []HTTPPart  `json:"parts,omitempty"`
 }
 
-// HasJSONBody returns true if the content type header indicates a JSON body
-func (c *EventActionHTTPConfig) HasJSONBody() bool {
+// GetContentType returns the value of the Content-Type header, if any
+func (c *EventActionHTTPConfig) GetContentType() string {
 	for _, h := range c.Headers {
 		if http.CanonicalHeaderKey(h.Key) == "Content-Type" {
-			return strings.Contains(strings.ToLower(h.Value), "application/json")
+			return h.Value
 		}
 	}
-	return false
+	return ""
 }
 
 func (c *EventActionHTTPConfig) isTimeoutNotValid() bool {
@@ -488,10 +489,8 @@ func (c *EventActionCommandConfig) validate() error {
 		}
 	}
 	c.Args = util.RemoveDuplicates(c.Args, true)
-	for _, arg := range c.Args {
-		if arg == "" {
-			return util.NewValidationError("invalid command args")
-		}
+	if slices.Contains(c.Args, "") {
+		return util.NewValidationError("invalid command args")
 	}
 	return nil
 }
@@ -543,16 +542,12 @@ func (c *EventActionEmailConfig) validate() error {
 		)
 	}
 	c.Recipients = util.RemoveDuplicates(c.Recipients, false)
-	for _, r := range c.Recipients {
-		if r == "" {
-			return util.NewValidationError("invalid email recipients")
-		}
+	if slices.Contains(c.Recipients, "") {
+		return util.NewValidationError("invalid email recipients")
 	}
 	c.Bcc = util.RemoveDuplicates(c.Bcc, false)
-	for _, r := range c.Bcc {
-		if r == "" {
-			return util.NewValidationError("invalid email bcc")
-		}
+	if slices.Contains(c.Bcc, "") {
+		return util.NewValidationError("invalid email bcc")
 	}
 	if c.Subject == "" {
 		return util.NewI18nError(
@@ -1245,8 +1240,9 @@ func (a *BaseEventAction) RenderAsJSON(reload bool) ([]byte, error) {
 		action.PrepareForRendering()
 		return json.Marshal(action)
 	}
-	a.PrepareForRendering()
-	return json.Marshal(a)
+	action := a.getACopy()
+	action.PrepareForRendering()
+	return json.Marshal(action)
 }
 
 func (a *BaseEventAction) validate() error {
@@ -1329,6 +1325,19 @@ func (a *EventAction) validateAssociation(trigger int, fsEvents []string) error 
 type ConditionPattern struct {
 	Pattern      string `json:"pattern,omitempty"`
 	InverseMatch bool   `json:"inverse_match,omitempty"`
+}
+
+// MatchConditionPattern matches name against an event condition pattern: with the
+// doublestar syntax if the pattern holds "**", as path.Match otherwise. If fold is
+// set, pattern and name are compared in lowercase ASCII.
+func MatchConditionPattern(pattern, name string, fold bool) (bool, error) {
+	if fold {
+		pattern, name = util.FoldASCII(pattern), util.FoldASCII(name)
+	}
+	if strings.Contains(pattern, "**") {
+		return doublestar.Match(pattern, name)
+	}
+	return path.Match(pattern, name)
 }
 
 func (p *ConditionPattern) validate() error {
@@ -1779,15 +1788,47 @@ func (r *EventRule) checkIPBlockedAndCertificateActions() error {
 	return nil
 }
 
+// userSpecificActionTypes defines the actions executed for a specific user
+var userSpecificActionTypes = []int{ActionTypeUserQuotaReset, ActionTypeTransferQuotaReset,
+	ActionTypeDataRetentionCheck, ActionTypeFilesystem,
+	ActionTypePasswordExpirationCheck, ActionTypeUserExpirationCheck}
+
+// idpLoginUserActionTypes defines the actions executed for the user logging in,
+// they are not supported for admin logins
+var idpLoginUserActionTypes = []int{ActionTypeUserQuotaReset, ActionTypeTransferQuotaReset,
+	ActionTypeDataRetentionCheck, ActionTypeFilesystem, ActionTypePasswordExpirationCheck,
+	ActionTypeUserExpirationCheck, ActionTypeUserInactivityCheck}
+
+// RemoveUnsupportedIDPLoginActions removes the actions that cannot be executed
+// for an IDP login of the specified account type and returns their names
+func (r *EventRule) RemoveUnsupportedIDPLoginActions(objectType string) []string {
+	isSupported := func(action EventAction) bool {
+		if action.Type == ActionTypeFolderQuotaReset {
+			return false
+		}
+		return objectType == actionObjectUser || !slices.Contains(idpLoginUserActionTypes, action.Type)
+	}
+	var removed []string
+	actions := make([]EventAction, 0, len(r.Actions))
+	for _, action := range r.Actions {
+		if isSupported(action) {
+			actions = append(actions, action)
+		} else {
+			removed = append(removed, action.Name)
+		}
+	}
+	if len(removed) > 0 {
+		r.Actions = actions
+	}
+	return removed
+}
+
 func (r *EventRule) checkProviderEventActions(providerObjectType string) error {
 	// user quota reset, transfer quota reset, data retention check and filesystem actions
 	// can be executed only if we modify a user. They will be executed for the
 	// affected user. Folder quota reset can be executed only for folders.
-	userSpecificActions := []int{ActionTypeUserQuotaReset, ActionTypeTransferQuotaReset,
-		ActionTypeDataRetentionCheck, ActionTypeFilesystem,
-		ActionTypePasswordExpirationCheck, ActionTypeUserExpirationCheck}
 	for _, action := range r.Actions {
-		if slices.Contains(userSpecificActions, action.Type) && providerObjectType != actionObjectUser {
+		if slices.Contains(userSpecificActionTypes, action.Type) && providerObjectType != actionObjectUser {
 			return fmt.Errorf("action %q, type %q is only supported for provider user events",
 				action.Name, getActionTypeAsString(action.Type))
 		}
@@ -1891,8 +1932,9 @@ func (r *EventRule) RenderAsJSON(reload bool) ([]byte, error) {
 		rule.PrepareForRendering()
 		return json.Marshal(rule)
 	}
-	r.PrepareForRendering()
-	return json.Marshal(r)
+	rule := r.getACopy()
+	rule.PrepareForRendering()
+	return json.Marshal(rule)
 }
 
 func cloneRenameConfigs(renames []RenameConfig) []RenameConfig {

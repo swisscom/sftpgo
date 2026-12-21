@@ -19,11 +19,14 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -275,6 +278,7 @@ var (
 
 type mockFTPClientContext struct {
 	lastDataChannel ftpserver.DataChannel
+	lastCommand     string
 	remoteIP        string
 	localIP         string
 	extra           any
@@ -335,7 +339,7 @@ func (cc *mockFTPClientContext) SetTLSRequirement(_ ftpserver.TLSRequirement) er
 }
 
 func (cc *mockFTPClientContext) GetLastCommand() string {
-	return ""
+	return cc.lastCommand
 }
 
 func (cc *mockFTPClientContext) GetLastDataChannel() ftpserver.DataChannel {
@@ -353,9 +357,6 @@ func (cc *mockFTPClientContext) Extra() any {
 // MockOsFs mockable OsFs
 type MockOsFs struct {
 	vfs.Fs
-	err                     error
-	statErr                 error
-	isAtomicUploadSupported bool
 }
 
 // Name returns the name for the Fs implementation
@@ -375,49 +376,34 @@ func (MockOsFs) IsConditionalUploadResumeSupported(_ int64) bool {
 }
 
 // IsAtomicUploadSupported returns true if atomic upload is supported
-func (fs MockOsFs) IsAtomicUploadSupported() bool {
-	return fs.isAtomicUploadSupported
+func (MockOsFs) IsAtomicUploadSupported() bool {
+	return false
 }
 
 // Stat returns a FileInfo describing the named file
-func (fs MockOsFs) Stat(name string) (os.FileInfo, error) {
-	if fs.statErr != nil {
-		return nil, fs.statErr
-	}
+func (MockOsFs) Stat(name string) (os.FileInfo, error) {
 	return os.Stat(name)
 }
 
 // Lstat returns a FileInfo describing the named file
-func (fs MockOsFs) Lstat(name string) (os.FileInfo, error) {
-	if fs.statErr != nil {
-		return nil, fs.statErr
-	}
+func (MockOsFs) Lstat(name string) (os.FileInfo, error) {
 	return os.Lstat(name)
 }
 
 // Remove removes the named file or (empty) directory.
-func (fs MockOsFs) Remove(name string, _ bool) error {
-	if fs.err != nil {
-		return fs.err
-	}
+func (MockOsFs) Remove(name string, _ bool) error {
 	return os.Remove(name)
 }
 
 // Rename renames (moves) source to target
-func (fs MockOsFs) Rename(source, target string, _ int) (int, int64, error) {
-	if fs.err != nil {
-		return -1, -1, fs.err
-	}
+func (MockOsFs) Rename(source, target string, _ int) (int, int64, error) {
 	err := os.Rename(source, target)
 	return -1, -1, err
 }
 
-func newMockOsFs(err, statErr error, atomicUpload bool, connectionID, rootDir string) vfs.Fs {
+func newMockOsFs(connectionID, rootDir string) vfs.Fs {
 	return &MockOsFs{
-		Fs:                      vfs.NewOsFs(connectionID, rootDir, "", nil),
-		err:                     err,
-		statErr:                 statErr,
-		isAtomicUploadSupported: atomicUpload,
+		Fs: vfs.NewOsFs(connectionID, rootDir, "", nil),
 	}
 }
 
@@ -514,6 +500,24 @@ func TestInitialization(t *testing.T) {
 	assert.Equal(t, tls.RequireAndVerifyClientCert, cfg.ClientAuth)
 
 	certMgr.Store(oldMgr)
+<<<<<<< HEAD
+=======
+}
+
+func TestConnectionID(t *testing.T) {
+	c := &Configuration{}
+	binding := Binding{
+		Port: 2121,
+	}
+	cc := &mockFTPClientContext{}
+	server1 := NewServer(c, configDir, binding, 0)
+	server2 := NewServer(c, configDir, binding, 0)
+	connID := server1.getConnectionID(cc)
+	assert.Equal(t, connID, server1.getConnectionID(cc))
+	assert.NotEqual(t, connID, server2.getConnectionID(cc))
+	assert.Equal(t, fmt.Sprintf("%s_%d", server1.idPrefix, cc.ID()), connID)
+	assert.NotEmpty(t, server1.idPrefix)
+>>>>>>> refs/upstream-tags/v2.8.0
 }
 
 func TestServerGetSettings(t *testing.T) {
@@ -734,10 +738,6 @@ func TestResolvePathErrors(t *testing.T) {
 	}
 	err = connection.Rename("", "")
 	assert.ErrorIs(t, err, common.ErrOpUnsupported)
-	err = connection.Symlink("", "")
-	if assert.Error(t, err) {
-		assert.EqualError(t, err, common.ErrGenericFailure.Error())
-	}
 	_, err = connection.Stat("")
 	if assert.Error(t, err) {
 		assert.EqualError(t, err, common.ErrGenericFailure.Error())
@@ -790,7 +790,7 @@ func TestUploadFileStatError(t *testing.T) {
 	assert.NoError(t, err)
 	err = os.Chmod(filepath.Dir(testFile), 0001)
 	assert.NoError(t, err)
-	_, err = connection.uploadFile(fs, testFile, "test", 0)
+	_, err = connection.uploadFile(fs, testFile, "test", 0, 0)
 	assert.Error(t, err)
 	err = os.Chmod(filepath.Dir(testFile), os.ModePerm)
 	assert.NoError(t, err)
@@ -831,7 +831,7 @@ func TestUploadOverwriteErrors(t *testing.T) {
 	user.Permissions["/"] = []string{dataprovider.PermAny}
 	mockCC := &mockFTPClientContext{}
 	connID := fmt.Sprintf("%v", mockCC.ID())
-	fs := newMockOsFs(nil, nil, false, connID, user.GetHomeDir())
+	fs := newMockOsFs(connID, user.GetHomeDir())
 	connection := &Connection{
 		BaseConnection: common.NewBaseConnection(connID, common.ProtocolFTP, "", "", user),
 		clientContext:  mockCC,
@@ -887,7 +887,7 @@ func TestTransferErrors(t *testing.T) {
 	user.Permissions["/"] = []string{dataprovider.PermAny}
 	mockCC := &mockFTPClientContext{}
 	connID := fmt.Sprintf("%v", mockCC.ID())
-	fs := newMockOsFs(nil, nil, false, connID, user.GetHomeDir())
+	fs := newMockOsFs(connID, user.GetHomeDir())
 	connection := &Connection{
 		BaseConnection: common.NewBaseConnection(connID, common.ProtocolFTP, "", "", user),
 	}
@@ -942,6 +942,66 @@ func TestTransferErrors(t *testing.T) {
 	tr.Connection.RemoveTransfer(tr)
 	err = os.Remove(testfile)
 	assert.NoError(t, err)
+}
+
+func TestUploadSeekExceedsLimit(t *testing.T) {
+	testfile := filepath.Join(os.TempDir(), "testfile_seek")
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username: "user",
+			HomeDir:  filepath.Clean(os.TempDir()),
+		},
+	}
+	user.Permissions = make(map[string][]string)
+	user.Permissions["/"] = []string{dataprovider.PermAny}
+	mockCC := &mockFTPClientContext{}
+	connID := fmt.Sprintf("%v", mockCC.ID())
+	fs := newMockOsFs(connID, user.GetHomeDir())
+	connection := &Connection{
+		BaseConnection: common.NewBaseConnection(connID, common.ProtocolFTP, "", "", user),
+	}
+	newUpload := func() *transfer {
+		err := os.WriteFile(testfile, []byte("12345"), 0666)
+		require.NoError(t, err)
+		file, err := os.OpenFile(testfile, os.O_WRONLY, 0666)
+		require.NoError(t, err)
+		baseTransfer := common.NewBaseTransfer(file, connection.BaseConnection, nil, testfile, testfile,
+			"/testfile_seek", common.TransferUpload, 5, 5, 5, 0, true, fs, dataprovider.TransferQuota{})
+		return newTransfer(baseTransfer, nil, nil, 5)
+	}
+	tr := newUpload()
+	pos, err := tr.Seek(5, io.SeekStart)
+	assert.NoError(t, err)
+	assert.Equal(t, int64(5), pos)
+	n, err := tr.Write([]byte("12345"))
+	assert.NoError(t, err)
+	assert.Equal(t, 5, n)
+	_, err = tr.Write([]byte("6"))
+	assert.Error(t, err)
+	assert.True(t, connection.IsQuotaExceededError(tr.ErrTransfer), "unexpected error: %v", tr.ErrTransfer)
+	info, err := os.Stat(testfile)
+	if assert.NoError(t, err) {
+		assert.Equal(t, int64(10), info.Size())
+	}
+	// the previous content is kept
+	assert.Error(t, tr.Close())
+	data, err := os.ReadFile(testfile)
+	assert.NoError(t, err)
+	assert.Equal(t, []byte("1234512345"), data)
+	// seeking beyond the end of the file is not allowed
+	tr = newUpload()
+	_, err = tr.Seek(6, io.SeekStart)
+	assert.ErrorIs(t, err, common.ErrOpUnsupported)
+	_, err = tr.Seek(-1, io.SeekStart)
+	assert.ErrorIs(t, err, common.ErrOpUnsupported)
+	_, err = tr.Seek(0, io.SeekEnd)
+	assert.ErrorIs(t, err, common.ErrOpUnsupported)
+	assert.NoError(t, tr.Close())
+	data, err = os.ReadFile(testfile)
+	assert.NoError(t, err)
+	assert.Equal(t, []byte("12345"), data)
+	assert.NoError(t, os.Remove(testfile))
+	assert.Len(t, connection.GetTransfers(), 0)
 }
 
 func TestVerifyTLSConnection(t *testing.T) {
@@ -1200,4 +1260,193 @@ func TestPassiveHost(t *testing.T) {
 	ip, err := b.getPassiveIP(nil)
 	assert.NoError(t, err, ip)
 	assert.Equal(t, "127.0.0.1", ip)
+}
+
+func TestLoginMetricsPlaceholderUnset(t *testing.T) {
+	oldConfig := common.Config
+	cfg := common.Config
+	cfg.DefenderConfig.Enabled = true
+	cfg.DefenderConfig.Driver = common.DefenderDriverMemory
+	cfg.DefenderConfig.Threshold = 100
+	cfg.DefenderConfig.ScoreInvalid = 2
+	cfg.DefenderConfig.ScoreValid = 2
+	err := common.Initialize(cfg, 0)
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		err := common.Initialize(oldConfig, 0)
+		assert.NoError(t, err)
+	})
+
+	ip := "172.16.34.7"
+	user := dataprovider.User{}
+	user.Username = "ftp_metrics_user"
+	c := &Connection{BaseConnection: common.NewBaseConnection("", common.ProtocolFTP, "", "", user)}
+
+	updateLoginMetrics(&user, ip, dataprovider.LoginMethodPassword, dataprovider.ErrPlaceholderUnset, c)
+	hosts, err := common.GetDefenderHosts()
+	assert.NoError(t, err)
+	assert.Empty(t, hosts)
+
+	updateLoginMetrics(&user, ip, dataprovider.LoginMethodPassword, dataprovider.ErrInvalidCredentials, c)
+	hosts, err = common.GetDefenderHosts()
+	assert.NoError(t, err)
+	assert.Len(t, hosts, 1)
+	common.DeleteDefenderHost(ip)
+}
+
+func TestTransferAbortSignal(t *testing.T) {
+	testfile := "testfile_abort"
+	file, err := os.Create(testfile)
+	assert.NoError(t, err)
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username: "user",
+			HomeDir:  filepath.Clean(os.TempDir()),
+		},
+	}
+	user.Permissions = make(map[string][]string)
+	user.Permissions["/"] = []string{dataprovider.PermAny}
+	mockCC := &mockFTPClientContext{}
+	connID := fmt.Sprintf("%v", mockCC.ID())
+	fs := newMockOsFs(connID, user.GetHomeDir())
+	connection := &Connection{
+		BaseConnection: common.NewBaseConnection(connID, common.ProtocolFTP, "", "", user),
+	}
+	baseTransfer := common.NewBaseTransfer(file, connection.BaseConnection, nil, file.Name(), file.Name(), testfile,
+		common.TransferUpload, 0, 0, 0, 0, false, fs, dataprovider.TransferQuota{})
+	tr := newTransfer(baseTransfer, nil, nil, 0)
+	n, err := tr.Write([]byte("test"))
+	assert.NoError(t, err)
+	assert.Equal(t, 4, n)
+	tr.SignalClose(common.ErrQuotaExceeded)
+	_, err = tr.Write([]byte("test"))
+	assert.ErrorIs(t, err, common.ErrQuotaExceeded)
+	assert.ErrorIs(t, tr.ErrTransfer, common.ErrQuotaExceeded)
+	err = tr.Close()
+	assert.Error(t, err)
+
+	// the quota error removed the partial upload, recreate the file for the download
+	err = os.WriteFile(testfile, []byte("test data"), 0666)
+	assert.NoError(t, err)
+	file, err = os.Open(testfile)
+	require.NoError(t, err)
+	baseTransfer = common.NewBaseTransfer(file, connection.BaseConnection, nil, file.Name(), file.Name(), testfile,
+		common.TransferDownload, 0, 0, 0, 0, false, fs, dataprovider.TransferQuota{})
+	tr = newTransfer(baseTransfer, nil, nil, 0)
+	buf := make([]byte, 4)
+	n, err = tr.Read(buf)
+	assert.NoError(t, err)
+	assert.Equal(t, 4, n)
+	tr.SignalClose(common.ErrReadQuotaExceeded)
+	_, err = tr.Read(buf)
+	assert.ErrorIs(t, err, common.ErrReadQuotaExceeded)
+	assert.ErrorIs(t, tr.ErrTransfer, common.ErrReadQuotaExceeded)
+	err = tr.Close()
+	assert.Error(t, err)
+	assert.Len(t, connection.GetTransfers(), 0)
+
+	err = os.Remove(testfile)
+	assert.NoError(t, err)
+}
+
+func TestPassivePortMultiplexingConfig(t *testing.T) {
+	c := &Configuration{
+		Bindings:         []Binding{{Port: 2121}, {Port: 0}, {Port: 2122}},
+		PassivePortRange: PortRange{Start: 50000, End: 50010},
+	}
+	assert.NoError(t, c.checkPassivePortMultiplexing())
+	c.PassivePortMultiplexing = true
+	assert.ErrorContains(t, c.checkPassivePortMultiplexing(), "single FTP binding")
+	c.Bindings[2].Port = 0
+	assert.NoError(t, c.checkPassivePortMultiplexing())
+	c.Bindings[0].PassiveConnectionsSecurity = 1
+	assert.ErrorContains(t, c.checkPassivePortMultiplexing(), "passive_connections_security")
+	c.Bindings[0].PassiveConnectionsSecurity = 0
+	for _, portRange := range []PortRange{{}, {Start: 50010, End: 50000}, {Start: 65000, End: 65536}} {
+		c.PassivePortRange = portRange
+		assert.ErrorContains(t, c.checkPassivePortMultiplexing(), "valid passive port range")
+	}
+
+	c.PassivePortRange = PortRange{Start: 50000, End: 50010}
+	server := NewServer(c, configDir, c.Bindings[0], 0)
+	settings, err := server.GetSettings()
+	require.NoError(t, err)
+	assert.True(t, settings.PassiveTransferPortMultiplexing)
+}
+
+func TestCheckRestartOffset(t *testing.T) {
+	connection := &Connection{
+		BaseConnection: common.NewBaseConnection("", common.ProtocolFTP, "", "", dataprovider.User{}),
+	}
+	assert.NoError(t, connection.checkRestartOffset("/file", 0, 0))
+	assert.NoError(t, connection.checkRestartOffset("/file", 10, 10))
+	assert.NoError(t, connection.checkRestartOffset("/file", 5, 10))
+	assert.ErrorIs(t, connection.checkRestartOffset("/file", 11, 10), common.ErrOpUnsupported)
+	assert.ErrorIs(t, connection.checkRestartOffset("/file", 1, 0), common.ErrOpUnsupported)
+	assert.ErrorIs(t, connection.checkRestartOffset("/file", -1, 10), common.ErrOpUnsupported)
+}
+
+type mockDirLister struct {
+	remaining int
+}
+
+func (l *mockDirLister) Next(limit int) ([]os.FileInfo, error) {
+	n := min(limit, l.remaining)
+	l.remaining -= n
+	files := make([]os.FileInfo, 0, n)
+	for i := range n {
+		files = append(files, vfs.NewFileInfo(fmt.Sprintf("file%d", i), false, 0, time.Now(), false))
+	}
+	if l.remaining == 0 {
+		return files, io.EOF
+	}
+	return files, nil
+}
+
+func (l *mockDirLister) Close() error {
+	return nil
+}
+
+func TestWildcardListLimits(t *testing.T) {
+	mockCC := &mockFTPClientContext{lastCommand: "LIST"}
+	connID := fmt.Sprintf("2_%v", mockCC.ID())
+	connection := &Connection{
+		BaseConnection: common.NewBaseConnection(connID, common.ProtocolFTP, "", "", dataprovider.User{}),
+		clientContext:  mockCC,
+	}
+	pattern := strings.Repeat("a", maxWildcardPatternLength-1) + "*"
+	assert.True(t, connection.isListDirWithWildcards(pattern))
+	assert.False(t, connection.isListDirWithWildcards("a"+pattern))
+
+	files, err := connection.consumeDirLister(&mockDirLister{remaining: maxWildcardListEntries}, "/",
+		maxWildcardListEntries)
+	assert.NoError(t, err)
+	assert.Len(t, files, maxWildcardListEntries)
+	_, err = connection.consumeDirLister(&mockDirLister{remaining: maxWildcardListEntries + 1}, "/",
+		maxWildcardListEntries)
+	assert.ErrorContains(t, err, "too many directory entries")
+	files, err = connection.consumeDirLister(&mockDirLister{remaining: maxWildcardListEntries + 1}, "/",
+		maxDirListEntries)
+	assert.NoError(t, err)
+	assert.Len(t, files, maxWildcardListEntries+1)
+}
+
+func TestPatternDirLister(t *testing.T) {
+	for _, relativeBase := range []string{"", "../../t"} {
+		lister := &patternDirLister{
+			DirLister:    &mockDirLister{remaining: 15},
+			pattern:      "file1*",
+			relativeBase: relativeBase,
+		}
+		files, err := lister.Next(vfs.ListerBatchSize)
+		assert.ErrorIs(t, err, io.EOF)
+		if assert.Len(t, files, 6) {
+			assert.Equal(t, path.Join(relativeBase, "file1"), files[0].Name())
+			for _, fi := range files[1:] {
+				assert.Equal(t, path.Join(relativeBase, path.Base(fi.Name())), fi.Name())
+				assert.True(t, strings.HasPrefix(path.Base(fi.Name()), "file1"))
+			}
+		}
+	}
 }

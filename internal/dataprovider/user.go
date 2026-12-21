@@ -95,6 +95,7 @@ const (
 
 var (
 	errNoMatchingVirtualFolder = errors.New("no matching virtual folder found")
+	errUnusableVirtualFolder   = errors.New("virtual folder mount cannot be served")
 	permsRenameAny             = []string{PermRename, PermRenameDirs, PermRenameFiles}
 	permsDeleteAny             = []string{PermDelete, PermDeleteDirs, PermDeleteFiles}
 )
@@ -129,7 +130,7 @@ type UserFilters struct {
 	// AdditionalEmails defines additional email addresses
 	AdditionalEmails []string `json:"additional_emails,omitempty"`
 	// Time-based one time passwords configuration
-	TOTPConfig UserTOTPConfig `json:"totp_config,omitempty"`
+	TOTPConfig UserTOTPConfig `json:"totp_config"`
 	// Recovery codes to use if the user loses access to their second factor auth device.
 	// Each code can only be used once, you should use these codes to login and disable or
 	// reset 2FA for your account
@@ -152,6 +153,9 @@ type User struct {
 	fsCache *fsCache `json:"-"`
 	// true if group settings are already applied for this user
 	groupSettingsApplied bool `json:"-"`
+	// plainPassword is true if the password is the one provided at login and
+	// so it is plain text, even if it looks like a hash
+	plainPassword bool `json:"-"`
 	// in multi node setups we mark the user as deleted to be able to update the webdav cache
 	DeletedAt int64 `json:"-"`
 }
@@ -201,8 +205,7 @@ func (u *User) getRootFs(connectionID string) (fs vfs.Fs, err error) {
 
 func (u *User) checkDirWithParents(virtualDirPath, connectionID string) error {
 	dirs := util.GetDirsForVirtualPath(virtualDirPath)
-	for idx := len(dirs) - 1; idx >= 0; idx-- {
-		vPath := dirs[idx]
+	for _, vPath := range slices.Backward(dirs) {
 		if vPath == "/" {
 			continue
 		}
@@ -241,6 +244,7 @@ func (u *User) checkLocalHomeDir(connectionID string) {
 		return
 	default:
 		osFs := vfs.NewOsFs(connectionID, u.GetHomeDir(), "", nil)
+		defer osFs.Close()
 		osFs.CheckRootPath(u.Username, u.GetUID(), u.GetGID())
 	}
 }
@@ -255,20 +259,17 @@ func (u *User) checkRootPath(connectionID string) error {
 	return nil
 }
 
+func (u *User) getLastLoginDelay() time.Duration {
+	return max(lastLoginMinDelay, time.Duration(u.Filters.ExternalAuthCacheTime)*time.Second)
+}
+
 // CheckFsRoot check the root directory for the main fs and the virtual folders.
 // It returns an error if the main filesystem cannot be created
 func (u *User) CheckFsRoot(connectionID string) error {
 	if u.Filters.DisableFsChecks {
 		return nil
 	}
-	delay := lastLoginMinDelay
-	if u.Filters.ExternalAuthCacheTime > 0 {
-		cacheTime := time.Duration(u.Filters.ExternalAuthCacheTime) * time.Second
-		if cacheTime > delay {
-			delay = cacheTime
-		}
-	}
-	if isLastActivityRecent(u.LastLogin, delay) {
+	if isLastActivityRecent(u.LastLogin, u.getLastLoginDelay()) {
 		if u.LastLogin > u.UpdatedAt {
 			if config.IsShared == 1 {
 				u.checkLocalHomeDir(connectionID)
@@ -292,6 +293,9 @@ func (u *User) CheckFsRoot(connectionID string) error {
 		fs, err := u.GetFilesystemForPath(v.VirtualPath, connectionID)
 		if err == nil {
 			fs.CheckRootPath(u.Username, u.GetUID(), u.GetGID())
+		} else {
+			logger.Warn(logSender, connectionID, "user %q: cannot create filesystem for virtual folder %q: %v",
+				u.Username, v.VirtualPath, err)
 		}
 		// now check intermediary folders
 		err = u.checkDirWithParents(path.Dir(v.VirtualPath), connectionID)
@@ -427,7 +431,7 @@ func (u *User) CheckMaxShareExpiration(expiresAt time.Time) error {
 	maxAllowedExpiration := time.Now().Add(24 * time.Hour * time.Duration(u.Filters.MaxSharesExpiration+1))
 	maxAllowedExpiration = time.Date(maxAllowedExpiration.Year(), maxAllowedExpiration.Month(),
 		maxAllowedExpiration.Day(), 0, 0, 0, 0, maxAllowedExpiration.Location())
-	if util.GetTimeAsMsSinceEpoch(expiresAt) == 0 || expiresAt.After(maxAllowedExpiration) {
+	if util.GetTimeAsMsSinceEpoch(expiresAt) <= 0 || expiresAt.After(maxAllowedExpiration) {
 		return util.NewValidationError(fmt.Sprintf("the share must expire before %s", maxAllowedExpiration.Format(time.DateOnly)))
 	}
 	return nil
@@ -459,17 +463,22 @@ func (u *User) GetSubDirPermissions() []sdk.DirectoryPermissions {
 }
 
 func (u *User) setAnonymousSettings() {
-	for k := range u.Permissions {
-		u.Permissions[k] = []string{PermListItems, PermDownload}
+	if u.Permissions != nil {
+		permissions := make(map[string][]string, len(u.Permissions))
+		for k := range u.Permissions {
+			permissions[k] = []string{PermListItems, PermDownload}
+		}
+		u.Permissions = permissions
 	}
-	u.Filters.DeniedProtocols = append(u.Filters.DeniedProtocols, protocolSSH, protocolHTTP)
-	u.Filters.DeniedProtocols = util.RemoveDuplicates(u.Filters.DeniedProtocols, false)
+	u.Filters.DeniedProtocols = util.RemoveDuplicates(slices.Concat(u.Filters.DeniedProtocols,
+		[]string{protocolSSH, protocolHTTP}), false)
+	deniedLoginMethods := slices.Clone(u.Filters.DeniedLoginMethods)
 	for _, method := range ValidLoginMethods {
 		if method != LoginMethodPassword {
-			u.Filters.DeniedLoginMethods = append(u.Filters.DeniedLoginMethods, method)
+			deniedLoginMethods = append(deniedLoginMethods, method)
 		}
 	}
-	u.Filters.DeniedLoginMethods = util.RemoveDuplicates(u.Filters.DeniedLoginMethods, false)
+	u.Filters.DeniedLoginMethods = util.RemoveDuplicates(deniedLoginMethods, false)
 }
 
 // RenderAsJSON implements the renderer interface used within plugins
@@ -483,8 +492,9 @@ func (u *User) RenderAsJSON(reload bool) ([]byte, error) {
 		user.PrepareForRendering()
 		return json.Marshal(user)
 	}
-	u.PrepareForRendering()
-	return json.Marshal(u)
+	user := u.getACopy()
+	user.PrepareForRendering()
+	return json.Marshal(user)
 }
 
 // PrepareForRendering prepares a user for rendering.
@@ -574,6 +584,13 @@ func (u *User) GetPermissionsForPath(p string) []string {
 		// fallback permissions
 		permissions = perms
 	}
+	if len(p) > util.MaxPathLength {
+		return []string{}
+	}
+	p, ok := u.keyPath(p, permissionKeys)
+	if !ok {
+		return []string{}
+	}
 	dirsForPath := util.GetDirsForVirtualPath(p)
 	// dirsForPath contains all the dirs for a given path in reverse order
 	// for example if the path is: /1/2/3/4 it contains:
@@ -583,10 +600,22 @@ func (u *User) GetPermissionsForPath(p string) []string {
 		if perms, ok := u.Permissions[dirsForPath[idx]]; ok {
 			return perms
 		}
-		for dir, perms := range u.Permissions {
-			if match, err := path.Match(dir, dirsForPath[idx]); err == nil && match {
-				return perms
+		// wildcard keys are matched in lowercase ASCII on Windows and macOS local storage.
+		// If several match, the longest applies, then the first in string order
+		fold, foldChecked := false, false
+		matchedKey := ""
+		for dir := range u.Permissions {
+			if namesFoldPlatform && !foldChecked && strings.ContainsAny(dir, `*?[\`) {
+				fold, foldChecked = u.FoldsNamesAt(dirsForPath[idx]), true
 			}
+			if match, err := matchPermissionKey(dir, dirsForPath[idx], fold); err == nil && match {
+				if matchedKey == "" || len(dir) > len(matchedKey) || (len(dir) == len(matchedKey) && dir < matchedKey) {
+					matchedKey = dir
+				}
+			}
+		}
+		if matchedKey != "" {
+			return u.Permissions[matchedKey]
 		}
 	}
 	return permissions
@@ -648,9 +677,21 @@ func (u *User) GetFilesystemForPath(virtualPath, connectionID string) (vfs.Fs, e
 	var folder vfs.VirtualFolder
 	hasFolder := false
 	if len(u.VirtualFolders) > 0 {
+<<<<<<< HEAD
 		if f, err := u.GetVirtualFolderForPath(virtualPath); err == nil {
 			folder = f
 			hasFolder = true
+=======
+		f, err := u.GetVirtualFolderForPath(virtualPath)
+		switch {
+		case err == nil:
+			folder = f
+			hasFolder = true
+		case !errors.Is(err, errNoMatchingVirtualFolder):
+			// the path belongs to a mount that cannot be served: it must
+			// not fall through to the root filesystem
+			return nil, err
+>>>>>>> refs/upstream-tags/v2.8.0
 		}
 	}
 	cacheKey := "/"
@@ -706,11 +747,37 @@ func (u *User) GetVirtualFolderForPath(virtualPath string) (vfs.VirtualFolder, e
 		for idx := range u.VirtualFolders {
 			v := &u.VirtualFolders[idx]
 			if v.VirtualPath == dirsForPath[index] {
+				if v.Subpath != "" {
+					if !isCanonicalSubPath(v.Subpath) || v.FsConfig.Provider == sdk.HTTPFilesystemProvider {
+						return folder, fmt.Errorf("%w: mount %q, subpath %q", errUnusableVirtualFolder,
+							v.VirtualPath, v.Subpath)
+					}
+					return v.WithSubPath(v.Subpath, v.VirtualPath), nil
+				}
 				return *v, nil
 			}
 		}
 	}
 	return folder, errNoMatchingVirtualFolder
+}
+
+func isCanonicalSubPath(s string) bool {
+	if len(s) < 2 || s[0] != '/' {
+		return false
+	}
+	start := 1
+	for i := 1; i <= len(s); i++ {
+		if i == len(s) || s[i] == '/' {
+			seg := s[start:i]
+			if seg == "" || seg == "." || seg == ".." {
+				return false
+			}
+			start = i + 1
+		} else if s[i] == '\\' {
+			return false
+		}
+	}
+	return true
 }
 
 // ScanQuota scans the user home dir and virtual folders, included in its quota,
@@ -726,11 +793,14 @@ func (u *User) ScanQuota() (int, int64, error) {
 	if err != nil {
 		return numFiles, size, err
 	}
+	// quota is folder-wide.
+	scannedFolders := make(map[string]bool)
 	for idx := range u.VirtualFolders {
 		v := &u.VirtualFolders[idx]
-		if !v.IsIncludedInUserQuota() {
+		if !v.IsIncludedInUserQuota() || scannedFolders[v.Name] {
 			continue
 		}
+		scannedFolders[v.Name] = true
 		num, s, err := v.ScanQuota()
 		if err != nil {
 			return numFiles, size, err
@@ -813,7 +883,7 @@ func (u *User) GetVirtualFoldersInfo(virtualPath string) []os.FileInfo {
 func (u *User) FilterListDir(dirContents []os.FileInfo, virtualPath string) []os.FileInfo {
 	filter := u.getPatternsFilterForPath(virtualPath)
 	if !u.hasVirtualDirs() && filter.DenyPolicy != sdk.DenyPolicyHide {
-		return dirContents
+		return removeUnreachableNames(dirContents)
 	}
 	vdirs := make(map[string]bool)
 	for dir := range u.GetVirtualFoldersInPath(virtualPath) {
@@ -829,15 +899,17 @@ func (u *User) FilterListDir(dirContents []os.FileInfo, virtualPath string) []os
 	validIdx := 0
 	for idx := range dirContents {
 		fi := dirContents[idx]
+		name := fi.Name()
 
-		if fi.Name() != "." && fi.Name() != ".." {
-			if _, ok := vdirs[fi.Name()]; ok {
+		if !isReachableName(name) {
+			continue
+		}
+		if _, ok := vdirs[name]; ok {
+			continue
+		}
+		if filter.DenyPolicy == sdk.DenyPolicyHide {
+			if !filter.CheckAllowed(name) {
 				continue
-			}
-			if filter.DenyPolicy == sdk.DenyPolicyHide {
-				if !filter.CheckAllowed(fi.Name()) {
-					continue
-				}
 			}
 		}
 		dirContents[validIdx] = fi
@@ -847,6 +919,27 @@ func (u *User) FilterListDir(dirContents []os.FileInfo, virtualPath string) []os
 	return dirContents[:validIdx]
 }
 
+func isReachableName(name string) bool {
+	return strings.IndexByte(name, '\\') < 0
+}
+
+func removeUnreachableNames(dirContents []os.FileInfo) []os.FileInfo {
+	for idx, fi := range dirContents {
+		if isReachableName(fi.Name()) {
+			continue
+		}
+		validIdx := idx
+		for _, entry := range dirContents[idx+1:] {
+			if isReachableName(entry.Name()) {
+				dirContents[validIdx] = entry
+				validIdx++
+			}
+		}
+		return dirContents[:validIdx]
+	}
+	return dirContents
+}
+
 // IsMappedPath returns true if the specified filesystem path has a virtual folder mapping.
 // The filesystem path must be cleaned before calling this method
 func (u *User) IsMappedPath(fsPath string) bool {
@@ -854,6 +947,13 @@ func (u *User) IsMappedPath(fsPath string) bool {
 		v := &u.VirtualFolders[idx]
 		if fsPath == v.MappedPath {
 			return true
+		}
+		// for local and CryptFs mappings the subpath backing directory is
+		// the mount root
+		if v.Subpath != "" && v.IsLocalOrLocalCrypted() {
+			if fsPath == filepath.Join(v.MappedPath, v.Subpath) {
+				return true
+			}
 		}
 	}
 	return false
@@ -887,22 +987,48 @@ func (u *User) HasVirtualFoldersInside(virtualPath string) bool {
 	return false
 }
 
-// HasPermissionsInside returns true if the specified virtualPath has no permissions itself and
-// no subdirs with defined permissions
-func (u *User) HasPermissionsInside(virtualPath string) bool {
+// HasRenameRestrictionsInside returns true if permissions that do not allow
+// renaming both files and directories are defined for the specified virtualPath
+func (u *User) HasRenameRestrictionsInside(virtualPath string) bool {
+	virtualPath, ok := u.keyPath(virtualPath, permissionKeys)
+	if !ok {
+		return true
+	}
+	fold := u.FoldsNamesAt(virtualPath)
 	for dir, perms := range u.Permissions {
-		if len(perms) == 1 && perms[0] == PermAny {
+		if permsAllowRenameAll(perms) {
 			continue
 		}
-		if dir == virtualPath {
+		if isPermissionPathInside(dir, virtualPath, fold) {
 			return true
-		} else if len(dir) > len(virtualPath) {
-			if strings.HasPrefix(dir, virtualPath+"/") {
-				return true
-			}
 		}
 	}
 	return false
+}
+
+func isPermissionPathInside(key, virtualPath string, fold bool) bool {
+	if virtualPath == "/" {
+		return true
+	}
+	prefix := virtualPath + "/"
+	if strings.ContainsAny(key, `[\`) {
+		literal := key[:strings.IndexAny(key, `*?[\`)]
+		if fold {
+			prefix, literal = util.FoldASCII(prefix), util.FoldASCII(literal)
+		}
+		return strings.HasPrefix(prefix, literal) || strings.HasPrefix(literal, prefix)
+	}
+	keyDirs := util.GetDirsForVirtualPath(key)
+	dirs := util.GetDirsForVirtualPath(virtualPath)
+	if len(keyDirs) < len(dirs) {
+		return false
+	}
+	ancestor := keyDirs[len(keyDirs)-len(dirs)]
+	if fold && !strings.ContainsAny(ancestor, `*?[\`) {
+		return util.EqualFoldASCII(ancestor, virtualPath)
+	}
+	match, err := matchPermissionKey(ancestor, virtualPath, fold)
+	return err == nil && match
 }
 
 // HasPerm returns true if the user has the given permission or any permission
@@ -965,7 +1091,10 @@ func (u *User) HasPermsDeleteAll(path string) bool {
 // HasPermsRenameAll returns true if the user can rename both files and directories
 // for the given path
 func (u *User) HasPermsRenameAll(path string) bool {
-	perms := u.GetPermissionsForPath(path)
+	return permsAllowRenameAll(u.GetPermissionsForPath(path))
+}
+
+func permsAllowRenameAll(perms []string) bool {
 	canRenameFiles := false
 	canRenameDirs := false
 	for _, permission := range perms {
@@ -1058,6 +1187,21 @@ func (u *User) GetAllowedLoginMethods() []string {
 }
 
 func (u *User) getPatternsFilterForPath(virtualPath string) sdk.PatternsFilter {
+	if len(u.Filters.FilePatterns) == 0 {
+		return sdk.PatternsFilter{}
+	}
+	keyPath, ok := u.keyPath(virtualPath, patternKeys)
+	if !ok {
+		return denyAllPatternsFilter(virtualPath)
+	}
+	return u.getPatternsFilterForKeyPath(keyPath)
+}
+
+func denyAllPatternsFilter(virtualPath string) sdk.PatternsFilter {
+	return sdk.PatternsFilter{Path: virtualPath, DeniedPatterns: []string{"*"}, DenyPolicy: sdk.DenyPolicyHide}
+}
+
+func (u *User) getPatternsFilterForKeyPath(virtualPath string) sdk.PatternsFilter {
 	var filter sdk.PatternsFilter
 	if len(u.Filters.FilePatterns) == 0 {
 		return filter
@@ -1089,6 +1233,14 @@ func (u *User) FilePatternsScopeChanges(virtualSourcePath, virtualTargetPath str
 	if len(u.Filters.FilePatterns) == 0 {
 		return false
 	}
+<<<<<<< HEAD
+=======
+	virtualSourcePath, okSource := u.keyPath(virtualSourcePath, patternKeys)
+	virtualTargetPath, okTarget := u.keyPath(virtualTargetPath, patternKeys)
+	if !okSource || !okTarget {
+		return true
+	}
+>>>>>>> refs/upstream-tags/v2.8.0
 	for idx := range u.Filters.FilePatterns {
 		p := u.Filters.FilePatterns[idx].Path
 		// a filter defined on the moved tree stays behind, one defined on the
@@ -1099,8 +1251,13 @@ func (u *User) FilePatternsScopeChanges(virtualSourcePath, virtualTargetPath str
 		}
 	}
 	// the inherited filter must be the same on both sides
+<<<<<<< HEAD
 	return u.getPatternsFilterForPath(virtualSourcePath).Path !=
 		u.getPatternsFilterForPath(virtualTargetPath).Path
+=======
+	return u.getPatternsFilterForKeyPath(virtualSourcePath).Path !=
+		u.getPatternsFilterForKeyPath(virtualTargetPath).Path
+>>>>>>> refs/upstream-tags/v2.8.0
 }
 
 func (u *User) isDirHidden(virtualPath string) bool {
@@ -1114,7 +1271,11 @@ func (u *User) isDirHidden(virtualPath string) bool {
 		// The name of a directory is governed by the filter defined for its
 		// parent: the filter defined for the directory itself describes the
 		// entries it carries, not its own name.
+<<<<<<< HEAD
 		filter := u.getPatternsFilterForPath(path.Dir(dirPath))
+=======
+		filter := u.getPatternsFilterForKeyPath(path.Dir(dirPath))
+>>>>>>> refs/upstream-tags/v2.8.0
 		if filter.DenyPolicy == sdk.DenyPolicyHide {
 			if !filter.CheckAllowed(path.Base(dirPath)) {
 				return true
@@ -1134,11 +1295,20 @@ func (u *User) getMinPasswordEntropy() float64 {
 // IsFileAllowed returns true if the specified file is allowed by the file restrictions filters.
 // The second parameter returned is the deny policy
 func (u *User) IsFileAllowed(virtualPath string) (bool, int) {
-	dirPath := path.Dir(virtualPath)
+	if len(virtualPath) > util.MaxPathLength {
+		return false, sdk.DenyPolicyHide
+	}
+	if len(u.Filters.FilePatterns) == 0 {
+		return true, sdk.DenyPolicyDefault
+	}
+	dirPath, ok := u.keyPath(path.Dir(virtualPath), patternKeys)
+	if !ok {
+		return false, sdk.DenyPolicyDefault
+	}
 	if u.isDirHidden(dirPath) {
 		return false, sdk.DenyPolicyHide
 	}
-	filter := u.getPatternsFilterForPath(dirPath)
+	filter := u.getPatternsFilterForKeyPath(dirPath)
 	return filter.CheckAllowed(path.Base(virtualPath)), filter.DenyPolicy
 }
 
@@ -1288,6 +1458,9 @@ func (u *User) PasswordExpiresIn() int {
 
 // MustChangePassword returns true if the user must change the password
 func (u *User) MustChangePassword() bool {
+	if u.HasExternalPasswordAuth() {
+		return false
+	}
 	if u.Filters.RequirePasswordChange {
 		return true
 	}
@@ -1364,10 +1537,9 @@ func (u *User) IsLoginFromAddrAllowed(remoteAddr string) bool {
 		return true
 	}
 	remoteIP := net.ParseIP(util.GetIPFromRemoteAddress(remoteAddr))
-	// if remoteIP is invalid we allow login, this should never happen
 	if remoteIP == nil {
-		logger.Warn(logSender, "", "login allowed for invalid IP. remote address: %q", remoteAddr)
-		return true
+		logger.Warn(logSender, "", "login denied for invalid IP. remote address: %q", remoteAddr)
+		return false
 	}
 	for _, IPMask := range u.Filters.AllowedIP {
 		_, IPNet, err := net.ParseCIDR(IPMask)
@@ -1483,6 +1655,27 @@ func (u *User) HasExternalAuth() bool {
 	return plugin.Handler.HasAuthenticators()
 }
 
+// HasExternalPasswordAuth returns true if the password logins of this user are
+// verified by the external authentication hook or by a plugin
+func (u *User) HasExternalPasswordAuth() bool {
+	if u.Filters.Hooks.ExternalAuthDisabled {
+		return false
+	}
+	if plugin.Handler.HasAuthScope(plugin.AuthScopePassword) {
+		return true
+	}
+	return config.ExternalAuthHook != "" && (config.ExternalAuthScope == 0 || config.ExternalAuthScope&1 != 0)
+}
+
+// EffectiveWebClientPermissions returns the WebClient permissions for the token
+// claims: the password change is disabled if the password is verified externally
+func (u *User) EffectiveWebClientPermissions() []string {
+	if !u.HasExternalPasswordAuth() || slices.Contains(u.Filters.WebClient, sdk.WebClientPasswordChangeDisabled) {
+		return u.Filters.WebClient
+	}
+	return append(slices.Clone(u.Filters.WebClient), sdk.WebClientPasswordChangeDisabled)
+}
+
 // CountUnusedRecoveryCodes returns the number of unused recovery codes
 func (u *User) CountUnusedRecoveryCodes() int {
 	unused := 0
@@ -1558,6 +1751,11 @@ func (u *User) applyGroupSettings(groupsMapping map[string]Group) {
 		return
 	}
 	replacer := u.getGroupPlacehodersReplacer()
+	defer func() {
+		if replacer.err != nil {
+			providerLog(logger.LevelError, "unable to apply group settings to user %q: %v", u.Username, replacer.err)
+		}
+	}()
 	for _, g := range u.Groups {
 		if g.Type == sdk.GroupTypePrimary {
 			if group, ok := groupsMapping[g.Name]; ok {
@@ -1626,22 +1824,62 @@ func (u *User) loadAndApplyGroupSettings() error {
 		g := groups[idx]
 		u.mergeAdditiveProperties(&g, sdk.GroupTypeSecondary, replacer)
 	}
+	if replacer.err != nil {
+		providerLog(logger.LevelError, "unable to apply group settings to user %q: %v", u.Username, replacer.err)
+		return replacer.err
+	}
 	u.removeDuplicatesAfterGroupMerge()
 	return nil
 }
 
-func (u *User) getGroupPlacehodersReplacer() *strings.Replacer {
-	return strings.NewReplacer("%username%", u.Username, "%role%", u.Role)
+type groupRenderer struct {
+	*strings.Replacer
+	user *User
+	err  error
 }
 
-func (u *User) replacePlaceholder(value string, replacer *strings.Replacer) string {
+func (r *groupRenderer) render(value string) string {
 	if value == "" {
 		return value
 	}
-	return replacer.Replace(value)
+	if r.user.Role == "" && strings.Contains(value, "%role%") {
+		r.fail(value)
+		return value
+	}
+	return r.Replacer.Replace(value)
 }
 
-func (u *User) replaceFsConfigPlaceholders(fsConfig vfs.Filesystem, replacer *strings.Replacer) vfs.Filesystem {
+func (r *groupRenderer) fail(value string) {
+	r.failWith(value, ErrPlaceholderUnset)
+}
+
+func (r *groupRenderer) renderLocalPath(value string) string {
+	rendered := r.render(value)
+	if strings.Count(rendered, "~") != strings.Count(value, "~") {
+		r.failWith(value, ErrPlaceholderValue)
+		return value
+	}
+	return rendered
+}
+
+func (r *groupRenderer) failWith(value string, err error) {
+	if r.err == nil {
+		r.err = fmt.Errorf("%w: %q", err, value)
+	}
+}
+
+func (u *User) getGroupPlacehodersReplacer() *groupRenderer {
+	return &groupRenderer{
+		Replacer: strings.NewReplacer("%username%", u.Username, "%role%", u.Role),
+		user:     u,
+	}
+}
+
+func (u *User) replacePlaceholder(value string, replacer *groupRenderer) string {
+	return replacer.render(value)
+}
+
+func (u *User) replaceFsConfigPlaceholders(fsConfig vfs.Filesystem, replacer *groupRenderer) vfs.Filesystem {
 	switch fsConfig.Provider {
 	case sdk.S3FilesystemProvider:
 		fsConfig.S3Config.KeyPrefix = u.replacePlaceholder(fsConfig.S3Config.KeyPrefix, replacer)
@@ -1669,9 +1907,9 @@ func (u *User) mergeCryptFsConfig(group *Group) {
 	}
 }
 
-func (u *User) mergeWithPrimaryGroup(group *Group, replacer *strings.Replacer) {
+func (u *User) mergeWithPrimaryGroup(group *Group, replacer *groupRenderer) {
 	if group.UserSettings.HomeDir != "" {
-		u.HomeDir = filepath.Clean(u.replacePlaceholder(group.UserSettings.HomeDir, replacer))
+		u.HomeDir = filepath.Clean(replacer.renderLocalPath(group.UserSettings.HomeDir))
 	}
 	if group.UserSettings.FsConfig.Provider != 0 {
 		u.FsConfig = u.replaceFsConfigPlaceholders(group.UserSettings.FsConfig, replacer)
@@ -1711,7 +1949,11 @@ func (u *User) mergeWithPrimaryGroup(group *Group, replacer *strings.Replacer) {
 	u.mergeAdditiveProperties(group, sdk.GroupTypePrimary, replacer)
 }
 
+<<<<<<< HEAD
 func (u *User) mergePrimaryGroupFilters(filters *sdk.BaseUserFilters, replacer *strings.Replacer) {
+=======
+func (u *User) mergePrimaryGroupFilters(filters *sdk.BaseUserFilters, replacer *groupRenderer) {
+>>>>>>> refs/upstream-tags/v2.8.0
 	if u.Filters.MaxUploadFileSize == 0 {
 		u.Filters.MaxUploadFileSize = filters.MaxUploadFileSize
 	}
@@ -1759,7 +2001,7 @@ func (u *User) mergePrimaryGroupFilters(filters *sdk.BaseUserFilters, replacer *
 	}
 }
 
-func (u *User) mergeAdditiveProperties(group *Group, groupType int, replacer *strings.Replacer) {
+func (u *User) mergeAdditiveProperties(group *Group, groupType int, replacer *groupRenderer) {
 	u.mergeVirtualFolders(group, groupType, replacer)
 	u.mergePermissions(group, groupType, replacer)
 	u.mergeFilePatterns(group, groupType, replacer)
@@ -1773,7 +2015,7 @@ func (u *User) mergeAdditiveProperties(group *Group, groupType int, replacer *st
 	u.Filters.AccessTime = append(u.Filters.AccessTime, group.UserSettings.Filters.AccessTime...)
 }
 
-func (u *User) mergeVirtualFolders(group *Group, groupType int, replacer *strings.Replacer) {
+func (u *User) mergeVirtualFolders(group *Group, groupType int, replacer *groupRenderer) {
 	if len(group.VirtualFolders) > 0 {
 		folderPaths := make(map[string]bool)
 		for _, folder := range u.VirtualFolders {
@@ -1785,15 +2027,45 @@ func (u *User) mergeVirtualFolders(group *Group, groupType int, replacer *string
 			}
 			folder.VirtualPath = u.replacePlaceholder(folder.VirtualPath, replacer)
 			if _, ok := folderPaths[folder.VirtualPath]; !ok {
-				folder.MappedPath = u.replacePlaceholder(folder.MappedPath, replacer)
+				folder.MappedPath = replacer.renderLocalPath(folder.MappedPath)
 				folder.FsConfig = u.replaceFsConfigPlaceholders(folder.FsConfig, replacer)
+				subpath, ok := u.renderSubPathValue(folder.Subpath, replacer)
+				if !ok {
+					logger.Warn(logSender, "", "user %q: dropping folder mount %q from group %q, subpath %q renders empty, collapses or gets a \"~\" from a placeholder value",
+						u.Username, folder.VirtualPath, group.Name, folder.Subpath)
+					continue
+				}
+				folder.Subpath = subpath
 				u.VirtualFolders = append(u.VirtualFolders, folder)
 			}
 		}
 	}
 }
 
-func (u *User) mergePermissions(group *Group, groupType int, replacer *strings.Replacer) {
+func countPathSegments(p string) int {
+	p = util.CleanPath(p)
+	if p == "/" {
+		return 0
+	}
+	return strings.Count(p, "/")
+}
+
+func (u *User) renderSubPathValue(value string, replacer *groupRenderer) (string, bool) {
+	if value == "" || !strings.Contains(value, "%") {
+		return value, true
+	}
+	if u.Role == "" && strings.Contains(value, "%role%") {
+		return "", false
+	}
+	rendered := util.CleanPath(replacer.render(value))
+	if countPathSegments(rendered) < countPathSegments(value) ||
+		strings.Count(rendered, "~") != strings.Count(value, "~") {
+		return "", false
+	}
+	return rendered, true
+}
+
+func (u *User) mergePermissions(group *Group, groupType int, replacer *groupRenderer) {
 	if u.Permissions == nil {
 		u.Permissions = make(map[string][]string)
 	}
@@ -1805,14 +2077,19 @@ func (u *User) mergePermissions(group *Group, groupType int, replacer *strings.R
 				continue
 			}
 		}
-		k = u.replacePlaceholder(k, replacer)
-		if _, ok := u.Permissions[k]; !ok {
-			u.Permissions[k] = v
+		rendered := u.replacePlaceholder(k, replacer)
+		// a placeholder value is a literal name: a bracket it adds would make the key a pattern
+		if strings.Count(rendered, "[") != strings.Count(k, "[") || strings.Count(rendered, "]") != strings.Count(k, "]") {
+			replacer.failWith(k, ErrPlaceholderValue)
+			continue
+		}
+		if _, ok := u.Permissions[rendered]; !ok {
+			u.Permissions[rendered] = v
 		}
 	}
 }
 
-func (u *User) mergeFilePatterns(group *Group, groupType int, replacer *strings.Replacer) {
+func (u *User) mergeFilePatterns(group *Group, groupType int, replacer *groupRenderer) {
 	if len(group.UserSettings.Filters.FilePatterns) > 0 {
 		patternPaths := make(map[string]bool)
 		for _, pattern := range u.Filters.FilePatterns {
@@ -1830,7 +2107,29 @@ func (u *User) mergeFilePatterns(group *Group, groupType int, replacer *strings.
 	}
 }
 
+func (u *User) alignVirtualFolderQuotas() {
+	if len(u.VirtualFolders) < 2 {
+		return
+	}
+	quotas := make(map[string]*vfs.VirtualFolder, len(u.VirtualFolders))
+	for idx := range u.VirtualFolders {
+		v := &u.VirtualFolders[idx]
+		if first, ok := quotas[v.Name]; ok {
+			if v.QuotaSize != first.QuotaSize || v.QuotaFiles != first.QuotaFiles {
+				logger.Warn(logSender, "", "user %q: folder %q limits on mount %q (size: %d, files: %d) replaced with the ones on mount %q (size: %d, files: %d)",
+					u.Username, v.Name, v.VirtualPath, v.QuotaSize, v.QuotaFiles,
+					first.VirtualPath, first.QuotaSize, first.QuotaFiles)
+			}
+			v.QuotaSize = first.QuotaSize
+			v.QuotaFiles = first.QuotaFiles
+		} else {
+			quotas[v.Name] = v
+		}
+	}
+}
+
 func (u *User) removeDuplicatesAfterGroupMerge() {
+	u.alignVirtualFolderQuotas()
 	u.Filters.AllowedIP = util.RemoveDuplicates(u.Filters.AllowedIP, false)
 	u.Filters.DeniedIP = util.RemoveDuplicates(u.Filters.DeniedIP, false)
 	u.Filters.DeniedLoginMethods = util.RemoveDuplicates(u.Filters.DeniedLoginMethods, false)
@@ -1877,9 +2176,7 @@ func (u *User) getACopy() User {
 	}
 	permissions := make(map[string][]string)
 	for k, v := range u.Permissions {
-		perms := make([]string, len(v))
-		copy(perms, v)
-		permissions[k] = perms
+		permissions[k] = slices.Clone(v)
 	}
 	filters := UserFilters{
 		BaseUserFilters: copyBaseUserFilters(u.Filters.BaseUserFilters),

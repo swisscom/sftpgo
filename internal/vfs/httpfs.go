@@ -109,12 +109,27 @@ func (c *HTTPFsConfig) isEqual(other HTTPFsConfig) bool {
 }
 
 func (c *HTTPFsConfig) isSameResource(other HTTPFsConfig) bool {
-	if c.EqualityCheckMode > 0 || other.EqualityCheckMode > 0 {
-		if c.Username != other.Username {
-			return false
-		}
+	if c.Endpoint != other.Endpoint {
+		return false
 	}
-	return c.Endpoint == other.Endpoint
+	if c.EqualityCheckMode == 1 && other.EqualityCheckMode == 1 {
+		return true
+	}
+	return c.Username == other.Username && hasSameAPIKey(*c, other)
+}
+
+func hasSameAPIKey(c, other HTTPFsConfig) bool {
+	c.setEmptyCredentialsIfNil()
+	other.setEmptyCredentialsIfNil()
+	apiKey := c.APIKey.Clone()
+	otherAPIKey := other.APIKey.Clone()
+	if err := apiKey.TryDecrypt(); err != nil {
+		return false
+	}
+	if err := otherAPIKey.TryDecrypt(); err != nil {
+		return false
+	}
+	return apiKey.GetPayload() == otherAPIKey.GetPayload()
 }
 
 // validate returns an error if the configuration is not valid
@@ -165,9 +180,8 @@ func (c *HTTPFsConfig) validate() error {
 func (c *HTTPFsConfig) ValidateAndEncryptCredentials(additionalData string) error {
 	err := c.validate()
 	if err != nil {
-		var errI18n *util.I18nError
 		errValidation := util.NewValidationError(fmt.Sprintf("could not validate HTTP fs config: %v", err))
-		if errors.As(err, &errI18n) {
+		if errI18n, ok := errors.AsType[*util.I18nError](err); ok {
 			return util.NewI18nError(errValidation, errI18n.Message)
 		}
 		return util.NewI18nError(errValidation, util.I18nErrorFsValidation)
@@ -272,6 +286,9 @@ func NewHTTPFs(connectionID, localTempDir, mountPath string, config HTTPFsConfig
 	}
 	fs.client = &http.Client{
 		Transport: transport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 	return fs, nil
 }
@@ -428,11 +445,6 @@ func (fs *HTTPFs) Mkdir(name string) error {
 	return nil
 }
 
-// Symlink creates source as a symbolic link to target.
-func (*HTTPFs) Symlink(_, _ string) error {
-	return ErrVfsUnsupported
-}
-
 // Readlink returns the destination of the named symbolic link
 func (*HTTPFs) Readlink(_ string) (string, error) {
 	return "", ErrVfsUnsupported
@@ -511,7 +523,11 @@ func (fs *HTTPFs) ReadDir(dirname string) (DirLister, error) {
 	}
 	result := make([]os.FileInfo, 0, len(response))
 	for _, stat := range response {
+<<<<<<< HEAD
 		if !addressesEntryInDir(stat.Name) {
+=======
+		if !addressesEntry(stat.Name) {
+>>>>>>> refs/upstream-tags/v2.8.0
 			continue
 		}
 		result = append(result, stat.getFileInfo())
@@ -552,13 +568,15 @@ func (*HTTPFs) IsNotSupported(err error) bool {
 	if err == nil {
 		return false
 	}
-	return err == ErrVfsUnsupported
+	return errors.Is(err, ErrVfsUnsupported)
 }
 
 // CheckRootPath creates the specified local root directory if it does not exists
 func (fs *HTTPFs) CheckRootPath(username string, uid int, gid int) bool {
 	// we need a local directory for temporary files
 	osFs := NewOsFs(fs.ConnectionID(), fs.localTempDir, "", nil)
+	defer osFs.Close()
+
 	return osFs.CheckRootPath(username, uid, gid)
 }
 
@@ -625,7 +643,7 @@ func (fs *HTTPFs) Walk(root string, walkFn filepath.WalkFunc) error {
 	if err != nil {
 		return walkFn(root, nil, err)
 	}
-	return fs.walk(root, info, walkFn)
+	return walkDirEntries(fs, root, info, walkFn, 0)
 }
 
 // Join joins any number of path elements into a single path
@@ -728,40 +746,6 @@ func (fs *HTTPFs) sendHTTPRequest(ctx context.Context, method, base, name, query
 		return nil, err
 	}
 	return resp, nil
-}
-
-// walk recursively descends path, calling walkFn.
-func (fs *HTTPFs) walk(filePath string, info fs.FileInfo, walkFn filepath.WalkFunc) error {
-	if !info.IsDir() {
-		return walkFn(filePath, info, nil)
-	}
-	lister, err := fs.ReadDir(filePath)
-	err1 := walkFn(filePath, info, err)
-	if err != nil || err1 != nil {
-		if err == nil {
-			lister.Close()
-		}
-		return err1
-	}
-	defer lister.Close()
-
-	for {
-		files, err := lister.Next(ListerBatchSize)
-		finished := errors.Is(err, io.EOF)
-		if err != nil && !finished {
-			return err
-		}
-		for _, fi := range files {
-			objName := path.Join(filePath, fi.Name())
-			err = fs.walk(objName, fi, walkFn)
-			if err != nil {
-				return err
-			}
-		}
-		if finished {
-			return nil
-		}
-	}
 }
 
 func getErrorFromResponseCode(code int) error {

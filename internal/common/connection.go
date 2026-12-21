@@ -111,6 +111,10 @@ func (c *BaseConnection) GetMaxSessions() int {
 	return c.User.MaxSessions
 }
 
+func (c *BaseConnection) getUserCreatedAt() int64 {
+	return c.User.CreatedAt
+}
+
 // isAccessAllowed returns true if the user's access conditions are met
 func (c *BaseConnection) isAccessAllowed() bool {
 	if err := c.User.CheckLoginConditions(); err != nil {
@@ -160,12 +164,15 @@ func (c *BaseConnection) CloseFS() error {
 // AddTransfer associates a new transfer to this connection
 func (c *BaseConnection) AddTransfer(t ActiveTransfer) {
 	Connections.transfers.add(c.User.Username)
+	if ipAddr := c.GetRemoteIP(); ipAddr != "" {
+		Connections.transfersPerIP.add(ipAddr)
+	}
 
 	c.Lock()
-	defer c.Unlock()
-
 	c.activeTransfers = append(c.activeTransfers, t)
 	c.Log(logger.LevelDebug, "transfer added, id: %v, active transfers: %v", t.GetID(), len(c.activeTransfers))
+	c.Unlock()
+
 	if t.HasSizeLimit() {
 		folderName := ""
 		if t.GetType() == TransferUpload {
@@ -176,7 +183,7 @@ func (c *BaseConnection) AddTransfer(t ActiveTransfer) {
 				}
 			}
 		}
-		go transfersChecker.AddTransfer(dataprovider.ActiveTransfer{
+		transfersChecker.AddTransfer(dataprovider.ActiveTransfer{
 			ID:            t.GetID(),
 			Type:          t.GetType(),
 			ConnID:        c.ID,
@@ -193,13 +200,16 @@ func (c *BaseConnection) AddTransfer(t ActiveTransfer) {
 // RemoveTransfer removes the specified transfer from the active ones
 func (c *BaseConnection) RemoveTransfer(t ActiveTransfer) {
 	Connections.transfers.remove(c.User.Username)
+	if ipAddr := c.GetRemoteIP(); ipAddr != "" {
+		Connections.transfersPerIP.remove(ipAddr)
+	}
+
+	if t.HasSizeLimit() {
+		transfersChecker.RemoveTransfer(t.GetID(), c.ID)
+	}
 
 	c.Lock()
 	defer c.Unlock()
-
-	if t.HasSizeLimit() {
-		go transfersChecker.RemoveTransfer(t.GetID(), c.ID)
-	}
 
 	for idx, transfer := range c.activeTransfers {
 		if transfer.GetID() == t.GetID() {
@@ -272,11 +282,14 @@ func (c *BaseConnection) SignalTransfersAbort() error {
 	return nil
 }
 
-func (c *BaseConnection) getRealFsPath(fsPath string) string {
+func (c *BaseConnection) getRealFsPath(fsPath, virtualPath string) string {
 	c.RLock()
 	defer c.RUnlock()
 
 	for _, t := range c.activeTransfers {
+		if t.GetVirtualPath() != virtualPath {
+			continue
+		}
 		if p := t.GetRealFsPath(fsPath); p != "" {
 			return p
 		}
@@ -284,11 +297,14 @@ func (c *BaseConnection) getRealFsPath(fsPath string) string {
 	return fsPath
 }
 
-func (c *BaseConnection) setTimes(fsPath string, atime time.Time, mtime time.Time) bool {
+func (c *BaseConnection) setTimes(fsPath, virtualPath string, atime time.Time, mtime time.Time) bool {
 	c.RLock()
 	defer c.RUnlock()
 
 	for _, t := range c.activeTransfers {
+		if t.GetVirtualPath() != virtualPath {
+			continue
+		}
 		if t.SetTimes(fsPath, atime, mtime) {
 			return true
 		}
@@ -296,11 +312,32 @@ func (c *BaseConnection) setTimes(fsPath string, atime time.Time, mtime time.Tim
 	return false
 }
 
+<<<<<<< HEAD
 func (c *BaseConnection) truncateOpenHandle(fsPath string, size int64) (int64, error) {
+=======
+// getInfoForOngoingUpload returns upload statistics for an upload currently in
+// progress on this connection.
+func (c *BaseConnection) getInfoForOngoingUpload(fsPath, virtualPath string) (os.FileInfo, error) {
 	c.RLock()
 	defer c.RUnlock()
 
 	for _, t := range c.activeTransfers {
+		if t.GetType() == TransferUpload && t.GetVirtualPath() == virtualPath && t.GetFsPath() == fsPath {
+			return vfs.NewFileInfo(t.GetVirtualPath(), false, t.GetSize(), t.GetStartTime(), false), nil
+		}
+	}
+	return nil, os.ErrNotExist
+}
+
+func (c *BaseConnection) truncateOpenHandle(fsPath, virtualPath string, size int64) (int64, error) {
+>>>>>>> refs/upstream-tags/v2.8.0
+	c.RLock()
+	defer c.RUnlock()
+
+	for _, t := range c.activeTransfers {
+		if t.GetVirtualPath() != virtualPath {
+			continue
+		}
 		initialSize, err := t.Truncate(fsPath, size)
 		if err != errTransferMismatch {
 			return initialSize, err
@@ -343,29 +380,44 @@ func (c *BaseConnection) ListDir(virtualPath string) (*DirListerAt, error) {
 
 // CheckParentDirs tries to create the specified directory and any missing parent dirs
 func (c *BaseConnection) CheckParentDirs(virtualPath string) error {
+	if len(virtualPath) > util.MaxPathLength {
+		return c.GetPermissionDeniedError()
+	}
 	fs, err := c.User.GetFilesystemForPath(virtualPath, c.GetID())
 	if err != nil {
 		return err
 	}
 	if fs.HasVirtualFolders() {
-		return nil
+		return c.checkNearestExistingIsDir(virtualPath)
 	}
 	if _, err := c.DoStat(virtualPath, 0, false); !c.IsNotExistError(err) {
 		return err
 	}
 	dirs := util.GetDirsForVirtualPath(virtualPath)
-	for idx := len(dirs) - 1; idx >= 0; idx-- {
-		fs, err = c.User.GetFilesystemForPath(dirs[idx], c.GetID())
+	for _, dir := range slices.Backward(dirs) {
+		fs, err = c.User.GetFilesystemForPath(dir, c.GetID())
 		if err != nil {
 			return err
 		}
 		if fs.HasVirtualFolders() {
 			continue
 		}
-		if err = c.createDirIfMissing(dirs[idx]); err != nil {
+		if err = c.createDirIfMissing(dir); err != nil {
 			return fmt.Errorf("unable to check/create missing parent dir %q for virtual path %q: %w",
-				dirs[idx], virtualPath, err)
+				dir, virtualPath, err)
 		}
+	}
+	return nil
+}
+
+func (c *BaseConnection) checkNearestExistingIsDir(virtualPath string) error {
+	fs, fsPath, err := c.GetFsAndResolvedPath(virtualPath)
+	if err != nil {
+		return err
+	}
+	if err := vfs.CheckNearestExistingIsDir(fs, fsPath); err != nil {
+		c.Log(logger.LevelDebug, "unable to use %q as directory: %v", virtualPath, err)
+		return c.GetFsError(fs, err)
 	}
 	return nil
 }
@@ -467,6 +519,21 @@ func (c *BaseConnection) RemoveFile(fs vfs.Fs, fsPath, virtualPath string, info 
 	}
 	_ = ExecuteActionNotification(c, operationDelete, fsPath, virtualPath, "", "", "", size, nil, elapsed, nil)
 	return nil
+}
+
+func (c *BaseConnection) refreshAndRemoveFile(fs vfs.Fs, fsPath, virtualPath string, info os.FileInfo) error {
+	if vfs.IsLocalOrCryptoFs(fs) {
+		fi, err := fs.Lstat(fsPath)
+		if err != nil {
+			return c.GetFsError(fs, err)
+		}
+		if fi.IsDir() {
+			c.Log(logger.LevelInfo, "unable to remove %q, it is now a directory", virtualPath)
+			return c.GetOpUnsupportedError()
+		}
+		info = fi
+	}
+	return c.RemoveFile(fs, fsPath, virtualPath, info)
 }
 
 // IsRemoveDirAllowed returns an error if removing this directory is not allowed
@@ -575,7 +642,7 @@ func (c *BaseConnection) doRecursiveRemove(fs vfs.Fs, fsPath, virtualPath string
 		}
 		return c.RemoveDir(virtualPath)
 	}
-	return c.RemoveFile(fs, fsPath, virtualPath, info)
+	return c.refreshAndRemoveFile(fs, fsPath, virtualPath, info)
 }
 
 // RemoveAll removes the specified path and any children it contains
@@ -594,17 +661,20 @@ func (c *BaseConnection) RemoveAll(virtualPath string) error {
 		if err := c.IsRemoveDirAllowed(fs, fsPath, virtualPath); err != nil {
 			return err
 		}
+		stopKeepAlive := keepConnectionAlive(c, 2*time.Minute)
+		defer stopKeepAlive()
+
 		return c.doRecursiveRemove(fs, fsPath, virtualPath, fi, 0)
 	}
 	return c.RemoveFile(fs, fsPath, virtualPath, fi)
 }
 
 func (c *BaseConnection) checkCopy(srcInfo, dstInfo os.FileInfo, virtualSource, virtualTarget string) error {
-	_, fsSourcePath, err := c.GetFsAndResolvedPath(virtualSource)
+	fsSrc, fsSourcePath, err := c.GetFsAndResolvedPath(virtualSource)
 	if err != nil {
 		return err
 	}
-	_, fsTargetPath, err := c.GetFsAndResolvedPath(virtualTarget)
+	fsDst, fsTargetPath, err := c.GetFsAndResolvedPath(virtualTarget)
 	if err != nil {
 		return err
 	}
@@ -627,9 +697,209 @@ func (c *BaseConnection) checkCopy(srcInfo, dstInfo os.FileInfo, virtualSource, 
 			}
 		} else if fsSourcePath == fsTargetPath {
 			return fmt.Errorf("the copy source and target cannot be the same: %w", c.GetOpUnsupportedError())
+		} else if dstInfo != nil && srcInfo.Mode().IsRegular() {
+			same, err := c.isSameFile(fsSrc, fsSourcePath, fsDst, fsTargetPath)
+			if err != nil {
+				return err
+			}
+			if same {
+				c.Log(logger.LevelDebug, "the copy source %q and target %q are the same file", fsSourcePath, fsTargetPath)
+				return fmt.Errorf("the copy source and target cannot be the same: %w", c.GetOpUnsupportedError())
+			}
 		}
 	}
 	return nil
+}
+
+<<<<<<< HEAD
+func (c *BaseConnection) hasSamePathNamespace(virtualSourcePath, virtualTargetPath string) bool {
+	if hasOSPaths(c.User.GetFsConfigForPath(virtualSourcePath)) &&
+		hasOSPaths(c.User.GetFsConfigForPath(virtualTargetPath)) {
+		return true
+	}
+	return c.IsSameResource(virtualSourcePath, virtualTargetPath)
+}
+
+func hasOSPaths(fsConfig vfs.Filesystem) bool {
+	switch fsConfig.Provider {
+	case sdk.LocalFilesystemProvider, sdk.CryptedFilesystemProvider:
+		return true
+	default:
+		return false
+	}
+}
+
+// checkCopyTargetPattern matches the file pattern filter on the copy destination.
+func (c *BaseConnection) checkCopyTargetPattern(virtualTargetPath string) error {
+	if ok, _ := c.User.IsFileAllowed(virtualTargetPath); !ok {
+		c.Log(logger.LevelDebug, "copy target path %q is not allowed", virtualTargetPath)
+		return c.GetPermissionDeniedError()
+	}
+=======
+func (c *BaseConnection) isSameFile(fsSrc vfs.Fs, fsSourcePath string, fsDst vfs.Fs, fsTargetPath string) (bool, error) {
+	same, err := vfs.SameFile(fsSrc, fsSourcePath, fsDst, fsTargetPath)
+	if err != nil {
+		if errors.Is(err, vfs.ErrVfsUnsupported) || fsSrc.IsNotExist(err) {
+			return false, nil
+		}
+		c.Log(logger.LevelDebug, "unable to compare the identity of %q and %q: %v", fsSourcePath, fsTargetPath, err)
+		return false, c.GetFsError(fsSrc, err)
+	}
+	return same, nil
+}
+
+func (c *BaseConnection) isRenameOntoItself(fsSrc vfs.Fs, fsSourcePath string, fsDst vfs.Fs, fsTargetPath string) bool {
+	same, err := vfs.SameEntry(fsSrc, fsSourcePath, fsDst, fsTargetPath)
+	if err != nil {
+		if !errors.Is(err, vfs.ErrVfsUnsupported) {
+			c.Log(logger.LevelDebug, "unable to compare the rename source %q with the existing target %q: %v",
+				fsSourcePath, fsTargetPath, err)
+		}
+		return false
+	}
+	return same
+}
+
+func (c *BaseConnection) isSameVirtualFile(virtualSourcePath, virtualTargetPath string) (bool, error) {
+	fsSrc, fsSourcePath, err := c.GetFsAndResolvedPath(virtualSourcePath)
+	if err != nil {
+		return false, err
+	}
+	fsDst, fsTargetPath, err := c.GetFsAndResolvedPath(virtualTargetPath)
+	if err != nil {
+		return false, err
+	}
+	return c.isSameFile(fsSrc, fsSourcePath, fsDst, fsTargetPath)
+}
+
+func (c *BaseConnection) CreateCopyTargetDir(sourceRoot, virtualSourceDir, virtualTargetDir string) error {
+	probe, err := c.copyIntoItselfProbe(sourceRoot, virtualSourceDir)
+	if err != nil {
+		return err
+	}
+	if err := c.CreateDir(virtualTargetDir); err != nil {
+		return fmt.Errorf("unable to create directory %q: %w", virtualTargetDir, err)
+	}
+	if probe != "" {
+		if _, err := c.DoStat(probe, 1, false); err == nil {
+			c.Log(logger.LevelDebug, "the copy target dir %q appeared in the source as %q", virtualTargetDir, probe)
+			return fmt.Errorf("the copy target %q is inside the source %q: %w", virtualTargetDir, sourceRoot,
+				c.GetOpUnsupportedError())
+		}
+	}
+	return nil
+}
+
+func (c *BaseConnection) copyIntoItselfProbe(sourceRoot, virtualSourceDir string) (string, error) {
+	rel, ok := strings.CutPrefix(virtualSourceDir, strings.TrimSuffix(sourceRoot, "/")+"/")
+	if !ok || rel == "" {
+		return "", nil
+	}
+	fs, _, err := c.GetFsAndResolvedPath(virtualSourceDir)
+	if err != nil {
+		return "", err
+	}
+	if !vfs.IsLocalOrCryptoFs(fs) && !vfs.IsSFTPFs(fs) && !vfs.IsHTTPFs(fs) {
+		return "", nil
+	}
+	probe := path.Join(virtualSourceDir, rel)
+	if _, err := c.DoStat(probe, 1, false); !c.IsNotExistError(err) {
+		return "", nil
+	}
+	return probe, nil
+}
+
+func (c *BaseConnection) checkSamePath(virtualSourcePath, virtualTargetPath string) error {
+	if virtualSourcePath == virtualTargetPath {
+		return fmt.Errorf("virtual source and target path are the same: %w", c.GetOpUnsupportedError())
+	}
+	if !c.hasSamePathNamespace(virtualSourcePath, virtualTargetPath) {
+		return nil
+	}
+	fsSrc, fsSourcePath, err := c.GetFsAndResolvedPath(virtualSourcePath)
+	if err != nil {
+		return err
+	}
+	fsDst, fsTargetPath, err := c.GetFsAndResolvedPath(virtualTargetPath)
+	if err != nil {
+		return err
+	}
+	if fsSourcePath == fsTargetPath {
+		return fmt.Errorf("fs source and target path are the same: %w", c.GetOpUnsupportedError())
+	}
+	same, err := c.isSameFile(fsSrc, fsSourcePath, fsDst, fsTargetPath)
+	if err != nil {
+		return err
+	}
+	if same {
+		return fmt.Errorf("fs source and target path are the same file: %w", c.GetOpUnsupportedError())
+	}
+	return nil
+}
+
+// CheckCopyMoveOverlap refuses a copy or a move whose source and target overlap as
+// virtual or storage paths.
+func (c *BaseConnection) CheckCopyMoveOverlap(virtualSourcePath, virtualTargetPath string) error {
+	if len(virtualSourcePath) > util.MaxPathLength || len(virtualTargetPath) > util.MaxPathLength {
+		return c.GetPermissionDeniedError()
+	}
+	if virtualSourcePath == "/" || util.IsDirOverlapped(virtualSourcePath, virtualTargetPath, true, "/") {
+		c.Log(logger.LevelDebug, "overlapping copy or move source %q and target %q", virtualSourcePath, virtualTargetPath)
+		return fmt.Errorf("overlapping source %q and target %q: %w", virtualSourcePath, virtualTargetPath,
+			c.GetOpUnsupportedError())
+	}
+	if !c.hasSamePathNamespace(virtualSourcePath, virtualTargetPath) {
+		return nil
+	}
+	fsSrc, fsSourcePath, err := c.GetFsAndResolvedPath(virtualSourcePath)
+	if err != nil {
+		return err
+	}
+	fsDst, fsTargetPath, err := c.GetFsAndResolvedPath(virtualTargetPath)
+	if err != nil {
+		return err
+	}
+	srcFsConfig := c.User.GetFsConfigForPath(virtualSourcePath)
+	overlapped := util.IsDirOverlapped(fsSourcePath, fsTargetPath, true, srcFsConfig.GetPathSeparator())
+	if !overlapped && vfs.IsLocalOrCryptoFs(fsSrc) && vfs.IsLocalOrCryptoFs(fsDst) {
+		overlapped, err = c.overlapsByIdentity(fsDst, fsTargetPath, virtualSourcePath, virtualTargetPath)
+		if err != nil {
+			return err
+		}
+	}
+	if overlapped {
+		c.Log(logger.LevelDebug, "overlapping copy or move fs source %q and target %q", fsSourcePath, fsTargetPath)
+		return fmt.Errorf("overlapping fs source and target: %w", c.GetOpUnsupportedError())
+	}
+	return nil
+}
+
+func (c *BaseConnection) overlapsByIdentity(fsDst vfs.Fs, fsTargetPath, virtualSourcePath, virtualTargetPath string) (bool, error) {
+	sourceDirs := util.GetDirsForVirtualPath(virtualSourcePath)
+	targetDirs := util.GetDirsForVirtualPath(virtualTargetPath)
+	info, err := fsDst.Lstat(fsTargetPath)
+	if err != nil && !fsDst.IsNotExist(err) {
+		return false, c.GetFsError(fsDst, err)
+	}
+	if err == nil && info.Mode()&os.ModeSymlink == 0 {
+		for _, p := range sourceDirs {
+			if slices.Contains(targetDirs, p) {
+				continue
+			}
+			if same, err := c.isSameVirtualFile(p, virtualTargetPath); err != nil || same {
+				return same, err
+			}
+		}
+	}
+	for _, p := range targetDirs[1:] {
+		if slices.Contains(sourceDirs, p) {
+			continue
+		}
+		if same, err := c.isSameVirtualFile(virtualSourcePath, p); err != nil || same {
+			return same, err
+		}
+	}
+	return false, nil
 }
 
 func (c *BaseConnection) hasSamePathNamespace(virtualSourcePath, virtualTargetPath string) bool {
@@ -655,6 +925,7 @@ func (c *BaseConnection) checkCopyTargetPattern(virtualTargetPath string) error 
 		c.Log(logger.LevelDebug, "copy target path %q is not allowed", virtualTargetPath)
 		return c.GetPermissionDeniedError()
 	}
+>>>>>>> refs/upstream-tags/v2.8.0
 	return nil
 }
 
@@ -711,7 +982,14 @@ func (c *BaseConnection) copyFile(virtualSourcePath, virtualTargetPath string, s
 					c.User.Username, "", c.ID, c.protocol, -1, -1, "", "", "", srcInfo.Size(),
 					c.localAddr, c.remoteAddr, elapsed)
 				_ = ExecuteActionNotification(c, operationCopy, fsSourcePath, virtualSourcePath, fsTargetPath, virtualTargetPath, "", srcInfo.Size(), err, elapsed, nil)
+<<<<<<< HEAD
 				return err
+=======
+				if err != nil {
+					c.Log(logger.LevelError, "failed to copy %q -> %q, err: %+v", fsSourcePath, fsTargetPath, err)
+				}
+				return c.GetFsError(fs, err)
+>>>>>>> refs/upstream-tags/v2.8.0
 			}
 		}
 	}
@@ -735,8 +1013,13 @@ func (c *BaseConnection) copyFile(virtualSourcePath, virtualTargetPath string, s
 		err, operationCopy, startTime)
 }
 
+<<<<<<< HEAD
 func (c *BaseConnection) doRecursiveCopy(virtualSourcePath, virtualTargetPath string, srcInfo, dstInfo os.FileInfo,
 	createTargetDir bool, recursion int,
+=======
+func (c *BaseConnection) doRecursiveCopy(sourceRoot, virtualSourcePath, virtualTargetPath string, srcInfo,
+	dstInfo os.FileInfo, createTargetDir bool, recursion int,
+>>>>>>> refs/upstream-tags/v2.8.0
 ) error {
 	if srcInfo.IsDir() {
 		if recursion >= util.MaxRecursion {
@@ -745,8 +1028,13 @@ func (c *BaseConnection) doRecursiveCopy(virtualSourcePath, virtualTargetPath st
 		}
 		recursion++
 		if createTargetDir {
+<<<<<<< HEAD
 			if err := c.CreateDir(virtualTargetPath); err != nil {
 				return fmt.Errorf("unable to create directory %q: %w", virtualTargetPath, err)
+=======
+			if err := c.CreateCopyTargetDir(sourceRoot, virtualSourcePath, virtualTargetPath); err != nil {
+				return err
+>>>>>>> refs/upstream-tags/v2.8.0
 			}
 		}
 		lister, err := c.ListDir(virtualSourcePath)
@@ -761,7 +1049,7 @@ func (c *BaseConnection) doRecursiveCopy(virtualSourcePath, virtualTargetPath st
 			if err != nil && !finished {
 				return fmt.Errorf("unable to get contents for dir %q: %w", virtualSourcePath, err)
 			}
-			if err := c.recursiveCopyEntries(virtualSourcePath, virtualTargetPath, entries, recursion); err != nil {
+			if err := c.recursiveCopyEntries(sourceRoot, virtualSourcePath, virtualTargetPath, entries, recursion); err != nil {
 				return err
 			}
 			if finished {
@@ -777,24 +1065,25 @@ func (c *BaseConnection) doRecursiveCopy(virtualSourcePath, virtualTargetPath st
 	return c.copyFile(virtualSourcePath, virtualTargetPath, srcInfo, dstInfo)
 }
 
-func (c *BaseConnection) recursiveCopyEntries(virtualSourcePath, virtualTargetPath string, entries []os.FileInfo, recursion int) error {
+func (c *BaseConnection) recursiveCopyEntries(sourceRoot, virtualSourcePath, virtualTargetPath string,
+	entries []os.FileInfo, recursion int,
+) error {
 	for _, info := range entries {
 		sourcePath := path.Join(virtualSourcePath, info.Name())
 		targetPath := path.Join(virtualTargetPath, info.Name())
-		targetInfo, err := c.DoStat(targetPath, 1, false)
-		if err == nil {
-			if info.IsDir() && targetInfo.IsDir() {
-				c.Log(logger.LevelDebug, "target copy dir %q already exists", targetPath)
-				continue
-			}
-		}
+		targetInfo, err := c.DoStat(targetPath, 1, true)
 		if err != nil && !c.IsNotExistError(err) {
 			return err
 		}
 		if err := c.checkCopy(info, targetInfo, sourcePath, targetPath); err != nil {
 			return err
 		}
+<<<<<<< HEAD
 		if err := c.doRecursiveCopy(sourcePath, targetPath, info, targetInfo, true, recursion); err != nil {
+=======
+		createTargetDir := targetInfo == nil || !targetInfo.IsDir()
+		if err := c.doRecursiveCopy(sourceRoot, sourcePath, targetPath, info, targetInfo, createTargetDir, recursion); err != nil {
+>>>>>>> refs/upstream-tags/v2.8.0
 			if c.IsNotExistError(err) {
 				c.Log(logger.LevelInfo, "skipping copy for source path %q: %v", sourcePath, err)
 				continue
@@ -840,6 +1129,14 @@ func (c *BaseConnection) Copy(virtualSourcePath, virtualTargetPath string) error
 	if err := c.checkCopy(srcInfo, dstInfo, virtualSourcePath, destPath); err != nil {
 		return err
 	}
+<<<<<<< HEAD
+=======
+	if srcInfo.IsDir() && virtualSourcePath != "/" {
+		if err := c.CheckCopyMoveOverlap(virtualSourcePath, destPath); err != nil {
+			return err
+		}
+	}
+>>>>>>> refs/upstream-tags/v2.8.0
 	// The top level is authorized before the missing parents are created. Each
 	// copied file is checked again in copyFile and each created directory in
 	// CreateDir, so a refusal raised deeper in the tree leaves the entries copied
@@ -868,7 +1165,11 @@ func (c *BaseConnection) Copy(virtualSourcePath, virtualTargetPath string) error
 	defer close(done)
 	go keepConnectionAlive(c, done, 2*time.Minute)
 
+<<<<<<< HEAD
 	return c.doRecursiveCopy(virtualSourcePath, destPath, srcInfo, dstInfo, createTargetDir, 0)
+=======
+	return c.doRecursiveCopy(virtualSourcePath, virtualSourcePath, destPath, srcInfo, dstInfo, createTargetDir, 0)
+>>>>>>> refs/upstream-tags/v2.8.0
 }
 
 // Rename renames (moves) virtualSourcePath to virtualTargetPath
@@ -890,6 +1191,9 @@ func (c *BaseConnection) renameInternal(virtualSourcePath, virtualTargetPath str
 	if err != nil {
 		return err
 	}
+	if c.IsSameResource(virtualSourcePath, virtualTargetPath) && fsSourcePath == fsTargetPath {
+		return fmt.Errorf("the rename source and target cannot be the same: %w", c.GetOpUnsupportedError())
+	}
 	startTime := time.Now()
 	srcInfo, err := fsSrc.Lstat(fsSourcePath)
 	if err != nil {
@@ -901,13 +1205,27 @@ func (c *BaseConnection) renameInternal(virtualSourcePath, virtualTargetPath str
 	}
 	initialSize := int64(-1)
 	dstInfo, err := fsDst.Lstat(fsTargetPath)
-	if err != nil && !fsDst.IsNotExist(err) {
-		return err
-	}
-	if err == nil {
+	if err != nil {
+		if !fsDst.IsNotExist(err) {
+			return c.GetFsError(fsDst, err)
+		}
+		// the target is missing: a FileInfo returned with the error describes nothing
+		dstInfo = nil
+	} else {
 		checkParentDestination = false
+		if c.isRenameOntoItself(fsSrc, fsSourcePath, fsDst, fsTargetPath) {
+			// the target is the source entry: the rename replaces nothing
+			dstInfo = nil
+		}
+	}
+	if dstInfo != nil {
 		if dstInfo.IsDir() {
 			c.Log(logger.LevelWarn, "attempted to rename %q overwriting an existing directory %q",
+				fsSourcePath, fsTargetPath)
+			return c.GetOpUnsupportedError()
+		}
+		if srcInfo.IsDir() {
+			c.Log(logger.LevelWarn, "attempted to rename the directory %q overwriting the existing file %q",
 				fsSourcePath, fsTargetPath)
 			return c.GetOpUnsupportedError()
 		}
@@ -922,7 +1240,7 @@ func (c *BaseConnection) renameInternal(virtualSourcePath, virtualTargetPath str
 		}
 	}
 	if srcInfo.IsDir() {
-		if err := c.checkFolderRename(fsSrc, fsDst, fsSourcePath, fsTargetPath, virtualSourcePath, virtualTargetPath, srcInfo); err != nil {
+		if err := c.checkFolderRename(fsSrc, fsDst, fsSourcePath, fsTargetPath, virtualSourcePath, virtualTargetPath); err != nil {
 			return err
 		}
 	}
@@ -931,15 +1249,69 @@ func (c *BaseConnection) renameInternal(virtualSourcePath, virtualTargetPath str
 		return c.GetGenericError(ErrQuotaExceeded)
 	}
 	if checkParentDestination {
+<<<<<<< HEAD
 		_ = c.CheckParentDirs(path.Dir(virtualTargetPath))
 	}
 	done := make(chan bool)
 	defer close(done)
 	go keepConnectionAlive(c, done, 2*time.Minute)
+=======
+		if err := c.CheckParentDirs(path.Dir(virtualTargetPath)); c.IsNotExistError(err) {
+			return err
+		}
+	}
+	needsEntryChecks := c.renameNeedsEntryChecks(virtualSourcePath, virtualTargetPath)
+	if needsEntryChecks {
+		if err := c.checkRenameSourceType(fsSrc, fsSourcePath, virtualSourcePath, srcInfo); err != nil {
+			return err
+		}
+	}
 
-	files, size, err := fsDst.Rename(fsSourcePath, fsTargetPath, checks)
+	stopKeepAlive := keepConnectionAlive(c, 2*time.Minute)
+	defer stopKeepAlive()
+>>>>>>> refs/upstream-tags/v2.8.0
+
+	var files int
+	var size int64
+	renamer := vfs.CheckedRenamer(fsDst)
+	if srcInfo.IsDir() && renamer != nil && needsEntryChecks {
+		files, size, err = renamer.RenameChecked(fsSourcePath, fsTargetPath, checks,
+			c.getRenameEntryCheckFn(fsSrc, fsDst))
+	} else {
+		files, size, err = fsDst.Rename(fsSourcePath, fsTargetPath, checks)
+		if errors.Is(err, vfs.ErrCrossRename) {
+			// The backend cannot rename as a single operation across two
+			// confinement roots: fall back to a non-atomic copy + delete. A symbolic
+			// link in the moved tree is left at the source.
+			if c.isRenameInQuotaScope(virtualSourcePath, virtualTargetPath) &&
+				c.isOverQuotaForMove(virtualTargetPath, initialSize) {
+				c.Log(logger.LevelInfo, "denying move across roots, the quota is already exceeded")
+				return c.GetGenericError(ErrQuotaExceeded)
+			}
+			files, size, err = vfs.RenameAcrossRoots(fsSrc, fsDst, fsSourcePath, fsTargetPath, srcInfo,
+				checks, c.User.GetUID(), c.User.GetGID())
+		}
+	}
 	if err != nil {
-		c.Log(logger.LevelError, "failed to rename %q -> %q: %+v", fsSourcePath, fsTargetPath, err)
+		if moveErr, ok := errors.AsType[*vfs.MoveError](err); ok {
+			files, size = moveErr.MovedFiles, moveErr.MovedSize
+			c.updateQuotaAfterFailedMove(virtualTargetPath, initialSize, moveErr)
+			err = moveErr.Err
+		}
+		checkErr, isCheckErr := errors.AsType[*renameCheckError](err)
+		if isCheckErr {
+			c.Log(logger.LevelDebug, "rename %q -> %q denied on an entry, moved files: %d, size: %d, err: %v",
+				fsSourcePath, fsTargetPath, files, size, checkErr.err)
+		} else {
+			c.Log(logger.LevelError, "failed to rename %q -> %q, moved files: %d, size: %d, err: %+v",
+				fsSourcePath, fsTargetPath, files, size, err)
+		}
+		if files > 0 {
+			_ = c.updateQuotaAfterRename(fsDst, virtualSourcePath, virtualTargetPath, fsTargetPath, initialSize, files, size)
+		}
+		if isCheckErr {
+			return checkErr.err
+		}
 		return c.GetFsError(fsSrc, err)
 	}
 	elapsed := time.Since(startTime).Nanoseconds() / 1000000
@@ -952,6 +1324,7 @@ func (c *BaseConnection) renameInternal(virtualSourcePath, virtualTargetPath str
 	return nil
 }
 
+<<<<<<< HEAD
 // CreateSymlink creates fsTargetPath as a symbolic link to fsSourcePath
 func (c *BaseConnection) CreateSymlink(virtualSourcePath, virtualTargetPath string) error {
 	var relativePath string
@@ -1012,6 +1385,8 @@ func (c *BaseConnection) CreateSymlink(virtualSourcePath, virtualTargetPath stri
 	return nil
 }
 
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 func (c *BaseConnection) doStatInternal(virtualPath string, mode int, checkFilePatterns,
 	convertResult bool,
 ) (os.FileInfo, error) {
@@ -1036,12 +1411,28 @@ func (c *BaseConnection) doStatInternal(virtualPath string, mode int, checkFileP
 	}
 
 	if mode == 1 {
-		info, err = fs.Lstat(c.getRealFsPath(fsPath))
+		info, err = fs.Lstat(c.getRealFsPath(fsPath, virtualPath))
 	} else {
-		info, err = fs.Stat(c.getRealFsPath(fsPath))
+		info, err = fs.Stat(c.getRealFsPath(fsPath, virtualPath))
 	}
 	if err != nil {
+<<<<<<< HEAD
 		if !fs.IsNotExist(err) {
+=======
+		isNotExist := fs.IsNotExist(err)
+		if isNotExist {
+			// This is primarily useful for atomic storage backends, where files
+			// become visible only after they are closed. However, since we may
+			// be proxying (for example) an SFTP server backed by atomic
+			// storage, and this search only inspects transfers active on the
+			// current connection (typically just one), the check is inexpensive
+			// and safe to perform unconditionally.
+			if info, err := c.getInfoForOngoingUpload(fsPath, virtualPath); err == nil {
+				return info, nil
+			}
+		}
+		if !isNotExist {
+>>>>>>> refs/upstream-tags/v2.8.0
 			c.Log(logger.LevelWarn, "stat error for path %q: %+v", virtualPath, err)
 		}
 		return nil, c.GetFsError(fs, err)
@@ -1084,7 +1475,7 @@ func (c *BaseConnection) handleChmod(fs vfs.Fs, fsPath, virtualPath, pathForPerm
 		return nil
 	}
 	startTime := time.Now()
-	if err := fs.Chmod(c.getRealFsPath(fsPath), attributes.Mode); err != nil {
+	if err := fs.Chmod(c.getRealFsPath(fsPath, virtualPath), attributes.Mode); err != nil {
 		c.Log(logger.LevelError, "failed to chmod path %q, mode: %v, err: %+v", fsPath, attributes.Mode.String(), err)
 		return c.GetFsError(fs, err)
 	}
@@ -1102,7 +1493,7 @@ func (c *BaseConnection) handleChown(fs vfs.Fs, fsPath, virtualPath, pathForPerm
 		return nil
 	}
 	startTime := time.Now()
-	if err := fs.Chown(c.getRealFsPath(fsPath), attributes.UID, attributes.GID); err != nil {
+	if err := fs.Chown(c.getRealFsPath(fsPath, virtualPath), attributes.UID, attributes.GID); err != nil {
 		c.Log(logger.LevelError, "failed to chown path %q, uid: %v, gid: %v, err: %+v", fsPath, attributes.UID,
 			attributes.GID, err)
 		return c.GetFsError(fs, err)
@@ -1121,9 +1512,9 @@ func (c *BaseConnection) handleChtimes(fs vfs.Fs, fsPath, virtualPath, pathForPe
 		return nil
 	}
 	startTime := time.Now()
-	isUploading := c.setTimes(fsPath, attributes.Atime, attributes.Mtime)
-	if err := fs.Chtimes(c.getRealFsPath(fsPath), attributes.Atime, attributes.Mtime, isUploading); err != nil {
-		c.setTimes(fsPath, time.Time{}, time.Time{})
+	isUploading := c.setTimes(fsPath, virtualPath, attributes.Atime, attributes.Mtime)
+	if err := fs.Chtimes(c.getRealFsPath(fsPath, virtualPath), attributes.Atime, attributes.Mtime, isUploading); err != nil {
+		c.setTimes(fsPath, virtualPath, time.Time{}, time.Time{})
 		if errors.Is(err, vfs.ErrVfsUnsupported) && Config.SetstatMode == 2 {
 			return nil
 		}
@@ -1143,6 +1534,10 @@ func (c *BaseConnection) handleChtimes(fs vfs.Fs, fsPath, virtualPath, pathForPe
 func (c *BaseConnection) SetStat(virtualPath string, attributes *StatAttributes) error {
 	if ok, policy := c.User.IsFileAllowed(virtualPath); !ok {
 		return c.GetErrorForDeniedFile(policy)
+	}
+	if c.User.IsVirtualFolder(virtualPath) {
+		c.Log(logger.LevelDebug, "setstat ignored for virtual folder %q", virtualPath)
+		return nil
 	}
 	fs, fsPath, err := c.GetFsAndResolvedPath(virtualPath)
 	if err != nil {
@@ -1190,7 +1585,7 @@ func (c *BaseConnection) truncateFile(fs vfs.Fs, fsPath, virtualPath string, siz
 	// if we found no transfer we truncate by path.
 	var initialSize int64
 	var err error
-	initialSize, err = c.truncateOpenHandle(fsPath, size)
+	initialSize, err = c.truncateOpenHandle(fsPath, virtualPath, size)
 	if err == errNoTransfer {
 		c.Log(logger.LevelDebug, "file path %q not found in active transfers, execute trucate by path", fsPath)
 		var info os.FileInfo
@@ -1199,6 +1594,10 @@ func (c *BaseConnection) truncateFile(fs vfs.Fs, fsPath, virtualPath string, siz
 			return err
 		}
 		initialSize = info.Size()
+		if size > initialSize {
+			c.Log(logger.LevelInfo, "denying truncate of %q from size %d to the larger size %d", virtualPath, initialSize, size)
+			return c.GetOpUnsupportedError()
+		}
 		err = fs.Truncate(fsPath, size)
 	}
 	if err == nil && vfs.HasTruncateSupport(fs) {
@@ -1213,9 +1612,27 @@ func (c *BaseConnection) truncateFile(fs vfs.Fs, fsPath, virtualPath string, siz
 	return err
 }
 
-func (c *BaseConnection) checkRecursiveRenameDirPermissions(fsSrc, fsDst vfs.Fs, sourcePath, targetPath,
-	virtualSourcePath, virtualTargetPath string, srcInfo os.FileInfo,
+func (c *BaseConnection) renameCrossesEntryRestrictions(virtualSourcePath, virtualTargetPath string) bool {
+	if c.User.HasRenameRestrictionsInside(virtualSourcePath) ||
+		c.User.HasRenameRestrictionsInside(virtualTargetPath) ||
+		c.User.RenameTargetUndecided(virtualTargetPath) {
+		return true
+	}
+	return c.User.FilePatternsScopeChanges(virtualSourcePath, virtualTargetPath)
+}
+
+func (c *BaseConnection) renameNeedsEntryChecks(virtualSourcePath, virtualTargetPath string) bool {
+	if c.renameCrossesEntryRestrictions(virtualSourcePath, virtualTargetPath) {
+		return true
+	}
+	return !c.User.HasPermsRenameAll(path.Dir(virtualSourcePath)) ||
+		!c.User.HasPermsRenameAll(path.Dir(virtualTargetPath))
+}
+
+func (c *BaseConnection) checkRenameEntryPermissions(fsSrc, fsDst vfs.Fs, sourcePath, targetPath,
+	virtualSourcePath, virtualTargetPath string, info os.FileInfo,
 ) error {
+<<<<<<< HEAD
 	if !c.User.HasPermissionsInside(virtualSourcePath) &&
 		!c.User.HasPermissionsInside(virtualTargetPath) {
 		if err := c.checkRenamePermissions(fsSrc, fsDst, sourcePath, targetPath, virtualSourcePath,
@@ -1232,17 +1649,49 @@ func (c *BaseConnection) checkRecursiveRenameDirPermissions(fsSrc, fsDst vfs.Fs,
 			!c.User.FilePatternsScopeChanges(virtualSourcePath, virtualTargetPath) {
 			return nil
 		}
+=======
+	if err := c.checkRenamePermissions(fsSrc, fsDst, sourcePath, targetPath, virtualSourcePath,
+		virtualTargetPath, info); err != nil {
+		c.Log(logger.LevelInfo, "rename %q -> %q is not allowed, virtual destination path: %q, err: %v",
+			sourcePath, targetPath, virtualTargetPath, err)
+		if c.IsNotExistError(err) {
+			return c.GetPermissionDeniedError()
+		}
+		return err
+>>>>>>> refs/upstream-tags/v2.8.0
 	}
+	return nil
+}
 
+func (c *BaseConnection) checkRenameSourceType(fs vfs.Fs, fsSourcePath, virtualSourcePath string,
+	srcInfo os.FileInfo,
+) error {
+	info, err := fs.Lstat(fsSourcePath)
+	if err != nil {
+		return c.GetFsError(fs, err)
+	}
+	if info.IsDir() == srcInfo.IsDir() {
+		return nil
+	}
+	c.Log(logger.LevelDebug, "renaming %q is denied: the path changed type after it was checked, "+
+		"was mode %s, now %s", virtualSourcePath, srcInfo.Mode(), info.Mode())
+	return c.GetPermissionDeniedError()
+}
+
+func (c *BaseConnection) checkRecursiveRenameDirPermissions(fsSrc, fsDst vfs.Fs, sourcePath, targetPath,
+	virtualSourcePath string,
+) error {
+	refuseNonEmpty := !vfs.IsRenameAtomic(fsSrc) && Config.RenameMode == 0
 	return fsSrc.Walk(sourcePath, func(walkedPath string, info os.FileInfo, err error) error {
 		if err != nil {
 			return c.GetFsError(fsSrc, err)
 		}
-		if walkedPath != sourcePath && !vfs.IsRenameAtomic(fsSrc) && Config.RenameMode == 0 {
+		if refuseNonEmpty && walkedPath != sourcePath {
 			c.Log(logger.LevelInfo, "cannot rename non empty directory %q on this filesystem", virtualSourcePath)
 			return c.GetOpUnsupportedError()
 		}
 		dstPath := strings.Replace(walkedPath, sourcePath, targetPath, 1)
+<<<<<<< HEAD
 		virtualSrcPath := fsSrc.GetRelativePath(walkedPath)
 		virtualDstPath := fsDst.GetRelativePath(dstPath)
 		if err := c.checkRenamePermissions(fsSrc, fsDst, walkedPath, dstPath, virtualSrcPath, virtualDstPath, info); err != nil {
@@ -1254,9 +1703,33 @@ func (c *BaseConnection) checkRecursiveRenameDirPermissions(fsSrc, fsDst vfs.Fs,
 				return c.GetPermissionDeniedError()
 			}
 			return err
+=======
+		return c.checkRenameEntryPermissions(fsSrc, fsDst, walkedPath, dstPath,
+			fsSrc.GetRelativePath(walkedPath), fsDst.GetRelativePath(dstPath), info)
+	})
+}
+
+func (c *BaseConnection) getRenameEntryCheckFn(fsSrc, fsDst vfs.Fs) vfs.EntryCheckFn {
+	return func(source, target string, info os.FileInfo) error {
+		if err := c.checkRenameEntryPermissions(fsSrc, fsDst, source, target,
+			fsSrc.GetRelativePath(source), fsDst.GetRelativePath(target), info); err != nil {
+			return &renameCheckError{err: err}
+>>>>>>> refs/upstream-tags/v2.8.0
 		}
 		return nil
-	})
+	}
+}
+
+type renameCheckError struct {
+	err error
+}
+
+func (e *renameCheckError) Error() string {
+	return e.err.Error()
+}
+
+func (e *renameCheckError) Unwrap() error {
+	return e.err
 }
 
 func (c *BaseConnection) hasRenamePerms(virtualSourcePath, virtualTargetPath string, fi os.FileInfo) bool {
@@ -1286,7 +1759,7 @@ func (c *BaseConnection) hasRenamePerms(virtualSourcePath, virtualTargetPath str
 }
 
 func (c *BaseConnection) checkFolderRename(fsSrc, fsDst vfs.Fs, fsSourcePath, fsTargetPath, virtualSourcePath,
-	virtualTargetPath string, srcInfo os.FileInfo) error {
+	virtualTargetPath string) error {
 	if util.IsDirOverlapped(virtualSourcePath, virtualTargetPath, true, "/") {
 		c.Log(logger.LevelDebug, "renaming the folder %q->%q is not supported: nested folders",
 			virtualSourcePath, virtualTargetPath)
@@ -1309,8 +1782,19 @@ func (c *BaseConnection) checkFolderRename(fsSrc, fsDst vfs.Fs, fsSourcePath, fs
 			virtualSourcePath, virtualTargetPath)
 		return fmt.Errorf("folder %q has virtual folders inside it: %w", virtualTargetPath, c.GetOpUnsupportedError())
 	}
+	if !c.renameNeedsEntryChecks(virtualSourcePath, virtualTargetPath) {
+		return nil
+	}
+	if vfs.CheckedRenamer(fsDst) == nil {
+		if c.renameCrossesEntryRestrictions(virtualSourcePath, virtualTargetPath) {
+			c.Log(logger.LevelDebug, "renaming the folder %q->%q is denied: per-directory permissions or "+
+				"file pattern filters apply to its entries", virtualSourcePath, virtualTargetPath)
+			return fmt.Errorf("per-directory permissions or file pattern filters apply to the entries of %q: %w",
+				virtualSourcePath, c.GetPermissionDeniedError())
+		}
+	}
 	if err := c.checkRecursiveRenameDirPermissions(fsSrc, fsDst, fsSourcePath, fsTargetPath,
-		virtualSourcePath, virtualTargetPath, srcInfo); err != nil {
+		virtualSourcePath); err != nil {
 		c.Log(logger.LevelDebug, "error checking recursive permissions before renaming %q: %+v", fsSourcePath, err)
 		return err
 	}
@@ -1365,25 +1849,7 @@ func (c *BaseConnection) hasSpaceForRename(fs vfs.Fs, virtualSourcePath, virtual
 	if dataprovider.GetQuotaTracking() == 0 {
 		return true
 	}
-	sourceFolder, errSrc := c.User.GetVirtualFolderForPath(path.Dir(virtualSourcePath))
-	dstFolder, errDst := c.User.GetVirtualFolderForPath(path.Dir(virtualTargetPath))
-	if errSrc != nil && errDst != nil {
-		// rename inside the user home dir
-		return true
-	}
-	if errSrc == nil && errDst == nil {
-		// rename between virtual folders
-		if sourceFolder.Name == dstFolder.Name {
-			// rename inside the same virtual folder
-			return true
-		}
-	}
-	if errSrc != nil && dstFolder.IsIncludedInUserQuota() {
-		// rename between user root dir and a virtual folder included in user quota
-		return true
-	}
-	if errDst != nil && sourceFolder.IsIncludedInUserQuota() {
-		// rename between a virtual folder included in user quota and the user root dir
+	if c.isRenameInQuotaScope(virtualSourcePath, virtualTargetPath) {
 		return true
 	}
 	quotaResult, _ := c.HasSpace(true, false, virtualTargetPath)
@@ -1392,6 +1858,38 @@ func (c *BaseConnection) hasSpaceForRename(fs vfs.Fs, virtualSourcePath, virtual
 		return true
 	}
 	return c.hasSpaceForCrossRename(fs, quotaResult, initialSize, sourcePath, srcInfo)
+}
+
+// isRenameInQuotaScope returns true if source and target are charged to the same
+// quota, so a rename does not change the used quota
+func (c *BaseConnection) isRenameInQuotaScope(virtualSourcePath, virtualTargetPath string) bool {
+	sourceFolder, errSrc := c.User.GetVirtualFolderForPath(path.Dir(virtualSourcePath))
+	dstFolder, errDst := c.User.GetVirtualFolderForPath(path.Dir(virtualTargetPath))
+	if errSrc != nil && errDst != nil {
+		// rename inside the user home dir
+		return true
+	}
+	if errSrc == nil && errDst == nil {
+		// rename inside the same virtual folder
+		return sourceFolder.Name == dstFolder.Name
+	}
+	if errSrc != nil {
+		// rename between user root dir and a virtual folder included in user quota
+		return dstFolder.IsIncludedInUserQuota()
+	}
+	// rename between a virtual folder included in user quota and the user root dir
+	return sourceFolder.IsIncludedInUserQuota()
+}
+
+// isOverQuotaForMove returns true if the quota virtualTargetPath is charged to is
+// already exceeded, once the file to overwrite, if any, is removed
+func (c *BaseConnection) isOverQuotaForMove(virtualTargetPath string, initialSize int64) bool {
+	quotaResult, _ := c.HasSpace(true, false, virtualTargetPath)
+	if initialSize != -1 {
+		return quotaResult.QuotaSize > 0 && quotaResult.UsedSize-initialSize > quotaResult.QuotaSize
+	}
+	return (quotaResult.QuotaFiles > 0 && quotaResult.UsedFiles > quotaResult.QuotaFiles) ||
+		(quotaResult.QuotaSize > 0 && quotaResult.UsedSize > quotaResult.QuotaSize)
 }
 
 // hasSpaceForCrossRename checks the quota after a rename between different folders
@@ -1597,18 +2095,6 @@ func (c *BaseConnection) IsSameResource(virtualSourcePath, virtualTargetPath str
 	return dstFolder.FsConfig.IsSameResource(c.User.FsConfig)
 }
 
-func (c *BaseConnection) isCrossFoldersRequest(virtualSourcePath, virtualTargetPath string) bool {
-	sourceFolder, errSrc := c.User.GetVirtualFolderForPath(virtualSourcePath)
-	dstFolder, errDst := c.User.GetVirtualFolderForPath(virtualTargetPath)
-	if errSrc != nil && errDst != nil {
-		return false
-	}
-	if errSrc == nil && errDst == nil {
-		return sourceFolder.Name != dstFolder.Name
-	}
-	return true
-}
-
 func (c *BaseConnection) updateQuotaMoveBetweenVFolders(sourceFolder, dstFolder *vfs.VirtualFolder, initialSize,
 	filesSize int64, numFiles int) {
 	if sourceFolder.Name == dstFolder.Name {
@@ -1650,6 +2136,20 @@ func (c *BaseConnection) updateQuotaMoveToVFolder(dstFolder *vfs.VirtualFolder, 
 	dataprovider.UpdateUserFolderQuota(dstFolder, &c.User, 0, filesSize-initialSize, false)
 }
 
+func (c *BaseConnection) updateQuotaAfterFailedMove(virtualTargetPath string, initialSize int64, moveErr *vfs.MoveError) {
+	if moveErr.CopiedFiles == 0 {
+		return
+	}
+	c.Log(logger.LevelWarn, "move to %q failed, copied files not removed from the source: %d, size: %d",
+		virtualTargetPath, moveErr.CopiedFiles, moveErr.CopiedSize)
+	if initialSize != -1 {
+		// a file overwriting an existing one
+		updateUserQuotaAfterFileWrite(c, virtualTargetPath, 0, moveErr.CopiedSize-initialSize)
+		return
+	}
+	updateUserQuotaAfterFileWrite(c, virtualTargetPath, moveErr.CopiedFiles, moveErr.CopiedSize)
+}
+
 func (c *BaseConnection) updateQuotaAfterRename(fs vfs.Fs, virtualSourcePath, virtualTargetPath, targetPath string,
 	initialSize int64, numFiles int, filesSize int64,
 ) error {
@@ -1669,6 +2169,17 @@ func (c *BaseConnection) updateQuotaAfterRename(fs vfs.Fs, virtualSourcePath, vi
 			// we cannot have a directory here, we are overwriting an existing file
 			// we need to subtract the size of the overwritten file from the user quota
 			_ = dataprovider.UpdateUserQuota(&c.User, -1, -initialSize, false)
+<<<<<<< HEAD
+=======
+		}
+		return nil
+	}
+	if errSrc == nil && errDst == nil && sourceFolder.Name == dstFolder.Name {
+		// move within the same virtual folder: the moved data stays in the same quota
+		// domain, so only an overwritten file leaves it
+		if initialSize != -1 {
+			dataprovider.UpdateUserFolderQuota(&sourceFolder, &c.User, -1, -initialSize, false)
+>>>>>>> refs/upstream-tags/v2.8.0
 		}
 		return nil
 	}
@@ -1821,8 +2332,7 @@ func (c *BaseConnection) GetGenericError(err error) error {
 			return fmt.Errorf("%w: %w", sftp.ErrSSHFxFailure, err)
 		}
 		if err != nil {
-			var pathError *fs.PathError
-			if errors.As(err, &pathError) {
+			if pathError, ok := errors.AsType[*fs.PathError](err); ok {
 				c.Log(logger.LevelError, "generic path error: %+v", pathError)
 				return fmt.Errorf("%w: %v %v", sftp.ErrSSHFxFailure, pathError.Op, pathError.Err.Error())
 			}

@@ -17,6 +17,7 @@ package common
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sftpgo/sdk"
 	"github.com/sftpgo/sdk/plugin/notifier"
@@ -113,6 +115,7 @@ func ExecutePreAction(conn *BaseConnection, operation, filePath, virtualPath str
 			Protocol:          event.Protocol,
 			IP:                event.IP,
 			Role:              event.Role,
+			foldNames:         conn.User.FoldsNamesAt(event.VirtualPath),
 			Timestamp:         dateTime,
 			Email:             conn.User.Email,
 			Object:            nil,
@@ -165,6 +168,7 @@ func ExecuteActionNotification(conn *BaseConnection, operation, filePath, virtua
 			Email:             conn.User.Email,
 			Object:            nil,
 			Metadata:          metadata,
+			foldNames:         conn.User.FoldsNamesAt(notification.VirtualPath),
 		}
 		if err != nil {
 			params.AddError(fmt.Errorf("%q failed: %w", params.Event, err))
@@ -269,6 +273,34 @@ func (h *defaultActionHandler) Handle(event *notifier.FsEvent) (int, error) {
 	return 1, err
 }
 
+// httpHookEvent is the event sent to HTTP hooks. Paths that are not valid
+// UTF-8 cannot be represented in JSON strings, so they are also sent base64
+// encoded
+type httpHookEvent struct {
+	*notifier.FsEvent
+	PathBase64              string `json:"path_base64,omitempty"`
+	TargetPathBase64        string `json:"target_path_base64,omitempty"`
+	VirtualPathBase64       string `json:"virtual_path_base64,omitempty"`
+	VirtualTargetPathBase64 string `json:"virtual_target_path_base64,omitempty"`
+}
+
+func getBase64IfInvalidUTF8(s string) string {
+	if utf8.ValidString(s) {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString([]byte(s))
+}
+
+func newHTTPHookEvent(event *notifier.FsEvent) *httpHookEvent {
+	return &httpHookEvent{
+		FsEvent:                 event,
+		PathBase64:              getBase64IfInvalidUTF8(event.Path),
+		TargetPathBase64:        getBase64IfInvalidUTF8(event.TargetPath),
+		VirtualPathBase64:       getBase64IfInvalidUTF8(event.VirtualPath),
+		VirtualTargetPathBase64: getBase64IfInvalidUTF8(event.VirtualTargetPath),
+	}
+}
+
 func (h *defaultActionHandler) handleHTTP(event *notifier.FsEvent) error {
 	u, err := url.Parse(Config.Actions.Hook)
 	if err != nil {
@@ -281,7 +313,7 @@ func (h *defaultActionHandler) handleHTTP(event *notifier.FsEvent) error {
 	respCode := 0
 
 	var b bytes.Buffer
-	_ = json.NewEncoder(&b).Encode(event)
+	_ = json.NewEncoder(&b).Encode(newHTTPHookEvent(event))
 
 	resp, err := httpclient.RetryablePost(Config.Actions.Hook, "application/json", &b)
 	if err == nil {

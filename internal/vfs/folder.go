@@ -17,10 +17,15 @@ package vfs
 import (
 	"errors"
 	"fmt"
+	"path"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/rs/xid"
 	"github.com/sftpgo/sdk"
+
+	"github.com/drakkan/sftpgo/v2/internal/util"
 )
 
 // BaseVirtualFolder defines the path for the virtual folder and the used quota limits.
@@ -51,10 +56,6 @@ func (v *BaseVirtualFolder) GetEncryptionAdditionalData() string {
 
 // GetACopy returns a copy
 func (v *BaseVirtualFolder) GetACopy() BaseVirtualFolder {
-	users := make([]string, len(v.Users))
-	copy(users, v.Users)
-	groups := make([]string, len(v.Groups))
-	copy(groups, v.Groups)
 	return BaseVirtualFolder{
 		ID:              v.ID,
 		Name:            v.Name,
@@ -63,8 +64,8 @@ func (v *BaseVirtualFolder) GetACopy() BaseVirtualFolder {
 		UsedQuotaSize:   v.UsedQuotaSize,
 		UsedQuotaFiles:  v.UsedQuotaFiles,
 		LastQuotaUpdate: v.LastQuotaUpdate,
-		Users:           users,
-		Groups:          v.Groups,
+		Users:           slices.Clone(v.Users),
+		Groups:          slices.Clone(v.Groups),
 		FsConfig:        v.FsConfig.GetACopy(),
 	}
 }
@@ -142,6 +143,43 @@ type VirtualFolder struct {
 	QuotaSize int64 `json:"quota_size"`
 	// Maximum number of files allowed. 0 means unlimited, -1 included in user quota
 	QuotaFiles int `json:"quota_files"`
+	// Subpath re-roots the mapping: the mount at VirtualPath serves the folder
+	// starting from this sub-path. Supported for local, encrypted, S3, GCS,
+	// Azure Blob and SFTP folders.
+	Subpath string `json:"subpath,omitempty"`
+	// LocalMount configures how a local or encrypted folder opens its root
+	// directory. Set at runtime, never serialized
+	LocalMount LocalMount `json:"-"`
+}
+
+// WithSubPath returns a copy of the folder re-rooted at the given canonical
+// sub-path and mounted at the given virtual path.
+func (v *VirtualFolder) WithSubPath(subPath, virtualPath string) VirtualFolder {
+	result := *v
+	result.VirtualPath = virtualPath
+	result.Subpath = ""
+	if subPath == "" || subPath == "/" {
+		return result
+	}
+	switch result.FsConfig.Provider {
+	case sdk.S3FilesystemProvider:
+		result.FsConfig.S3Config.KeyPrefix += strings.TrimPrefix(subPath, "/") + "/"
+	case sdk.GCSFilesystemProvider:
+		result.FsConfig.GCSConfig.KeyPrefix += strings.TrimPrefix(subPath, "/") + "/"
+	case sdk.AzureBlobFilesystemProvider:
+		result.FsConfig.AzBlobConfig.KeyPrefix += strings.TrimPrefix(subPath, "/") + "/"
+	case sdk.SFTPFilesystemProvider:
+		if result.FsConfig.SFTPConfig.RootAnchor == "" {
+			result.FsConfig.SFTPConfig.RootAnchor = util.CleanPath(result.FsConfig.SFTPConfig.Prefix)
+		}
+		result.FsConfig.SFTPConfig.Prefix = path.Join(result.FsConfig.SFTPConfig.Prefix, subPath)
+	default:
+		if result.LocalMount.Anchor == "" {
+			result.LocalMount.Anchor = result.MappedPath
+		}
+		result.MappedPath = filepath.Join(result.MappedPath, subPath)
+	}
+	return result
 }
 
 // GetFilesystem returns the filesystem for this folder
@@ -154,13 +192,13 @@ func (v *VirtualFolder) GetFilesystem(connectionID string, forbiddenSelfUsers []
 	case sdk.AzureBlobFilesystemProvider:
 		return NewAzBlobFs(connectionID, v.MappedPath, v.VirtualPath, v.FsConfig.AzBlobConfig)
 	case sdk.CryptedFilesystemProvider:
-		return NewCryptFs(connectionID, v.MappedPath, v.VirtualPath, v.FsConfig.CryptConfig)
+		return NewCryptFsForMount(connectionID, v.MappedPath, v.VirtualPath, v.FsConfig.CryptConfig, v.LocalMount)
 	case sdk.SFTPFilesystemProvider:
 		return NewSFTPFs(connectionID, v.VirtualPath, v.MappedPath, forbiddenSelfUsers, v.FsConfig.SFTPConfig)
 	case sdk.HTTPFilesystemProvider:
 		return NewHTTPFs(connectionID, v.MappedPath, v.VirtualPath, v.FsConfig.HTTPConfig)
 	default:
-		return NewOsFs(connectionID, v.MappedPath, v.VirtualPath, &v.FsConfig.OSConfig), nil
+		return NewOsFsForMount(connectionID, v.MappedPath, v.VirtualPath, &v.FsConfig.OSConfig, v.LocalMount), nil
 	}
 }
 
@@ -198,5 +236,6 @@ func (v *VirtualFolder) GetACopy() VirtualFolder {
 		VirtualPath:       v.VirtualPath,
 		QuotaSize:         v.QuotaSize,
 		QuotaFiles:        v.QuotaFiles,
+		Subpath:           v.Subpath,
 	}
 }

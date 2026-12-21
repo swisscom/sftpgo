@@ -26,51 +26,55 @@ import (
 )
 
 const (
-	configDirFlag            = "config-dir"
-	configDirKey             = "config_dir"
-	configFileFlag           = "config-file"
-	configFileKey            = "config_file"
-	logFilePathFlag          = "log-file-path"
-	logFilePathKey           = "log_file_path"
-	logMaxSizeFlag           = "log-max-size"
-	logMaxSizeKey            = "log_max_size"
-	logMaxBackupFlag         = "log-max-backups"
-	logMaxBackupKey          = "log_max_backups"
-	logMaxAgeFlag            = "log-max-age"
-	logMaxAgeKey             = "log_max_age"
-	logCompressFlag          = "log-compress"
-	logCompressKey           = "log_compress"
-	logLevelFlag             = "log-level"
-	logLevelKey              = "log_level"
-	logUTCTimeFlag           = "log-utc-time"
-	logUTCTimeKey            = "log_utc_time"
-	loadDataFromFlag         = "loaddata-from"
-	loadDataFromKey          = "loaddata_from"
-	loadDataModeFlag         = "loaddata-mode"
-	loadDataModeKey          = "loaddata_mode"
-	loadDataQuotaScanFlag    = "loaddata-scan"
-	loadDataQuotaScanKey     = "loaddata_scan"
-	loadDataCleanFlag        = "loaddata-clean"
-	loadDataCleanKey         = "loaddata_clean"
-	graceTimeFlag            = "grace-time"
-	graceTimeKey             = "grace_time"
-	defaultConfigDir         = "."
-	defaultConfigFile        = ""
-	defaultLogFile           = "sftpgo.log"
-	defaultLogMaxSize        = 10
-	defaultLogMaxBackup      = 5
-	defaultLogMaxAge         = 28
-	defaultLogCompress       = false
-	defaultLogLevel          = "debug"
-	defaultLogUTCTime        = false
-	defaultLoadDataFrom      = ""
-	defaultLoadDataMode      = 1
-	defaultLoadDataQuotaScan = 0
-	defaultLoadDataClean     = false
-	defaultGraceTime         = 0
+	configDirFlag              = "config-dir"
+	configDirKey               = "config_dir"
+	configFileFlag             = "config-file"
+	configFileKey              = "config_file"
+	logFilePathFlag            = "log-file-path"
+	logFilePathKey             = "log_file_path"
+	logMaxSizeFlag             = "log-max-size"
+	logMaxSizeKey              = "log_max_size"
+	logMaxBackupFlag           = "log-max-backups"
+	logMaxBackupKey            = "log_max_backups"
+	logMaxAgeFlag              = "log-max-age"
+	logMaxAgeKey               = "log_max_age"
+	logCompressFlag            = "log-compress"
+	logCompressKey             = "log_compress"
+	logLevelFlag               = "log-level"
+	logLevelKey                = "log_level"
+	logUTCTimeFlag             = "log-utc-time"
+	logUTCTimeKey              = "log_utc_time"
+	loadDataFromFlag           = "loaddata-from"
+	loadDataFromKey            = "loaddata_from"
+	loadDataModeFlag           = "loaddata-mode"
+	loadDataModeKey            = "loaddata_mode"
+	loadDataQuotaScanFlag      = "loaddata-scan"
+	loadDataQuotaScanKey       = "loaddata_scan"
+	loadDataCleanFlag          = "loaddata-clean"
+	loadDataCleanKey           = "loaddata_clean"
+	loadDataFailOnErrorFlag    = "loaddata-fail-on-error"
+	loadDataFailOnErrorKey     = "loaddata_fail_on_error"
+	graceTimeFlag              = "grace-time"
+	graceTimeKey               = "grace_time"
+	defaultConfigDir           = "."
+	defaultConfigFile          = ""
+	defaultLogFile             = "sftpgo.log"
+	defaultLogMaxSize          = 10
+	defaultLogMaxBackup        = 5
+	defaultLogMaxAge           = 28
+	defaultLogCompress         = false
+	defaultLogLevel            = "debug"
+	defaultLogUTCTime          = false
+	defaultLoadDataFrom        = ""
+	defaultLoadDataMode        = 1
+	defaultLoadDataQuotaScan   = 0
+	defaultLoadDataClean       = false
+	defaultLoadDataFailOnError = false
+	defaultGraceTime           = 0
 )
 
 var (
+<<<<<<< HEAD
 	configDir         string
 	configFile        string
 	logFilePath       string
@@ -85,6 +89,23 @@ var (
 	loadDataQuotaScan int
 	loadDataClean     bool
 	graceTime         int
+=======
+	configDir           string
+	configFile          string
+	logFilePath         string
+	logMaxSize          int
+	logMaxBackups       int
+	logMaxAge           int
+	logCompress         bool
+	logLevel            string
+	logUTCTime          bool
+	loadDataFrom        string
+	loadDataMode        int
+	loadDataQuotaScan   int
+	loadDataClean       bool
+	loadDataFailOnError bool
+	graceTime           int
+>>>>>>> refs/upstream-tags/v2.8.0
 	// used if awscontainer build tag is enabled
 	disableAWSInstallationCode bool
 
@@ -183,6 +204,7 @@ too. (default "false")
 	_ = viper.BindPFlag(loadDataCleanKey, cmd.Flags().Lookup(loadDataCleanFlag))
 }
 
+<<<<<<< HEAD
 func addServeFlags(cmd *cobra.Command) {
 	addConfigFlags(cmd)
 
@@ -253,6 +275,9 @@ using SFTPGO_LOG_UTC_TIME env var too.
 `)
 	_ = viper.BindPFlag(logUTCTimeKey, cmd.Flags().Lookup(logUTCTimeFlag))
 
+=======
+func addServeLoadDataFlags(cmd *cobra.Command) {
+>>>>>>> refs/upstream-tags/v2.8.0
 	addBaseLoadDataFlags(cmd)
 
 	viper.SetDefault(loadDataQuotaScanKey, defaultLoadDataQuotaScan)
@@ -266,6 +291,90 @@ This flag can be set using SFTPGO_LOADDATA_QUOTA_SCAN
 env var too.
 (default 0)`)
 	_ = viper.BindPFlag(loadDataQuotaScanKey, cmd.Flags().Lookup(loadDataQuotaScanFlag))
+<<<<<<< HEAD
+=======
+
+	viper.SetDefault(loadDataFailOnErrorKey, defaultLoadDataFailOnError)
+	_ = viper.BindEnv(loadDataFailOnErrorKey, "SFTPGO_LOADDATA_FAIL_ON_ERROR")
+	cmd.Flags().BoolVar(&loadDataFailOnError, loadDataFailOnErrorFlag, viper.GetBool(loadDataFailOnErrorKey),
+		`Exit with an error if the loaddata-from file
+cannot be loaded, a missing file included.
+This flag can be set using
+SFTPGO_LOADDATA_FAIL_ON_ERROR env var too.
+(default false)`)
+	_ = viper.BindPFlag(loadDataFailOnErrorKey, cmd.Flags().Lookup(loadDataFailOnErrorFlag))
+}
+
+func addServeFlags(cmd *cobra.Command) {
+	addConfigFlags(cmd)
+
+	viper.SetDefault(logFilePathKey, defaultLogFile)
+	_ = viper.BindEnv(logFilePathKey, "SFTPGO_LOG_FILE_PATH")
+	cmd.Flags().StringVarP(&logFilePath, logFilePathFlag, "l", viper.GetString(logFilePathKey),
+		`Location for the log file. Leave empty to write
+logs to the standard output. This flag can be
+set using SFTPGO_LOG_FILE_PATH env var too.
+`)
+	_ = viper.BindPFlag(logFilePathKey, cmd.Flags().Lookup(logFilePathFlag))
+
+	viper.SetDefault(logMaxSizeKey, defaultLogMaxSize)
+	_ = viper.BindEnv(logMaxSizeKey, "SFTPGO_LOG_MAX_SIZE")
+	cmd.Flags().IntVarP(&logMaxSize, logMaxSizeFlag, "s", viper.GetInt(logMaxSizeKey),
+		`Maximum size in megabytes of the log file
+before it gets rotated. This flag can be set
+using SFTPGO_LOG_MAX_SIZE env var too. It is
+unused if log-file-path is empty.
+`)
+	_ = viper.BindPFlag(logMaxSizeKey, cmd.Flags().Lookup(logMaxSizeFlag))
+
+	viper.SetDefault(logMaxBackupKey, defaultLogMaxBackup)
+	_ = viper.BindEnv(logMaxBackupKey, "SFTPGO_LOG_MAX_BACKUPS")
+	cmd.Flags().IntVarP(&logMaxBackups, "log-max-backups", "b", viper.GetInt(logMaxBackupKey),
+		`Maximum number of old log files to retain.
+This flag can be set using SFTPGO_LOG_MAX_BACKUPS
+env var too. It is unused if log-file-path is
+empty.`)
+	_ = viper.BindPFlag(logMaxBackupKey, cmd.Flags().Lookup(logMaxBackupFlag))
+
+	viper.SetDefault(logMaxAgeKey, defaultLogMaxAge)
+	_ = viper.BindEnv(logMaxAgeKey, "SFTPGO_LOG_MAX_AGE")
+	cmd.Flags().IntVarP(&logMaxAge, "log-max-age", "a", viper.GetInt(logMaxAgeKey),
+		`Maximum number of days to retain old log files.
+This flag can be set using SFTPGO_LOG_MAX_AGE env
+var too. It is unused if log-file-path is empty.
+`)
+	_ = viper.BindPFlag(logMaxAgeKey, cmd.Flags().Lookup(logMaxAgeFlag))
+
+	viper.SetDefault(logCompressKey, defaultLogCompress)
+	_ = viper.BindEnv(logCompressKey, "SFTPGO_LOG_COMPRESS")
+	cmd.Flags().BoolVarP(&logCompress, logCompressFlag, "z", viper.GetBool(logCompressKey),
+		`Determine if the rotated log files
+should be compressed using gzip. This flag can
+be set using SFTPGO_LOG_COMPRESS env var too.
+It is unused if log-file-path is empty.
+`)
+	_ = viper.BindPFlag(logCompressKey, cmd.Flags().Lookup(logCompressFlag))
+
+	viper.SetDefault(logLevelKey, defaultLogLevel)
+	_ = viper.BindEnv(logLevelKey, "SFTPGO_LOG_LEVEL")
+	cmd.Flags().StringVar(&logLevel, logLevelFlag, viper.GetString(logLevelKey),
+		`Set the log level. Supported values:
+
+debug, info, warn, error.
+
+This flag can be set
+using SFTPGO_LOG_LEVEL env var too.
+`)
+	_ = viper.BindPFlag(logLevelKey, cmd.Flags().Lookup(logLevelFlag))
+
+	viper.SetDefault(logUTCTimeKey, defaultLogUTCTime)
+	_ = viper.BindEnv(logUTCTimeKey, "SFTPGO_LOG_UTC_TIME")
+	cmd.Flags().BoolVar(&logUTCTime, logUTCTimeFlag, viper.GetBool(logUTCTimeKey),
+		`Use UTC time for logging. This flag can be set
+using SFTPGO_LOG_UTC_TIME env var too.
+`)
+	_ = viper.BindPFlag(logUTCTimeKey, cmd.Flags().Lookup(logUTCTimeFlag))
+>>>>>>> refs/upstream-tags/v2.8.0
 
 	viper.SetDefault(graceTimeKey, defaultGraceTime)
 	_ = viper.BindEnv(graceTimeKey, "SFTPGO_GRACE_TIME")

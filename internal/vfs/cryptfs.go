@@ -17,6 +17,7 @@ package vfs
 import (
 	"bufio"
 	"bytes"
+	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
@@ -25,7 +26,6 @@ import (
 	"os"
 
 	"github.com/minio/sio"
-	"golang.org/x/crypto/hkdf"
 
 	"github.com/drakkan/sftpgo/v2/internal/logger"
 )
@@ -41,12 +41,16 @@ const (
 // CryptFs is a Fs implementation that allows to encrypts/decrypts local files
 type CryptFs struct {
 	*OsFs
-	localTempDir string
-	masterKey    []byte
+	masterKey []byte
 }
 
 // NewCryptFs returns a CryptFs object
 func NewCryptFs(connectionID, rootDir, mountPath string, config CryptFsConfig) (Fs, error) {
+	return NewCryptFsForMount(connectionID, rootDir, mountPath, config, LocalMount{})
+}
+
+// NewCryptFsForMount returns a CryptFs whose root directory is opened as mount says.
+func NewCryptFsForMount(connectionID, rootDir, mountPath string, config CryptFsConfig, mount LocalMount) (Fs, error) {
 	if err := config.validate(); err != nil {
 		return nil, err
 	}
@@ -61,14 +65,11 @@ func NewCryptFs(connectionID, rootDir, mountPath string, config CryptFsConfig) (
 			mountPath:       getMountPath(mountPath),
 			readBufferSize:  config.ReadBufferSize * 1024 * 1024,
 			writeBufferSize: config.WriteBufferSize * 1024 * 1024,
+			mount:           mount,
 		},
 		masterKey: []byte(config.Passphrase.GetPayload()),
 	}
-	if tempPath == "" {
-		fs.localTempDir = rootDir
-	} else {
-		fs.localTempDir = tempPath
-	}
+	_, _ = fs.openRoot()
 	return fs, nil
 }
 
@@ -88,7 +89,7 @@ func (fs *CryptFs) Open(name string, offset int64) (File, PipeReader, func(), er
 		f.Close()
 		return nil, nil, nil, err
 	}
-	r, w, err := createPipeFn(fs.localTempDir, 0)
+	r, w, err := createPipeFn(fs.sideDir(), 0)
 	if err != nil {
 		f.Close()
 		return nil, nil, nil, err
@@ -153,10 +154,14 @@ func (fs *CryptFs) Open(name string, offset int64) (File, PipeReader, func(), er
 }
 
 // Create creates or opens the named file for writing
-func (fs *CryptFs) Create(name string, _, _ int) (File, PipeWriter, func(), error) {
-	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0666)
+func (fs *CryptFs) Create(name string, flag, _ int) (File, PipeWriter, func(), error) {
+	root, rel, err := fs.toRootRelative(name)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	writeFlag := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	if flag&os.O_EXCL != 0 {
+		writeFlag = os.O_WRONLY | os.O_CREATE | os.O_EXCL
 	}
 	header := encryptedFileHeader{
 		version: version10,
@@ -164,19 +169,22 @@ func (fs *CryptFs) Create(name string, _, _ int) (File, PipeWriter, func(), erro
 	}
 	_, err = io.ReadFull(rand.Reader, header.nonce)
 	if err != nil {
-		f.Close()
 		return nil, nil, nil, err
 	}
 	var key [32]byte
-	kdf := hkdf.New(sha256.New, fs.masterKey, header.nonce, nil)
-	_, err = io.ReadFull(kdf, key[:])
+	keyMaterial, err := hkdf.Key(sha256.New, fs.masterKey, header.nonce, "", len(key))
 	if err != nil {
-		f.Close()
 		return nil, nil, nil, err
 	}
-	r, w, err := createPipeFn(fs.localTempDir, 0)
+	copy(key[:], keyMaterial)
+	r, w, err := createPipeFn(fs.sideDir(), 0)
 	if err != nil {
-		f.Close()
+		return nil, nil, nil, err
+	}
+	f, err := root.OpenFile(rel, withNonBlock(writeFlag), 0666)
+	if err != nil {
+		r.Close()
+		w.Close()
 		return nil, nil, nil, err
 	}
 	err = header.Store(f)
@@ -221,7 +229,11 @@ func (*CryptFs) Truncate(_ string, _ int64) error {
 // ReadDir reads the directory named by dirname and returns
 // a list of directory entries.
 func (fs *CryptFs) ReadDir(dirname string) (DirLister, error) {
-	f, err := os.Open(dirname)
+	root, rel, err := fs.toRootRelative(dirname)
+	if err != nil {
+		return nil, err
+	}
+	f, err := root.OpenFile(rel, withNonBlock(os.O_RDONLY), 0)
 	if err != nil {
 		if isInvalidNameError(err) {
 			err = os.ErrNotExist
@@ -288,7 +300,11 @@ func (fs *CryptFs) ConvertFileInfo(info os.FileInfo) os.FileInfo {
 
 func (fs *CryptFs) getFileAndEncryptionKey(name string) (*os.File, [32]byte, error) {
 	var key [32]byte
-	f, err := os.Open(name)
+	root, rel, err := fs.toRootRelative(name)
+	if err != nil {
+		return nil, key, err
+	}
+	f, err := openFileForRead(root, rel)
 	if err != nil {
 		return nil, key, err
 	}
@@ -298,12 +314,12 @@ func (fs *CryptFs) getFileAndEncryptionKey(name string) (*os.File, [32]byte, err
 		f.Close()
 		return nil, key, err
 	}
-	kdf := hkdf.New(sha256.New, fs.masterKey, header.nonce, nil)
-	_, err = io.ReadFull(kdf, key[:])
+	keyMaterial, err := hkdf.Key(sha256.New, fs.masterKey, header.nonce, "", len(key))
 	if err != nil {
 		f.Close()
 		return nil, key, err
 	}
+	copy(key[:], keyMaterial)
 	return f, key, err
 }
 
@@ -345,6 +361,14 @@ func isZeroBytesDownload(f *os.File, offset int64) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+func cryptFsStoredSize(size int64) int64 {
+	encryptedSize, err := sio.EncryptedSize(uint64(size))
+	if err != nil {
+		return size
+	}
+	return headerV10Size + int64(encryptedSize)
 }
 
 func convertCryptFsInfo(info os.FileInfo) os.FileInfo {

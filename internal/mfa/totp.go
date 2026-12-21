@@ -16,9 +16,12 @@ package mfa
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"image/png"
+	"strings"
 	"sync"
 	"time"
 
@@ -73,7 +76,8 @@ func (c *TOTPConfig) validate() error {
 
 // validatePasscode validates a TOTP passcode
 func (c *TOTPConfig) validatePasscode(passcode, secret string) (bool, error) {
-	key := fmt.Sprintf("%v_%v", secret, passcode)
+	passcode = strings.TrimSpace(passcode)
+	key := usedPasscodeKey(secret, passcode)
 	if _, ok := usedPasscodes.Load(key); ok {
 		return false, errPasscodeUsed
 	}
@@ -89,6 +93,11 @@ func (c *TOTPConfig) validatePasscode(passcode, secret string) (bool, error) {
 		}
 	}
 	return match, err
+}
+
+func usedPasscodeKey(secret, passcode string) string {
+	digest := sha256.Sum256([]byte(secret + "_" + passcode))
+	return hex.EncodeToString(digest[:])
 }
 
 // generate generates a new TOTP secret and QR code for the given username

@@ -37,6 +37,14 @@ import (
 )
 
 func getUserConnection(w http.ResponseWriter, r *http.Request) (*Connection, error) {
+	return addUserConnection(w, r, true)
+}
+
+func getUserTaskConnection(w http.ResponseWriter, r *http.Request) (*Connection, error) {
+	return addUserConnection(w, r, false)
+}
+
+func addUserConnection(w http.ResponseWriter, r *http.Request, withResponseController bool) (*Connection, error) {
 	claims, err := jwt.FromContext(r.Context())
 	if err != nil || claims.Username == "" {
 		sendAPIResponse(w, r, err, "Invalid token claims", http.StatusBadRequest)
@@ -55,7 +63,15 @@ func getUserConnection(w http.ResponseWriter, r *http.Request) (*Connection, err
 		return nil, err
 	}
 	baseConn := common.NewBaseConnection(connID, protocol, util.GetHTTPLocalAddress(r), r.RemoteAddr, user)
-	connection := newConnection(baseConn, w, r)
+	var connection *Connection
+	if withResponseController {
+		connection = newConnection(baseConn, w, r)
+	} else {
+		connection = &Connection{
+			BaseConnection: baseConn,
+			request:        r,
+		}
+	}
 	if err = common.Connections.Add(connection); err != nil {
 		sendAPIResponse(w, r, err, "Unable to add connection", http.StatusTooManyRequests)
 		return connection, err
@@ -289,6 +305,10 @@ func doUploadFile(w http.ResponseWriter, r *http.Request, connection *Connection
 	}
 	_, err = io.Copy(writer, r.Body)
 	if err != nil {
+<<<<<<< HEAD
+=======
+		markTransferError(writer, err)
+>>>>>>> refs/upstream-tags/v2.8.0
 		writer.Close()
 		sendAPIResponse(w, r, err, fmt.Sprintf("Error saving file %q", filePath), getMappedStatusCode(err))
 		return err
@@ -314,7 +334,7 @@ func uploadUserFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	defer common.Connections.Remove(connection.GetID())
 
-	if err := common.Connections.IsNewTransferAllowed(connection.User.Username); err != nil {
+	if err := common.Connections.IsNewTransferAllowed(connection.BaseConnection); err != nil {
 		connection.Log(logger.LevelInfo, "denying file write due to number of transfer limits")
 		sendAPIResponse(w, r, err, "Denying file write due to transfer count limits",
 			http.StatusConflict)
@@ -329,18 +349,17 @@ func uploadUserFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	t := newThrottledReader(r.Body, connection.User.UploadBandwidth, connection)
-	r.Body = t
-	err = r.ParseMultipartForm(maxMultipartMem)
-	if err != nil {
-		connection.RemoveTransfer(t)
-		sendAPIResponse(w, r, err, "Unable to parse multipart form", http.StatusBadRequest)
+	parentDir := connection.User.GetCleanedPath(r.URL.Query().Get("path"))
+	if err = parseUploadMultipartForm(w, r, connection, parentDir, transferQuota); err != nil {
+		sendAPIResponse(w, r, err, "Unable to parse multipart form", getUploadParseErrorStatus(err))
 		return
 	}
+<<<<<<< HEAD
 	connection.RemoveTransfer(t)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	defer r.MultipartForm.RemoveAll()
 
-	parentDir := connection.User.GetCleanedPath(r.URL.Query().Get("path"))
 	files := r.MultipartForm.File["filenames"]
 	if len(files) == 0 {
 		sendAPIResponse(w, r, nil, "No files uploaded!", http.StatusBadRequest)
@@ -377,6 +396,10 @@ func doUploadFiles(w http.ResponseWriter, r *http.Request, connection *Connectio
 		}
 		_, err = io.Copy(writer, file)
 		if err != nil {
+<<<<<<< HEAD
+=======
+			markTransferError(writer, err)
+>>>>>>> refs/upstream-tags/v2.8.0
 			writer.Close()
 			sendAPIResponse(w, r, err, fmt.Sprintf("Error saving file %q", f.Filename), getMappedStatusCode(err))
 			return uploaded
@@ -442,17 +465,19 @@ func getUserFilesAsZipStream(w http.ResponseWriter, r *http.Request) {
 		sendAPIResponse(w, r, err, "", http.StatusBadRequest)
 		return
 	}
+	if err := checkZipFilePaths(filesList); err != nil {
+		sendAPIResponse(w, r, err, "", http.StatusBadRequest)
+		return
+	}
 
 	baseDir := "/"
 	for idx := range filesList {
 		filesList[idx] = util.CleanPath(filesList[idx])
 	}
 
-	filesList = util.RemoveDuplicates(filesList, false)
-
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"",
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q",
 		getCompressedFileName(connection.GetUsername(), filesList)))
-	renderCompressedFiles(w, connection, baseDir, filesList, nil)
+	renderCompressedFiles(w, connection, baseDir, filesList)
 }
 
 func getUserProfile(w http.ResponseWriter, r *http.Request) {
@@ -503,15 +528,27 @@ func updateUserProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if userMerged.CanManagePublicKeys() {
+		if err := dataprovider.CheckProfileItems(user.PublicKeys, req.PublicKeys); err != nil {
+			sendAPIResponse(w, r, err, "", http.StatusBadRequest)
+			return
+		}
 		user.PublicKeys = req.PublicKeys
 	}
 	if userMerged.CanManageTLSCerts() {
+		if err := dataprovider.CheckProfileItems(user.Filters.TLSCerts, req.TLSCerts); err != nil {
+			sendAPIResponse(w, r, err, "", http.StatusBadRequest)
+			return
+		}
 		user.Filters.TLSCerts = req.TLSCerts
 	}
 	if userMerged.CanChangeAPIKeyAuth() {
 		user.Filters.AllowAPIKeyAuth = req.AllowAPIKeyAuth
 	}
 	if userMerged.CanChangeInfo() {
+		if err := dataprovider.CheckDescription(user.Description, req.Description); err != nil {
+			sendAPIResponse(w, r, err, "", http.StatusBadRequest)
+			return
+		}
 		user.Email = req.Email
 		user.Filters.AdditionalEmails = req.AdditionalEmails
 		user.Description = req.Description
@@ -560,6 +597,13 @@ func doChangeUserPassword(r *http.Request, currentPassword, newPassword, confirm
 	claims, err := jwt.FromContext(r.Context())
 	if err != nil || claims.Username == "" {
 		return util.NewI18nError(errInvalidTokenClaims, util.I18nErrorInvalidToken)
+	}
+	user, err := dataprovider.GetUserWithGroupSettings(claims.Username, "")
+	if err != nil {
+		return util.NewI18nError(err, util.I18nErrorGetUser)
+	}
+	if user.HasExternalPasswordAuth() {
+		return util.NewI18nError(util.NewMethodDisabledError("the password is managed externally"), util.I18nError403Message)
 	}
 	_, err = dataprovider.CheckUserAndPass(claims.Username, currentPassword, util.GetIPFromRemoteAddress(r.RemoteAddr),
 		getProtocolFromRequest(r))

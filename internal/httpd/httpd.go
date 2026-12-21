@@ -184,6 +184,7 @@ const (
 	maxLoginBodySize     = 262144       // 256 KB
 	httpdMaxEditFileSize = 2 * 1048576  // 2 MB
 	maxMultipartMem      = 10 * 1048576 // 10 MB
+	maxMultipartOverhead = 1048576      // 1 MB
 	osWindows            = "windows"
 	otpHeaderCode        = "X-SFTPGO-OTP"
 	mTimeHeader          = "X-SFTPGO-MTIME"
@@ -1094,6 +1095,7 @@ func (c *Conf) Initialize(configDir string, isShared int) error {
 	configurationDir = configDir
 	invalidatedJWTTokens = newTokenManager(isShared)
 	resetCodesMgr = newResetCodeManager(isShared)
+	codeSendMarkersMgr = newCodeSendMarkerManager(isShared)
 	oidcMgr = newOIDCManager(isShared)
 	oauth2Mgr = newOAuth2Manager(isShared)
 	webTaskMgr = newWebTaskManager(isShared)
@@ -1121,12 +1123,14 @@ func (c *Conf) Initialize(configDir string, isShared int) error {
 		certMgr.Store(mgr)
 	}
 
-	if c.SigningPassphraseFile != "" {
-		passphrase, err := util.ReadConfigFromFile(c.SigningPassphraseFile, configDir)
-		if err != nil {
-			return err
-		}
-		c.SigningPassphrase = passphrase
+	passphrase, err := util.ResolveConfigValue(c.SigningPassphrase, c.SigningPassphraseFile, configDir)
+	if err != nil {
+		return err
+	}
+	c.SigningPassphrase = passphrase
+	oidcStateKey, err = deriveOIDCStateKey(getSigningKey(c.SigningPassphrase))
+	if err != nil {
+		return err
 	}
 
 	hideSupportLink = c.HideSupportLink
@@ -1368,6 +1372,7 @@ func startCleanupTicker(duration time.Duration) {
 				counter++
 				invalidatedJWTTokens.Cleanup()
 				resetCodesMgr.Cleanup()
+				codeSendMarkersMgr.Cleanup()
 				webTaskMgr.Cleanup()
 				if counter%2 == 0 {
 					oidcMgr.cleanup()

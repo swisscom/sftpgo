@@ -16,6 +16,7 @@ package dataprovider
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -68,6 +69,32 @@ func getSelectEventRuleFields() string {
 	return `id,name,description,created_at,updated_at,"trigger",conditions,deleted_at,status`
 }
 
+func getQuotaIncrement(column, placeholder string, isInt bool) string {
+	maxValue := int64(math.MaxInt64)
+	switch config.Driver {
+	case SQLiteDataProviderName:
+		if isInt {
+			maxValue = math.MaxInt
+		}
+		return fmt.Sprintf("MAX(MIN(%s + %s, %d), 0)", column, placeholder, maxValue)
+	case MySQLDataProviderName:
+		if isInt {
+			maxValue = math.MaxInt32
+		}
+		return fmt.Sprintf("GREATEST(LEAST(CAST(%s AS DECIMAL(20,0)) + %s, %d), 0)", column, placeholder, maxValue)
+	default:
+		// integer is a 64-bit type on CockroachDB
+		if isInt {
+			maxValue = math.MaxInt32
+			if config.Driver == CockroachDataProviderName {
+				maxValue = math.MaxInt
+			}
+		}
+		return fmt.Sprintf("CAST(GREATEST(LEAST(CAST(%s AS NUMERIC) + %s, %d), 0) AS BIGINT)",
+			column, placeholder, maxValue)
+	}
+}
+
 func getCoalesceDefaultForRole(role string) string {
 	if role != "" {
 		return "0"
@@ -84,6 +111,24 @@ func getAddSessionQuery() string {
 	return fmt.Sprintf(`INSERT INTO %s (key,data,type,timestamp) VALUES (%s,%s,%s,%s) ON CONFLICT(key,type) DO UPDATE SET data=
 		EXCLUDED.data, timestamp=EXCLUDED.timestamp`,
 		sqlTableSharedSessions, sqlPlaceholders[0], sqlPlaceholders[1], sqlPlaceholders[2], sqlPlaceholders[3])
+}
+
+func getAddUniqueSessionQuery() string {
+	if config.Driver == MySQLDataProviderName {
+		return fmt.Sprintf("INSERT INTO %s (`key`,`data`,`type`,`timestamp`) VALUES (%s,%s,%s,%s)",
+			sqlTableSharedSessions, sqlPlaceholders[0], sqlPlaceholders[1], sqlPlaceholders[2], sqlPlaceholders[3])
+	}
+	return fmt.Sprintf(`INSERT INTO %s (key,data,type,timestamp) VALUES (%s,%s,%s,%s)`,
+		sqlTableSharedSessions, sqlPlaceholders[0], sqlPlaceholders[1], sqlPlaceholders[2], sqlPlaceholders[3])
+}
+
+func getDeleteExpiredSessionQuery() string {
+	if config.Driver == MySQLDataProviderName {
+		return fmt.Sprintf("DELETE FROM %s WHERE `key` = %s AND `type` = %s AND `timestamp` < %s",
+			sqlTableSharedSessions, sqlPlaceholders[0], sqlPlaceholders[1], sqlPlaceholders[2])
+	}
+	return fmt.Sprintf(`DELETE FROM %s WHERE key = %s AND type = %s AND timestamp < %s`,
+		sqlTableSharedSessions, sqlPlaceholders[0], sqlPlaceholders[1], sqlPlaceholders[2])
 }
 
 func getDeleteSessionQuery() string {
@@ -371,7 +416,7 @@ func getGroupsQuery(order string, minimal bool) string {
 
 func getGroupsWithNamesQuery(numArgs int) string {
 	var sb strings.Builder
-	for idx := 0; idx < numArgs; idx++ {
+	for idx := range numArgs {
 		if sb.Len() == 0 {
 			sb.WriteString("(")
 		} else {
@@ -389,7 +434,7 @@ func getGroupsWithNamesQuery(numArgs int) string {
 
 func getUsersInGroupsQuery(numArgs int) string {
 	var sb strings.Builder
-	for idx := 0; idx < numArgs; idx++ {
+	for idx := range numArgs {
 		if sb.Len() == 0 {
 			sb.WriteString("(")
 		} else {
@@ -610,9 +655,14 @@ func getUsersQuery(order, role string) string {
 		selectUserFields, sqlTableUsers, sqlTableRoles, sqlPlaceholders[0], order, sqlPlaceholders[1], sqlPlaceholders[2])
 }
 
+func getUsersAccountStateQuery(numArgs int) string {
+	return fmt.Sprintf(`SELECT username,status,expiration_date,created_at FROM %s WHERE username IN (%s) AND deleted_at = 0`,
+		sqlTableUsers, strings.Join(sqlPlaceholders[:numArgs], ","))
+}
+
 func getUsersForQuotaCheckQuery(numArgs int) string {
 	var sb strings.Builder
-	for idx := 0; idx < numArgs; idx++ {
+	for idx := range numArgs {
 		if sb.Len() == 0 {
 			sb.WriteString("(")
 		} else {
@@ -623,9 +673,10 @@ func getUsersForQuotaCheckQuery(numArgs int) string {
 	if sb.Len() > 0 {
 		sb.WriteString(")")
 	}
-	return fmt.Sprintf(`SELECT id,username,quota_size,used_quota_size,total_data_transfer,upload_data_transfer,
-		download_data_transfer,used_upload_data_transfer,used_download_data_transfer,filters FROM %s WHERE username IN %s`,
-		sqlTableUsers, sb.String())
+	return fmt.Sprintf(`SELECT u.id,u.username,u.quota_size,u.used_quota_size,u.total_data_transfer,u.upload_data_transfer,
+		u.download_data_transfer,u.used_upload_data_transfer,u.used_download_data_transfer,u.filters,r.name
+		FROM %s u LEFT JOIN %s r on r.id = u.role_id WHERE u.username IN %s`,
+		sqlTableUsers, sqlTableRoles, sb.String())
 }
 
 func getRecentlyUpdatedUsersQuery() string {
@@ -647,9 +698,9 @@ func getUpdateTransferQuotaQuery(reset bool) string {
 		return fmt.Sprintf(`UPDATE %s SET used_upload_data_transfer = %s,used_download_data_transfer = %s,last_quota_update = %s
 			WHERE username = %s`, sqlTableUsers, sqlPlaceholders[0], sqlPlaceholders[1], sqlPlaceholders[2], sqlPlaceholders[3])
 	}
-	return fmt.Sprintf(`UPDATE %s SET used_upload_data_transfer = used_upload_data_transfer + %s,
-		used_download_data_transfer = used_download_data_transfer + %s,last_quota_update = %s
-		WHERE username = %s`, sqlTableUsers, sqlPlaceholders[0], sqlPlaceholders[1], sqlPlaceholders[2], sqlPlaceholders[3])
+	return fmt.Sprintf(`UPDATE %s SET used_upload_data_transfer = %s,used_download_data_transfer = %s,last_quota_update = %s
+		WHERE username = %s`, sqlTableUsers, getQuotaIncrement("used_upload_data_transfer", sqlPlaceholders[0], false),
+		getQuotaIncrement("used_download_data_transfer", sqlPlaceholders[1], false), sqlPlaceholders[2], sqlPlaceholders[3])
 }
 
 func getUpdateQuotaQuery(reset bool) string {
@@ -657,8 +708,9 @@ func getUpdateQuotaQuery(reset bool) string {
 		return fmt.Sprintf(`UPDATE %s SET used_quota_size = %s,used_quota_files = %s,last_quota_update = %s
 			WHERE username = %s`, sqlTableUsers, sqlPlaceholders[0], sqlPlaceholders[1], sqlPlaceholders[2], sqlPlaceholders[3])
 	}
-	return fmt.Sprintf(`UPDATE %s SET used_quota_size = used_quota_size + %s,used_quota_files = used_quota_files + %s,last_quota_update = %s
-		WHERE username = %s`, sqlTableUsers, sqlPlaceholders[0], sqlPlaceholders[1], sqlPlaceholders[2], sqlPlaceholders[3])
+	return fmt.Sprintf(`UPDATE %s SET used_quota_size = %s,used_quota_files = %s,last_quota_update = %s
+		WHERE username = %s`, sqlTableUsers, getQuotaIncrement("used_quota_size", sqlPlaceholders[0], false),
+		getQuotaIncrement("used_quota_files", sqlPlaceholders[1], true), sqlPlaceholders[2], sqlPlaceholders[3])
 }
 
 func getAdminSignatureQuery() string {
@@ -810,10 +862,10 @@ func getClearGroupFolderMappingQuery() string {
 }
 
 func getAddGroupFolderMappingQuery() string {
-	return fmt.Sprintf(`INSERT INTO %s (virtual_path,quota_size,quota_files,folder_id,group_id,sort_order)
-		VALUES (%s,%s,%s,(SELECT id FROM %s WHERE name = %s),(SELECT id FROM %s WHERE name = %s),%s)`,
-		sqlTableGroupsFoldersMapping, sqlPlaceholders[0], sqlPlaceholders[1], sqlPlaceholders[2], sqlTableFolders,
-		sqlPlaceholders[3], getSQLQuotedName(sqlTableGroups), sqlPlaceholders[4], sqlPlaceholders[5])
+	return fmt.Sprintf(`INSERT INTO %s (virtual_path,quota_size,quota_files,subpath,folder_id,group_id,sort_order)
+		VALUES (%s,%s,%s,%s,(SELECT id FROM %s WHERE name = %s),(SELECT id FROM %s WHERE name = %s),%s)`,
+		sqlTableGroupsFoldersMapping, sqlPlaceholders[0], sqlPlaceholders[1], sqlPlaceholders[2], sqlPlaceholders[3],
+		sqlTableFolders, sqlPlaceholders[4], getSQLQuotedName(sqlTableGroups), sqlPlaceholders[5], sqlPlaceholders[6])
 }
 
 func getClearUserFolderMappingQuery() string {
@@ -822,10 +874,10 @@ func getClearUserFolderMappingQuery() string {
 }
 
 func getAddUserFolderMappingQuery() string {
-	return fmt.Sprintf(`INSERT INTO %s (virtual_path,quota_size,quota_files,folder_id,user_id,sort_order)
-		VALUES (%s,%s,%s,(SELECT id FROM %s WHERE name = %s),(SELECT id FROM %s WHERE username = %s),%s)`,
-		sqlTableUsersFoldersMapping, sqlPlaceholders[0], sqlPlaceholders[1], sqlPlaceholders[2], sqlTableFolders,
-		sqlPlaceholders[3], sqlTableUsers, sqlPlaceholders[4], sqlPlaceholders[5])
+	return fmt.Sprintf(`INSERT INTO %s (virtual_path,quota_size,quota_files,subpath,folder_id,user_id,sort_order)
+		VALUES (%s,%s,%s,%s,(SELECT id FROM %s WHERE name = %s),(SELECT id FROM %s WHERE username = %s),%s)`,
+		sqlTableUsersFoldersMapping, sqlPlaceholders[0], sqlPlaceholders[1], sqlPlaceholders[2], sqlPlaceholders[3],
+		sqlTableFolders, sqlPlaceholders[4], sqlTableUsers, sqlPlaceholders[5], sqlPlaceholders[6])
 }
 
 func getFoldersQuery(order string, minimal bool) string {
@@ -844,8 +896,9 @@ func getUpdateFolderQuotaQuery(reset bool) string {
 		return fmt.Sprintf(`UPDATE %s SET used_quota_size = %s,used_quota_files = %s,last_quota_update = %s
 			WHERE name = %s`, sqlTableFolders, sqlPlaceholders[0], sqlPlaceholders[1], sqlPlaceholders[2], sqlPlaceholders[3])
 	}
-	return fmt.Sprintf(`UPDATE %s SET used_quota_size = used_quota_size + %s,used_quota_files = used_quota_files + %s,last_quota_update = %s
-		WHERE name = %s`, sqlTableFolders, sqlPlaceholders[0], sqlPlaceholders[1], sqlPlaceholders[2], sqlPlaceholders[3])
+	return fmt.Sprintf(`UPDATE %s SET used_quota_size = %s,used_quota_files = %s,last_quota_update = %s
+		WHERE name = %s`, sqlTableFolders, getQuotaIncrement("used_quota_size", sqlPlaceholders[0], false),
+		getQuotaIncrement("used_quota_files", sqlPlaceholders[1], true), sqlPlaceholders[2], sqlPlaceholders[3])
 }
 
 func getQuotaFolderQuery() string {
@@ -901,7 +954,8 @@ func getRelatedFoldersForUsersQuery(users []User) string {
 		sb.WriteString(")")
 	}
 	return fmt.Sprintf(`SELECT f.id,f.name,f.path,f.used_quota_size,f.used_quota_files,f.last_quota_update,fm.virtual_path,
-		fm.quota_size,fm.quota_files,fm.user_id,f.filesystem,f.description FROM %s f INNER JOIN %s fm ON f.id = fm.folder_id WHERE
+		fm.quota_size,fm.quota_files,fm.subpath,fm.user_id,f.filesystem,f.description
+		FROM %s f INNER JOIN %s fm ON f.id = fm.folder_id WHERE
 		fm.user_id IN %s ORDER BY fm.sort_order`, sqlTableFolders, sqlTableUsersFoldersMapping, sb.String())
 }
 
@@ -918,7 +972,7 @@ func getRelatedUsersForFoldersQuery(folders []vfs.BaseVirtualFolder) string {
 	if sb.Len() > 0 {
 		sb.WriteString(")")
 	}
-	return fmt.Sprintf(`SELECT fm.folder_id,u.username FROM %s fm INNER JOIN %s u ON fm.user_id = u.id
+	return fmt.Sprintf(`SELECT DISTINCT fm.folder_id,u.username FROM %s fm INNER JOIN %s u ON fm.user_id = u.id
 		WHERE fm.folder_id IN %s ORDER BY u.username`, sqlTableUsersFoldersMapping, sqlTableUsers, sb.String())
 }
 
@@ -935,7 +989,7 @@ func getRelatedGroupsForFoldersQuery(folders []vfs.BaseVirtualFolder) string {
 	if sb.Len() > 0 {
 		sb.WriteString(")")
 	}
-	return fmt.Sprintf(`SELECT fm.folder_id,g.name FROM %s fm INNER JOIN %s g ON fm.group_id = g.id
+	return fmt.Sprintf(`SELECT DISTINCT fm.folder_id,g.name FROM %s fm INNER JOIN %s g ON fm.group_id = g.id
 		WHERE fm.folder_id IN %s ORDER BY g.name`, sqlTableGroupsFoldersMapping, getSQLQuotedName(sqlTableGroups),
 		sb.String())
 }
@@ -988,7 +1042,8 @@ func getRelatedFoldersForGroupsQuery(groups []Group) string {
 		sb.WriteString(")")
 	}
 	return fmt.Sprintf(`SELECT f.id,f.name,f.path,f.used_quota_size,f.used_quota_files,f.last_quota_update,fm.virtual_path,
-		fm.quota_size,fm.quota_files,fm.group_id,f.filesystem,f.description FROM %s f INNER JOIN %s fm ON f.id = fm.folder_id WHERE
+		fm.quota_size,fm.quota_files,fm.subpath,fm.group_id,f.filesystem,f.description
+		FROM %s f INNER JOIN %s fm ON f.id = fm.folder_id WHERE
 		fm.group_id IN %s ORDER BY fm.sort_order`, sqlTableFolders, sqlTableGroupsFoldersMapping, sb.String())
 }
 

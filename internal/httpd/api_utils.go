@@ -16,12 +16,14 @@ package httpd
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"mime"
 	"net/http"
 	"net/url"
@@ -145,6 +147,12 @@ func getMappedStatusCode(err error) int {
 
 func getURLParam(r *http.Request, key string) string {
 	v := chi.URLParam(r, key)
+	// Only apply unescaping if chi built the param map using the raw path.
+	// Corresponds to the logic at
+	// https://github.com/go-chi/chi/blob/v5.2.3/mux.go#L447-L456
+	if r.URL.RawPath == "" {
+		return v
+	}
 	unescaped, err := url.PathUnescape(v)
 	if err != nil {
 		return v
@@ -161,9 +169,13 @@ func getURLPath(r *http.Request) string {
 }
 
 func getCommaSeparatedQueryParam(r *http.Request, key string) []string {
+	return getCommaSeparatedValues(r.URL.Query().Get(key))
+}
+
+func getCommaSeparatedValues(values string) []string {
 	var result []string
 
-	for val := range strings.SplitSeq(r.URL.Query().Get(key), ",") {
+	for val := range strings.SplitSeq(values, ",") {
 		val = strings.TrimSpace(val)
 		if val != "" {
 			result = append(result, val)
@@ -408,9 +420,70 @@ func getCompressedFileName(username string, files []string) string {
 	return fmt.Sprintf("%s-download.zip", username)
 }
 
+<<<<<<< HEAD
 func renderCompressedFiles(w http.ResponseWriter, conn *Connection, baseDir string, files []string,
 	share *dataprovider.Share,
 ) {
+=======
+func checkZipFileNames(files []string) error {
+	for _, name := range files {
+		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+			return util.NewI18nError(util.NewValidationError("invalid file name"), util.I18nErrorPathInvalid)
+		}
+	}
+	return nil
+}
+
+func checkZipFilePaths(files []string) error {
+	for _, p := range files {
+		if strings.Contains(p, `\`) {
+			return util.NewValidationError("invalid file path")
+		}
+		for elem := range strings.SplitSeq(p, "/") {
+			if elem == "." || elem == ".." {
+				return util.NewValidationError("invalid file path")
+			}
+		}
+	}
+	return nil
+}
+
+func compareZipPaths(a, b string) int {
+	for i := range min(len(a), len(b)) {
+		if a[i] != b[i] {
+			if a[i] == '/' {
+				return -1
+			}
+			if b[i] == '/' {
+				return 1
+			}
+			return cmp.Compare(a[i], b[i])
+		}
+	}
+	return cmp.Compare(len(a), len(b))
+}
+
+func getZipPaths(files []string) []string {
+	paths := make([]string, 0, len(files))
+	for _, file := range files {
+		paths = append(paths, util.CleanPath(file))
+	}
+	slices.SortFunc(paths, compareZipPaths)
+	result := paths[:0]
+	for _, p := range paths {
+		if len(result) > 0 {
+			last := result[len(result)-1]
+			if p == last || last == "/" || (strings.HasPrefix(p, last) && p[len(last)] == '/') {
+				continue
+			}
+		}
+		result = append(result, p)
+	}
+	return result
+}
+
+func renderCompressedFiles(w http.ResponseWriter, conn *Connection, baseDir string, files []string) {
+>>>>>>> refs/upstream-tags/v2.8.0
 	_ = conn.User.CheckFsRoot(conn.ID)
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Accept-Ranges", "none")
@@ -419,20 +492,26 @@ func renderCompressedFiles(w http.ResponseWriter, conn *Connection, baseDir stri
 
 	wr := zip.NewWriter(w)
 
-	for _, file := range files {
-		fullPath := util.CleanPath(path.Join(baseDir, file))
+	for _, p := range getZipPaths(files) {
+		fullPath := util.CleanPath(path.Join(baseDir, p))
 		if err := addZipEntry(wr, conn, fullPath, baseDir, nil, 0); err != nil {
+<<<<<<< HEAD
 			if share != nil {
 				_ = dataprovider.UpdateShareLastUse(share, -1)
 			}
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 			panic(http.ErrAbortHandler)
 		}
 	}
 	if err := wr.Close(); err != nil {
 		conn.Log(logger.LevelError, "unable to close zip file: %v", err)
+<<<<<<< HEAD
 		if share != nil {
 			_ = dataprovider.UpdateShareLastUse(share, -1)
 		}
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 		panic(http.ErrAbortHandler)
 	}
 }
@@ -515,7 +594,9 @@ func addFileToZipEntry(wr *zip.Writer, conn *Connection, entryPath, entryName st
 		conn.Log(logger.LevelError, "unable to create zip entry %q: %v", entryPath, err)
 		return err
 	}
-	_, err = io.Copy(f, reader)
+	if _, err = io.Copy(f, reader); err != nil {
+		reader.TransferError(err)
+	}
 	return err
 }
 
@@ -593,10 +674,14 @@ func downloadFile(w http.ResponseWriter, r *http.Request, connection *Connection
 	if r.Method != http.MethodHead {
 		_, err = io.CopyN(w, reader, size)
 		if err != nil {
+<<<<<<< HEAD
 			if share != nil {
 				_ = dataprovider.UpdateShareLastUse(share, -1)
 			}
 			connection.Log(logger.LevelDebug, "error reading file to download: %v", err)
+=======
+			reader.TransferError(err)
+>>>>>>> refs/upstream-tags/v2.8.0
 			panic(http.ErrAbortHandler)
 		}
 	}
@@ -751,7 +836,8 @@ func updateLoginMetrics(user *dataprovider.User, loginMethod, ip string, err err
 		logger.LoginLog(user.Username, ip, loginMethod, protocol, "", r.UserAgent(), r.TLS != nil, "")
 		plugin.Handler.NotifyLogEvent(notifier.LogEventTypeLoginOK, protocol, user.Username, ip, "", nil)
 		common.DelayLogin(nil)
-	} else if err != common.ErrInternalFailure && err != common.ErrNoCredentials {
+	} else if err != common.ErrInternalFailure && err != common.ErrNoCredentials &&
+		!dataprovider.IsAccountConfigError(err) {
 		logger.ConnectionFailedLog(user.Username, ip, loginMethod, protocol, err.Error())
 		err = handleDefenderEventLoginFailed(ip, err)
 		logEv := notifier.LogEventTypeLoginFailed
@@ -843,9 +929,18 @@ func handleForgotPassword(r *http.Request, username string, isAdmin bool) error 
 	if username == "" {
 		return util.NewI18nError(util.NewValidationError("username is mandatory"), util.I18nErrorUsernameRequired)
 	}
+	if !smtp.IsEnabled() {
+		return util.NewGenericError("Unable to send the reset code, SMTP is not configured")
+	}
+	defer waitCodeRequestDeadline(time.Now())
+
 	if isAdmin {
 		admin, err = getActiveAdmin(username, util.GetIPFromRemoteAddress(r.RemoteAddr))
 		if err == nil {
+<<<<<<< HEAD
+=======
+			username = admin.Username
+>>>>>>> refs/upstream-tags/v2.8.0
 			if admin.Email != "" {
 				emails = []string{admin.Email}
 			}
@@ -854,11 +949,17 @@ func handleForgotPassword(r *http.Request, username string, isAdmin bool) error 
 		subject = fmt.Sprintf("Email Verification Code for admin %q", username)
 	} else {
 		user, err = getActiveUser(username, r)
+<<<<<<< HEAD
 		subject = fmt.Sprintf("Email Verification Code for user %q", username)
 		if err == nil {
+=======
+		if err == nil {
+			username = user.Username
+>>>>>>> refs/upstream-tags/v2.8.0
 			emails = user.GetEmailAddresses()
 			canReset = isUserAllowedToResetPassword(r, &user)
 		}
+		subject = fmt.Sprintf("Email Verification Code for user %q", username)
 	}
 	if err != nil {
 		if errors.Is(err, util.ErrNotFound) {
@@ -877,25 +978,23 @@ func handleForgotPassword(r *http.Request, username string, isAdmin bool) error 
 			errors.New("the account does not have an email address"))
 	}
 	c := newResetCode(username, isAdmin)
+	c.Emails = emails
 	body := new(bytes.Buffer)
 	data := make(map[string]string)
 	data["Code"] = c.Code
 	if err := smtp.RenderPasswordResetTemplate(body, data); err != nil {
 		logger.Warn(logSender, middleware.GetReqID(r.Context()), "unable to render password reset template: %v", err)
-		return util.NewGenericError("Unable to render password reset template")
+		return nil
 	}
-	startTime := time.Now()
-	if err := smtp.SendEmail(emails, nil, subject, body.String(), smtp.EmailContentTypeTextHTML); err != nil {
-		logger.Warn(logSender, middleware.GetReqID(r.Context()), "unable to send password reset code via email: %v, elapsed: %v",
-			err, time.Since(startTime))
-		return util.NewI18nError(
-			util.NewGenericError(fmt.Sprintf("Error sending confirmation code via email: %v", err)),
-			util.I18nErrorPwdResetSendEmail,
-		)
+	if sendCodeEmailInBackground(c, middleware.GetReqID(r.Context()), emails, subject, body.String()) {
+		logger.Debug(logSender, middleware.GetReqID(r.Context()), "reset code for %q is being sent via email to %+v, is admin? %v",
+			username, emails, isAdmin)
 	}
-	logger.Debug(logSender, middleware.GetReqID(r.Context()), "reset code sent via email to %q, emails: %+v, is admin? %v, elapsed: %v",
-		username, emails, isAdmin, time.Since(startTime))
-	return resetCodesMgr.Add(c)
+	return nil
+}
+
+func waitCodeRequestDeadline(start time.Time) {
+	time.Sleep(time.Until(start.Add(time.Duration(500+rand.IntN(500)) * time.Millisecond)))
 }
 
 func handleResetPassword(r *http.Request, code, newPassword, confirmPassword string, isAdmin bool) (
@@ -926,20 +1025,21 @@ func handleResetPassword(r *http.Request, code, newPassword, confirmPassword str
 	}
 	if isAdmin {
 		admin, err = getActiveAdmin(resetCode.Username, ipAddr)
-		if err != nil {
+		if err != nil || !resetCode.isSentTo([]string{admin.Email}) {
 			return &admin, &user, util.NewValidationError("unable to associate the confirmation code with an existing admin")
 		}
-		admin.Password = newPassword
+		admin.SetPlainPassword(newPassword)
 		admin.Filters.RequirePasswordChange = false
 		err = dataprovider.UpdateAdmin(&admin, dataprovider.ActionExecutorSelf, ipAddr, admin.Role)
 		if err != nil {
 			return &admin, &user, util.NewGenericError(fmt.Sprintf("unable to set the new password: %v", err))
 		}
+		clearCodeSent(resetCode.IsAdmin, resetCode.Username)
 		err = resetCodesMgr.Delete(code)
 		return &admin, &user, err
 	}
 	user, err = getActiveUser(resetCode.Username, r)
-	if err != nil {
+	if err != nil || !resetCode.isSentTo(user.GetEmailAddresses()) {
 		return &admin, &user, util.NewValidationError("Unable to associate the confirmation code with an existing user")
 	}
 	if !isUserAllowedToResetPassword(r, &user) {
@@ -951,6 +1051,7 @@ func handleResetPassword(r *http.Request, code, newPassword, confirmPassword str
 	err = dataprovider.UpdateUserPassword(user.Username, newPassword, dataprovider.ActionExecutorSelf,
 		util.GetIPFromRemoteAddress(r.RemoteAddr), user.Role)
 	if err == nil {
+		clearCodeSent(resetCode.IsAdmin, resetCode.Username)
 		err = resetCodesMgr.Delete(code)
 	}
 	user.LastPasswordChange = util.GetTimeAsMsSinceEpoch(time.Now())
@@ -959,7 +1060,7 @@ func handleResetPassword(r *http.Request, code, newPassword, confirmPassword str
 }
 
 func isUserAllowedToResetPassword(r *http.Request, user *dataprovider.User) bool {
-	if !user.CanResetPassword() {
+	if !user.CanResetPassword() || user.HasExternalPasswordAuth() {
 		return false
 	}
 	if slices.Contains(user.Filters.DeniedProtocols, common.ProtocolHTTP) {
@@ -979,6 +1080,16 @@ func getProtocolFromRequest(r *http.Request) string {
 		return common.ProtocolOIDC
 	}
 	return common.ProtocolHTTP
+}
+
+func checkPasswordHashImport(claims *jwt.Claims, isHashed bool) error {
+	if isHashed && !claims.HasPerm(dataprovider.PermAdminAny) {
+		return util.NewI18nError(
+			util.NewValidationError("only administrators with all permissions can set a password hash"),
+			util.I18nErrorPasswordHash,
+		)
+	}
+	return nil
 }
 
 func hideConfidentialData(claims *jwt.Claims, r *http.Request) bool {

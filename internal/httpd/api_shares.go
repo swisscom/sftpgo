@@ -107,12 +107,17 @@ func addShare(w http.ResponseWriter, r *http.Request) {
 	if share.Name == "" {
 		share.Name = share.ShareID
 	}
+	share.SetPlainPassword(share.Password)
 	if share.Password == "" {
 		if slices.Contains(claims.Permissions, sdk.WebClientShareNoPasswordDisabled) {
 			sendAPIResponse(w, r, nil, "You are not authorized to share files/folders without a password",
 				http.StatusForbidden)
 			return
 		}
+	}
+	if err := dataprovider.CheckShareLimits(nil, &share); err != nil {
+		sendAPIResponse(w, r, err, "", http.StatusBadRequest)
+		return
 	}
 	err = dataprovider.AddShare(&share, claims.Username, util.GetIPFromRemoteAddress(r.RemoteAddr), claims.Role)
 	if err != nil {
@@ -154,6 +159,8 @@ func updateShare(w http.ResponseWriter, r *http.Request) {
 	updatedShare.Username = claims.Username
 	if updatedShare.Password == redactedSecret {
 		updatedShare.Password = share.Password
+	} else {
+		updatedShare.SetPlainPassword(updatedShare.Password)
 	}
 	if updatedShare.Password == "" {
 		if slices.Contains(claims.Permissions, sdk.WebClientShareNoPasswordDisabled) {
@@ -164,6 +171,10 @@ func updateShare(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := user.CheckMaxShareExpiration(util.GetTimeFromMsecSinceEpoch(updatedShare.ExpiresAt)); err != nil {
 		sendAPIResponse(w, r, err, "", getRespStatus(err))
+		return
+	}
+	if err := dataprovider.CheckShareLimits(&share, &updatedShare); err != nil {
+		sendAPIResponse(w, r, err, "", http.StatusBadRequest)
 		return
 	}
 	err = dataprovider.UpdateShare(&updatedShare, claims.Username, util.GetIPFromRemoteAddress(r.RemoteAddr), claims.Role)
@@ -326,8 +337,14 @@ func (s *httpdServer) downloadFromShare(w http.ResponseWriter, r *http.Request) 
 			baseDir = share.Paths[0]
 			files = []string{"/"}
 		}
+<<<<<<< HEAD
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"share-%v.zip\"", share.Name))
 		renderCompressedFiles(w, connection, baseDir, files, &share)
+=======
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q",
+			fmt.Sprintf("share-%s.zip", share.Name)))
+		renderCompressedFiles(w, connection, baseDir, files)
+>>>>>>> refs/upstream-tags/v2.8.0
 		return
 	}
 	if status, err := downloadFile(w, r, connection, share.Paths[0], info, false, &share); err != nil {
@@ -383,9 +400,13 @@ func (s *httpdServer) uploadFileToShare(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+<<<<<<< HEAD
 	if err := doUploadFile(w, r, connection, filePath); err != nil {
 		_ = dataprovider.UpdateShareLastUse(&share, -1)
 	}
+=======
+	_ = doUploadFile(w, r, connection, filePath)
+>>>>>>> refs/upstream-tags/v2.8.0
 }
 
 func (s *httpdServer) uploadFilesToShare(w http.ResponseWriter, r *http.Request) {
@@ -399,7 +420,11 @@ func (s *httpdServer) uploadFilesToShare(w http.ResponseWriter, r *http.Request)
 	}
 	defer connection.CloseFS()
 
+<<<<<<< HEAD
 	if err := common.Connections.IsNewTransferAllowed(connection.User.Username); err != nil {
+=======
+	if err := common.Connections.IsNewTransferAllowed(connection.BaseConnection); err != nil {
+>>>>>>> refs/upstream-tags/v2.8.0
 		connection.Log(logger.LevelInfo, "denying file write due to number of transfer limits")
 		sendAPIResponse(w, r, err, "Denying file write due to transfer count limits",
 			http.StatusConflict)
@@ -420,17 +445,20 @@ func (s *httpdServer) uploadFilesToShare(w http.ResponseWriter, r *http.Request)
 	}
 	defer common.Connections.Remove(connection.GetID())
 
-	t := newThrottledReader(r.Body, connection.User.UploadBandwidth, connection)
-	r.Body = t
-	err = r.ParseMultipartForm(maxMultipartMem)
-	if err != nil {
-		connection.RemoveTransfer(t)
-		sendAPIResponse(w, r, err, "Unable to parse multipart form", http.StatusBadRequest)
+	if err = parseUploadMultipartForm(w, r, connection, share.Paths[0], transferQuota); err != nil {
+		sendAPIResponse(w, r, err, "Unable to parse multipart form", getUploadParseErrorStatus(err))
 		return
 	}
+<<<<<<< HEAD
 	connection.RemoveTransfer(t)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	defer r.MultipartForm.RemoveAll()
 
+	if err := recheckPublicShare(r, &share, validScopes); err != nil {
+		sendAPIResponse(w, r, err, "", getRespStatus(err))
+		return
+	}
 	files := r.MultipartForm.File["filenames"]
 	if len(files) == 0 {
 		sendAPIResponse(w, r, nil, "No files uploaded!", http.StatusBadRequest)
@@ -447,8 +475,13 @@ func (s *httpdServer) uploadFilesToShare(w http.ResponseWriter, r *http.Request)
 
 	numUploads := 0
 	defer func() {
+<<<<<<< HEAD
 		if numUploads != len(files) {
 			_ = dataprovider.UpdateShareLastUse(&share, numUploads-len(files))
+=======
+		if notAttempted := len(files) - numUploads - 1; notAttempted > 0 {
+			_ = dataprovider.UpdateShareLastUse(&share, -notAttempted)
+>>>>>>> refs/upstream-tags/v2.8.0
 		}
 	}()
 	_ = connection.User.CheckFsRoot(connection.ID)
@@ -560,11 +593,46 @@ func (s *httpdServer) checkPublicShare(w http.ResponseWriter, r *http.Request, v
 		renderError(err, "", getRespStatus(err))
 		return share, nil, err
 	}
+	if !slices.Contains(validScopes, dataprovider.ShareScopeRead) &&
+		slices.Contains(user.Filters.WebClient, sdk.WebClientWriteDisabled) {
+		err := util.NewI18nError(fmt.Errorf("the share owner is not allowed to write: %w", os.ErrPermission),
+			util.I18nError403Message)
+		renderError(err, "", http.StatusForbidden)
+		return share, nil, err
+	}
 	connID := xid.New().String()
 	baseConn := common.NewBaseConnection(connID, common.ProtocolHTTPShare, util.GetHTTPLocalAddress(r), r.RemoteAddr, user)
 	connection := newConnection(baseConn, w, r)
 
 	return share, connection, nil
+}
+
+func recheckPublicShare(r *http.Request, share *dataprovider.Share, validScopes []dataprovider.ShareScope) error {
+	current, err := dataprovider.ShareExists(share.ShareID, "")
+	if err != nil {
+		return err
+	}
+	if current.GetSignature() != share.GetSignature() {
+		return util.NewI18nError(
+			fmt.Errorf("the share was updated while it was in use: %w", os.ErrPermission),
+			util.I18nError403Message,
+		)
+	}
+	ok, err := current.IsUsable(util.GetIPFromRemoteAddress(r.RemoteAddr))
+	if !ok || err != nil {
+		return err
+	}
+	user, err := getUserForShare(current)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(validScopes, dataprovider.ShareScopeRead) &&
+		slices.Contains(user.Filters.WebClient, sdk.WebClientWriteDisabled) {
+		return util.NewI18nError(fmt.Errorf("the share owner is not allowed to write: %w", os.ErrPermission),
+			util.I18nError403Message)
+	}
+	*share = current
+	return nil
 }
 
 func getUserForShare(share dataprovider.Share) (dataprovider.User, error) {

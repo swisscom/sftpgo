@@ -19,27 +19,32 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
+	iofs "io/fs"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
-	fscopy "github.com/otiai10/copy"
 	"github.com/pkg/sftp"
 	"github.com/rs/xid"
 	"github.com/sftpgo/sdk"
 
 	"github.com/drakkan/sftpgo/v2/internal/logger"
+	"github.com/drakkan/sftpgo/v2/internal/util"
 )
 
 const (
 	// osFsName is the name for the local Fs implementation
 	osFsName = "osfs"
 )
+
+// errNoRoot is returned by OsFs methods invoked after Close, or on a filesystem
+// whose rootDir is not absolute.
+var errNoRoot = errors.New("filesystem is not ready, root directory not initialized")
 
 type pathResolutionError struct {
 	err string
@@ -49,6 +54,19 @@ func (e *pathResolutionError) Error() string {
 	return fmt.Sprintf("Path resolution error: %s", e.err)
 }
 
+func isPathResolutionError(err error) bool {
+	var pErr *pathResolutionError
+	return errors.As(err, &pErr)
+}
+
+type invalidNameError struct {
+	name string
+}
+
+func (e *invalidNameError) Error() string {
+	return fmt.Sprintf("invalid name %q", e.name)
+}
+
 // OsFs is a Fs implementation that uses functions provided by the os package.
 type OsFs struct {
 	name         string
@@ -56,27 +74,177 @@ type OsFs struct {
 	rootDir      string
 	// if not empty this fs is mouted as virtual folder in the specified path
 	mountPath       string
-	localTempDir    string
 	readBufferSize  int
 	writeBufferSize int
+	root            atomic.Pointer[os.Root]
+	rootMu          sync.Mutex
+	// closed and rootErrLogged are read and written only under rootMu
+	closed        bool
+	rootErrLogged bool
+	mount         LocalMount
+}
+
+// LocalMount configures how the root directory of a local or encrypted mount is
+// opened.
+type LocalMount struct {
+	Anchor string
 }
 
 // NewOsFs returns an OsFs object that allows to interact with local Os filesystem
 func NewOsFs(connectionID, rootDir, mountPath string, config *sdk.OSFsConfig) Fs {
+	return NewOsFsForMount(connectionID, rootDir, mountPath, config, LocalMount{})
+}
+
+// NewOsFsForMount returns an OsFs whose root directory is opened as mount says.
+func NewOsFsForMount(connectionID, rootDir, mountPath string, config *sdk.OSFsConfig, mount LocalMount) Fs {
 	var readBufferSize, writeBufferSize int
 	if config != nil {
 		readBufferSize = config.ReadBufferSize * 1024 * 1024
 		writeBufferSize = config.WriteBufferSize * 1024 * 1024
 	}
-	return &OsFs{
+	fs := &OsFs{
 		name:            osFsName,
 		connectionID:    connectionID,
 		rootDir:         rootDir,
 		mountPath:       getMountPath(mountPath),
-		localTempDir:    getLocalTempDir(),
 		readBufferSize:  readBufferSize,
 		writeBufferSize: writeBufferSize,
+		mount:           mount,
 	}
+	_, _ = fs.openRoot() // best-effort: a missing root is created by CheckRootPath
+	return fs
+}
+
+func (fs *OsFs) openRoot() (*os.Root, error) {
+	return fs.openRootCreating(false, -1, -1)
+}
+
+func (fs *OsFs) openRootCreating(create bool, uid, gid int) (*os.Root, error) {
+	if root := fs.root.Load(); root != nil {
+		return root, nil
+	}
+	if !filepath.IsAbs(fs.rootDir) {
+		return nil, errNoRoot
+	}
+	root, created, err := fs.lockedOpenRoot(create)
+	if err != nil {
+		return nil, err
+	}
+	if created {
+		SetPathPermissions(fs, fs.rootDir, uid, gid)
+	}
+	return root, nil
+}
+
+func (fs *OsFs) lockedOpenRoot(create bool) (*os.Root, bool, error) {
+	fs.rootMu.Lock()
+	defer fs.rootMu.Unlock()
+
+	if root := fs.root.Load(); root != nil {
+		return root, false, nil
+	}
+	if fs.closed {
+		return nil, false, errNoRoot
+	}
+	root, created, err := fs.openRootDir(create)
+	if err != nil {
+		return nil, false, err
+	}
+	fs.root.Store(root)
+	return root, created, nil
+}
+
+func (fs *OsFs) openRootDir(create bool) (*os.Root, bool, error) {
+	if fs.mount.Anchor == "" {
+		return openOrCreateRoot(fs.rootDir, create)
+	}
+	rel, err := relPath(fs.mount.Anchor, fs.rootDir)
+	if err != nil || !filepath.IsLocal(rel) {
+		err = &pathResolutionError{err: fmt.Sprintf("root %q is not inside its anchor %q", fs.rootDir,
+			fs.mount.Anchor)}
+		fs.logRootError(err)
+		return nil, false, err
+	}
+	if rel == "." {
+		return openOrCreateRoot(fs.rootDir, create)
+	}
+	root, created, err := openRootInRoot(fs.mount.Anchor, rel, create)
+	if isPathResolutionError(err) {
+		fs.logRootError(err)
+	}
+	return root, created, err
+}
+
+func (fs *OsFs) logRootError(err error) {
+	if !fs.rootErrLogged {
+		fs.rootErrLogged = true
+		fsLog(fs, logger.LevelWarn, "unable to open root %q inside %q: %v", fs.rootDir, fs.mount.Anchor, err)
+	}
+}
+
+func (fs *OsFs) sideDir() string {
+	if fs.mount.Anchor != "" {
+		return fs.mount.Anchor
+	}
+	return fs.rootDir
+}
+
+func openOrCreateRoot(dir string, create bool) (*os.Root, bool, error) {
+	root, err := os.OpenRoot(dir)
+	if err == nil || !create || !errors.Is(err, iofs.ErrNotExist) {
+		return root, false, err
+	}
+	if err := os.MkdirAll(dir, os.ModePerm); err != nil {
+		return nil, false, err
+	}
+	root, err = os.OpenRoot(dir)
+	return root, err == nil, err
+}
+
+func openRootInRoot(anchor, rel string, create bool) (*os.Root, bool, error) {
+	parent, _, err := openOrCreateRoot(anchor, create)
+	if err != nil {
+		return nil, false, err
+	}
+	defer parent.Close()
+
+	var created bool
+	root, err := parent.OpenRoot(rel)
+	if create && errors.Is(err, iofs.ErrNotExist) {
+		if err = parent.MkdirAll(rel, os.ModePerm); err == nil {
+			created = true
+			root, err = parent.OpenRoot(rel)
+		}
+	}
+	if isRootEscapeError(err) {
+		return nil, false, &pathResolutionError{err: fmt.Sprintf("%q leads outside %q", rel, anchor)}
+	}
+	return root, created, err
+}
+
+// toRootRelative maps an absolute fsPath to the os.Root and a path relative to
+// rootDir, rejecting anything not contained in the root and opening the
+// confinement on first use. It returns the loaded *os.Root so callers operate on
+// a single, stable handle.
+func (fs *OsFs) toRootRelative(name string) (*os.Root, string, error) {
+	root, err := fs.openRoot()
+	if err != nil {
+		return nil, "", err
+	}
+	rel, err := relPath(fs.rootDir, name)
+	if err != nil {
+		return nil, "", &pathResolutionError{err: fmt.Sprintf("cannot resolve %q inside root %q: %v", name, fs.rootDir, err)}
+	}
+	if rel == "." {
+		return root, ".", nil
+	}
+	if !filepath.IsLocal(rel) {
+		return nil, "", &pathResolutionError{err: fmt.Sprintf("path %q is not inside root %q", name, fs.rootDir)}
+	}
+	if err := checkRootRelativeName(root, rel); err != nil {
+		return nil, "", err
+	}
+	return root, rel, nil
 }
 
 // Name returns the name for the Fs implementation
@@ -91,17 +259,46 @@ func (fs *OsFs) ConnectionID() string {
 
 // Stat returns a FileInfo describing the named file
 func (fs *OsFs) Stat(name string) (os.FileInfo, error) {
-	return os.Stat(name)
+	root, rel, err := fs.toRootRelative(name)
+	if err != nil {
+		return nil, err
+	}
+	return root.Stat(rel)
 }
 
 // Lstat returns a FileInfo describing the named file
 func (fs *OsFs) Lstat(name string) (os.FileInfo, error) {
-	return os.Lstat(name)
+	root, rel, err := fs.toRootRelative(name)
+	if err != nil {
+		return nil, err
+	}
+	return root.Lstat(rel)
+}
+
+func openFileForRead(root *os.Root, name string) (*os.File, error) {
+	f, err := root.OpenFile(name, withNonBlock(os.O_RDONLY), 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("%q is not a regular file: %w", name, ErrVfsUnsupported)
+	}
+	return f, nil
 }
 
 // Open opens the named file for reading
 func (fs *OsFs) Open(name string, offset int64) (File, PipeReader, func(), error) {
-	f, err := os.Open(name)
+	root, rel, err := fs.toRootRelative(name)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	f, err := openFileForRead(root, rel)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -115,7 +312,7 @@ func (fs *OsFs) Open(name string, offset int64) (File, PipeReader, func(), error
 	if fs.readBufferSize <= 0 {
 		return f, nil, nil, err
 	}
-	r, w, err := createPipeFn(fs.localTempDir, 0)
+	r, w, err := createPipeFn(fs.sideDir(), 0)
 	if err != nil {
 		f.Close()
 		return nil, nil, nil, err
@@ -134,23 +331,30 @@ func (fs *OsFs) Open(name string, offset int64) (File, PipeReader, func(), error
 
 // Create creates or opens the named file for writing
 func (fs *OsFs) Create(name string, flag, _ int) (File, PipeWriter, func(), error) {
-	if !fs.useWriteBuffering(flag) {
-		var err error
-		var f *os.File
-		if flag == 0 {
-			f, err = os.Create(name)
-		} else {
-			f, err = os.OpenFile(name, flag, 0666)
-		}
-		return f, nil, nil, err
-	}
-	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0666)
+	root, rel, err := fs.toRootRelative(name)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	r, w, err := createPipeFn(fs.localTempDir, 0)
+	if !fs.useWriteBuffering(flag) {
+		openFlag := flag
+		if openFlag == 0 {
+			openFlag = os.O_RDWR | os.O_CREATE | os.O_TRUNC
+		}
+		f, err := root.OpenFile(rel, withNonBlock(openFlag), 0666)
+		return f, nil, nil, err
+	}
+	writeFlag := flag
+	if writeFlag == 0 {
+		writeFlag = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	}
+	r, w, err := createPipeFn(fs.sideDir(), 0)
 	if err != nil {
-		f.Close()
+		return nil, nil, nil, err
+	}
+	f, err := root.OpenFile(rel, withNonBlock(writeFlag), 0666)
+	if err != nil {
+		r.Close()
+		w.Close()
 		return nil, nil, nil, err
 	}
 	p := NewPipeWriter(w)
@@ -174,11 +378,14 @@ func (fs *OsFs) Create(name string, flag, _ int) (File, PipeWriter, func(), erro
 	return nil, p, nil, nil
 }
 
-// Rename renames (moves) source to target
+// Rename renames (moves) source to target. A move that would cross the os.Root
+// boundary is reported as ErrCrossRename so the connection layer performs a
+// confined copy + delete instead.
 func (fs *OsFs) Rename(source, target string, checks int) (int, int64, error) {
 	if source == target {
 		return -1, -1, nil
 	}
+<<<<<<< HEAD
 	err := os.Rename(source, target)
 	if err != nil && isCrossDeviceError(err) {
 		fsLog(fs, logger.LevelError, "cross device error detected while renaming %q -> %q. Trying a copy and remove, this could take a long time",
@@ -206,20 +413,55 @@ func (fs *OsFs) Rename(source, target string, checks int) (int, int64, error) {
 	}
 	if checks&CheckUpdateModTime != 0 && err == nil {
 		_ = fs.Chtimes(target, time.Now(), time.Now(), false)
+=======
+	if _, err := fs.openRoot(); err != nil {
+		return -1, -1, err
 	}
-	return -1, -1, err
+	// only a path resolution failure means the move crosses confinement roots
+	root, relSource, errSource := fs.toRootRelative(source)
+	if errSource != nil && !isPathResolutionError(errSource) {
+		return -1, -1, errSource
+>>>>>>> refs/upstream-tags/v2.8.0
+	}
+	_, relTarget, errTarget := fs.toRootRelative(target)
+	if errTarget != nil && !isPathResolutionError(errTarget) {
+		return -1, -1, errTarget
+	}
+	if errSource != nil || errTarget != nil {
+		return -1, -1, ErrCrossRename
+	}
+	err := root.Rename(relSource, relTarget)
+	if err != nil {
+		if isCrossDeviceError(err) {
+			return -1, -1, ErrCrossRename
+		}
+		return -1, -1, err
+	}
+	if checks&CheckUpdateModTime != 0 {
+		_ = fs.Chtimes(target, time.Now(), time.Now(), false)
+	}
+	return -1, -1, nil
 }
 
 // Remove removes the named file or (empty) directory.
-func (*OsFs) Remove(name string, _ bool) error {
-	return os.Remove(name)
+func (fs *OsFs) Remove(name string, _ bool) error {
+	root, rel, err := fs.toRootRelative(name)
+	if err != nil {
+		return err
+	}
+	return root.Remove(rel)
 }
 
 // Mkdir creates a new directory with the specified name and default permissions
-func (*OsFs) Mkdir(name string) error {
-	return os.Mkdir(name, os.ModePerm)
+func (fs *OsFs) Mkdir(name string) error {
+	root, rel, err := fs.toRootRelative(name)
+	if err != nil {
+		return err
+	}
+	return root.Mkdir(rel, os.ModePerm)
 }
 
+<<<<<<< HEAD
 func (*OsFs) Symlink(source, target string) error {
 	return os.Symlink(source, target)
 }
@@ -250,32 +492,152 @@ func (fs *OsFs) Readlink(name string) (string, error) {
 	}
 	resolved := filepath.Join(resolvedDir, comps[len(comps)-1])
 	return fs.relativeToRoot(fs.normalize(fs.rootDir), resolved), nil
+=======
+func (fs *OsFs) Readlink(name string) (string, error) {
+	root, rel, err := fs.toRootRelative(name)
+	if err != nil {
+		return "", err
+	}
+	target, err := root.Readlink(rel)
+	if err != nil {
+		return "", err
+	}
+	if linkTargetEscapes(target) {
+		return "", &pathResolutionError{err: fmt.Sprintf("link target %q escapes from root", target)}
+	}
+	resolved, err := fs.resolveLinkTarget(root, rel, target)
+	if err != nil {
+		return "", err
+	}
+	return fs.GetRelativePath(filepath.Join(fs.rootDir, resolved)), nil
+}
+
+func (fs *OsFs) resolveLinkTarget(root *os.Root, linkRel, target string) (string, error) {
+	rest := append(splitPathComponents(filepath.Dir(linkRel)), splitPathComponents(target)...)
+	resolved := "."
+	linksWalked := 0
+	for len(rest) > 0 {
+		comp := rest[0]
+		rest = rest[1:]
+		switch comp {
+		case "", ".":
+			continue
+		case "..":
+			if resolved == "." {
+				return "", &pathResolutionError{err: fmt.Sprintf("link target %q escapes from root", target)}
+			}
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+		candidate := filepath.Join(resolved, comp)
+		// the final component is reported one level: do not follow it
+		if len(rest) == 0 {
+			return candidate, nil
+		}
+		info, err := root.Lstat(candidate)
+		if err != nil {
+			if isRootEscapeError(err) {
+				return "", err
+			}
+			if fs.IsNotExist(err) {
+				// the tail does not exist, so it holds no symlinks
+				resolved = candidate
+				continue
+			}
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			resolved = candidate
+			continue
+		}
+		linksWalked++
+		if linksWalked > maxResolvedSymlinks {
+			fsLog(fs, logger.LevelError, "unable to resolve link, too many links: %d", linksWalked)
+			return "", &pathResolutionError{err: "too many symbolic links"}
+		}
+		linkTarget, err := root.Readlink(candidate)
+		if err != nil {
+			return "", err
+		}
+		if linkTargetEscapes(linkTarget) {
+			return "", &pathResolutionError{err: fmt.Sprintf("link target %q escapes from root", linkTarget)}
+		}
+		rest = append(splitPathComponents(linkTarget), rest...)
+	}
+	return resolved, nil
+}
+
+func relPath(basepath, targpath string) (string, error) {
+	cleanTarg := filepath.Clean(targpath)
+	if strings.TrimRight(cleanTarg, `\/`) == strings.TrimRight(basepath, `\/`) {
+		return ".", nil
+	}
+	return filepath.Rel(basepath, cleanTarg)
+}
+
+func linkTargetEscapes(target string) bool {
+	return filepath.IsAbs(target) || filepath.VolumeName(target) != "" ||
+		(len(target) > 0 && os.IsPathSeparator(target[0]))
+}
+
+func splitPathComponents(p string) []string {
+	p = strings.Trim(filepath.ToSlash(p), "/")
+	if p == "" {
+		return nil
+	}
+	return strings.Split(p, "/")
+>>>>>>> refs/upstream-tags/v2.8.0
 }
 
 // Chown changes the numeric uid and gid of the named file.
-func (*OsFs) Chown(name string, uid int, gid int) error {
-	return os.Chown(name, uid, gid)
+func (fs *OsFs) Chown(name string, uid int, gid int) error {
+	root, rel, err := fs.toRootRelative(name)
+	if err != nil {
+		return err
+	}
+	return root.Chown(rel, uid, gid)
 }
 
 // Chmod changes the mode of the named file to mode
-func (*OsFs) Chmod(name string, mode os.FileMode) error {
-	return os.Chmod(name, mode)
+func (fs *OsFs) Chmod(name string, mode os.FileMode) error {
+	root, rel, err := fs.toRootRelative(name)
+	if err != nil {
+		return err
+	}
+	return root.Chmod(rel, mode)
 }
 
 // Chtimes changes the access and modification times of the named file
-func (*OsFs) Chtimes(name string, atime, mtime time.Time, _ bool) error {
-	return os.Chtimes(name, atime, mtime)
+func (fs *OsFs) Chtimes(name string, atime, mtime time.Time, _ bool) error {
+	root, rel, err := fs.toRootRelative(name)
+	if err != nil {
+		return err
+	}
+	return root.Chtimes(rel, atime, mtime)
 }
 
 // Truncate changes the size of the named file
-func (*OsFs) Truncate(name string, size int64) error {
-	return os.Truncate(name, size)
+func (fs *OsFs) Truncate(name string, size int64) error {
+	root, rel, err := fs.toRootRelative(name)
+	if err != nil {
+		return err
+	}
+	f, err := root.OpenFile(rel, withNonBlock(os.O_WRONLY), 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Truncate(size)
 }
 
 // ReadDir reads the directory named by dirname and returns
 // a list of directory entries.
-func (*OsFs) ReadDir(dirname string) (DirLister, error) {
-	f, err := os.Open(dirname)
+func (fs *OsFs) ReadDir(dirname string) (DirLister, error) {
+	root, rel, err := fs.toRootRelative(dirname)
+	if err != nil {
+		return nil, err
+	}
+	f, err := root.OpenFile(rel, withNonBlock(os.O_RDONLY), 0)
 	if err != nil {
 		if isInvalidNameError(err) {
 			err = os.ErrNotExist
@@ -304,16 +666,25 @@ func (*OsFs) IsAtomicUploadSupported() bool {
 // IsNotExist returns a boolean indicating whether the error is known to
 // report that a file or directory does not exist
 func (*OsFs) IsNotExist(err error) bool {
-	return errors.Is(err, fs.ErrNotExist)
+	return errors.Is(err, iofs.ErrNotExist)
 }
 
 // IsPermission returns a boolean indicating whether the error is known to
 // report that permission is denied.
 func (*OsFs) IsPermission(err error) bool {
+	if err == nil {
+		return false
+	}
 	if _, ok := err.(*pathResolutionError); ok {
 		return true
 	}
-	return errors.Is(err, fs.ErrPermission)
+	if _, ok := errors.AsType[*invalidNameError](err); ok {
+		return true
+	}
+	if isRootEscapeError(err) {
+		return true
+	}
+	return errors.Is(err, iofs.ErrPermission)
 }
 
 // IsNotSupported returns true if the error indicate an unsupported operation
@@ -321,21 +692,18 @@ func (*OsFs) IsNotSupported(err error) bool {
 	if err == nil {
 		return false
 	}
-	return err == ErrVfsUnsupported
+	return errors.Is(err, ErrVfsUnsupported)
 }
 
-// CheckRootPath creates the root directory if it does not exists
+// CheckRootPath creates the root directory if it does not exist: with MkdirAll
+// without an anchor, inside the anchor's os.Root with one.
 func (fs *OsFs) CheckRootPath(username string, uid int, gid int) bool {
-	var err error
-	if _, err = fs.Stat(fs.rootDir); fs.IsNotExist(err) {
-		err = os.MkdirAll(fs.rootDir, os.ModePerm)
-		if err == nil {
-			SetPathPermissions(fs, fs.rootDir, uid, gid)
-		} else {
-			fsLog(fs, logger.LevelError, "error creating root directory %q for user %q: %v", fs.rootDir, username, err)
-		}
+	_, err := fs.openRootCreating(true, uid, gid)
+	if err != nil {
+		fsLog(fs, logger.LevelError, "unable to open root directory %q for user %q: %v", fs.rootDir, username, err)
+		return false
 	}
-	return err == nil
+	return true
 }
 
 // ScanRootDirContents returns the number of files contained in the root
@@ -349,12 +717,11 @@ func (*OsFs) CheckMetadata() error {
 	return nil
 }
 
-// GetAtomicUploadPath returns the path to use for an atomic upload
+// GetAtomicUploadPath returns the path to use for an atomic upload. The temp file
+// is always created in the same directory as the target so the atomic rename
+// stays on the same filesystem and the file remains reachable through the VFS.
 func (*OsFs) GetAtomicUploadPath(name string) string {
 	dir := filepath.Dir(name)
-	if tempPath != "" {
-		dir = tempPath
-	}
 	guid := xid.New().String()
 	return filepath.Join(dir, ".sftpgo-upload."+guid+"."+filepath.Base(name))
 }
@@ -370,6 +737,7 @@ func (fs *OsFs) relativeToRoot(root, name string) string {
 	if fs.mountPath != "" {
 		virtualPath = fs.mountPath
 	}
+<<<<<<< HEAD
 	cleanName := filepath.Clean(name)
 	if strings.TrimRight(cleanName, `\/`) == strings.TrimRight(root, `\/`) {
 		return virtualPath
@@ -378,6 +746,12 @@ func (fs *OsFs) relativeToRoot(root, name string) string {
 	if err != nil {
 		return virtualPath
 	}
+=======
+	rel, err := relPath(root, name)
+	if err != nil {
+		return virtualPath
+	}
+>>>>>>> refs/upstream-tags/v2.8.0
 	rel = filepath.ToSlash(rel)
 	if rel == ".." || strings.HasPrefix(rel, "../") {
 		return virtualPath
@@ -389,9 +763,37 @@ func (fs *OsFs) relativeToRoot(root, name string) string {
 }
 
 // Walk walks the file tree rooted at root, calling walkFn for each file or
-// directory in the tree, including root
-func (*OsFs) Walk(root string, walkFn filepath.WalkFunc) error {
-	return filepath.Walk(root, walkFn)
+// directory in the tree, including root. The traversal is confined by the os.Root
+// and the walked path passed to walkFn is rebuilt as an absolute fsPath so callers
+// keep seeing the same path format as a plain filepath.Walk.
+func (fs *OsFs) Walk(root string, walkFn filepath.WalkFunc) error {
+	osRoot, rel, err := fs.toRootRelative(root)
+	if err != nil {
+		return err
+	}
+	return iofs.WalkDir(rootWalkFS{osRoot}, filepath.ToSlash(rel), func(p string, d iofs.DirEntry, err error) error {
+		if len(p) > util.MaxPathLength {
+			return util.ErrRecursionTooDeep
+		}
+		absPath := filepath.Join(fs.rootDir, filepath.FromSlash(p))
+		var info os.FileInfo
+		if err == nil {
+			info, err = d.Info()
+		}
+		return walkFn(absPath, info, err)
+	})
+}
+
+type rootWalkFS struct {
+	root *os.Root
+}
+
+func (r rootWalkFS) Open(name string) (iofs.File, error) {
+	return r.root.Open(name)
+}
+
+func (r rootWalkFS) Stat(name string) (iofs.FileInfo, error) {
+	return r.root.Stat(name)
 }
 
 // Join joins any number of path elements into a single path
@@ -399,7 +801,8 @@ func (*OsFs) Join(elem ...string) string {
 	return filepath.Join(elem...)
 }
 
-// ResolvePath returns the matching filesystem path for the specified sftp path
+// ResolvePath returns the matching filesystem path for the specified virtual
+// path.
 func (fs *OsFs) ResolvePath(virtualPath string) (string, error) {
 	if !filepath.IsAbs(fs.rootDir) {
 		return "", fmt.Errorf("invalid root path %q", fs.rootDir)
@@ -407,6 +810,7 @@ func (fs *OsFs) ResolvePath(virtualPath string) (string, error) {
 	if fs.mountPath != "" {
 		if after, found := strings.CutPrefix(virtualPath, fs.mountPath); found {
 			virtualPath = after
+<<<<<<< HEAD
 		}
 	}
 	virtualPath = path.Clean("/" + virtualPath)
@@ -429,16 +833,12 @@ func (fs *OsFs) ResolvePath(virtualPath string) (string, error) {
 		_, err = fs.findFirstExistingDir(r)
 		if err != nil {
 			fsLog(fs, logger.LevelError, "error resolving non-existent path %q", err)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 		}
-		return r, err
 	}
-
-	err = fs.isSubDir(p)
-	if err != nil {
-		fsLog(fs, logger.LevelError, "Invalid path resolution, path %q original path %q resolved %q err: %v",
-			p, virtualPath, r, err)
-	}
-	return r, err
+	virtualPath = path.Clean("/" + virtualPath)
+	return filepath.Clean(filepath.Join(fs.rootDir, virtualPath)), nil
 }
 
 const maxResolvedSymlinks = 10
@@ -448,6 +848,7 @@ const maxResolvedSymlinks = 10
 // not-yet-existing paths.
 func (fs *OsFs) RealPath(p string) (string, error) {
 	return fs.GetRelativePath(p), nil
+<<<<<<< HEAD
 }
 
 func (fs *OsFs) resolveForConfinement(name string, linksWalked *int) (string, error) {
@@ -517,6 +918,8 @@ func splitPathComponents(p string) []string {
 		return nil
 	}
 	return strings.Split(p, "/")
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 }
 
 // GetDirSize returns the number of files and the size for a folder
@@ -526,7 +929,7 @@ func (fs *OsFs) GetDirSize(dirname string) (int, int64, error) {
 	size := int64(0)
 	isDir, err := isDirectory(fs, dirname)
 	if err == nil && isDir {
-		err = filepath.Walk(dirname, func(_ string, info os.FileInfo, err error) error {
+		err = fs.Walk(dirname, func(_ string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err
 			}
@@ -548,6 +951,7 @@ func (*OsFs) HasVirtualFolders() bool {
 	return false
 }
 
+<<<<<<< HEAD
 func (fs *OsFs) findNonexistentDirs(filePath string) ([]string, error) {
 	results := []string{}
 	cleanPath := filepath.Clean(filePath)
@@ -657,9 +1061,15 @@ func (fs *OsFs) isSubDir(sub string) error {
 	return nil
 }
 
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 // GetMimeType returns the content type
 func (fs *OsFs) GetMimeType(name string) (string, error) {
-	f, err := os.OpenFile(name, os.O_RDONLY, 0)
+	root, rel, err := fs.toRootRelative(name)
+	if err != nil {
+		return "", err
+	}
+	f, err := openFileForRead(root, rel)
 	if err != nil {
 		return "", err
 	}
@@ -675,14 +1085,33 @@ func (fs *OsFs) GetMimeType(name string) (string, error) {
 	return ctype, err
 }
 
-// Close closes the fs
-func (*OsFs) Close() error {
+func (fs *OsFs) Close() error {
+	fs.rootMu.Lock()
+	defer fs.rootMu.Unlock()
+
+	fs.closed = true
+	if root := fs.root.Swap(nil); root != nil {
+		return root.Close()
+	}
 	return nil
 }
 
 // GetAvailableDiskSize returns the available size for the specified path
-func (*OsFs) GetAvailableDiskSize(dirName string) (*sftp.StatVFS, error) {
-	return getStatFS(dirName)
+func (fs *OsFs) GetAvailableDiskSize(dirName string) (*sftp.StatVFS, error) {
+	root, rel, err := fs.toRootRelative(dirName)
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := root.Lstat(rel); err != nil {
+		return nil, err
+	}
+	f, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return getStatFS(f, fs.sideDir())
 }
 
 func (fs *OsFs) useWriteBuffering(flag int) bool {
@@ -692,8 +1121,8 @@ func (fs *OsFs) useWriteBuffering(flag int) bool {
 	if flag == 0 {
 		return true
 	}
-	if flag&os.O_TRUNC == 0 {
-		fsLog(fs, logger.LevelDebug, "truncate flag missing, buffering write not possible")
+	if flag&(os.O_TRUNC|os.O_EXCL) == 0 {
+		fsLog(fs, logger.LevelDebug, "the file is not guaranteed empty, buffering write not possible")
 		return false
 	}
 	if flag&os.O_RDWR != 0 {

@@ -56,7 +56,7 @@ func validateJWTToken(w http.ResponseWriter, r *http.Request, audience tokenAudi
 	} else {
 		redirectPath = webClientLoginPath
 		if uri := r.RequestURI; strings.HasPrefix(uri, webClientFilesPath) {
-			redirectPath += "?next=" + url.QueryEscape(uri) //nolint:goconst
+			redirectPath += "?next=" + url.QueryEscape(uri)
 		}
 	}
 
@@ -235,38 +235,48 @@ func (s *httpdServer) checkAuthRequirements(next http.Handler) http.Handler {
 			return
 		}
 		if claims.MustSetTwoFactorAuth || claims.MustChangePassword {
-			var err error
-			if claims.MustSetTwoFactorAuth {
-				if len(claims.RequiredTwoFactorProtocols) > 0 {
-					protocols := strings.Join(claims.RequiredTwoFactorProtocols, ", ")
-					err = util.NewI18nError(
-						util.NewGenericError(
-							fmt.Sprintf("Two-factor authentication requirements not met, please configure two-factor authentication for the following protocols: %v",
-								protocols)),
-						util.I18nError2FARequired,
-						util.I18nErrorArgs(map[string]any{
-							"val": protocols,
-						}),
-					)
-				} else {
-					err = util.NewI18nError(
-						util.NewGenericError("Two-factor authentication requirements not met, please configure two-factor authentication"),
-						util.I18nError2FARequiredGeneric,
-					)
-				}
-			} else {
-				err = util.NewI18nError(
-					util.NewGenericError("Password change required. Please set a new password to continue to use your account"),
-					util.I18nErrorChangePwdRequired,
-				)
-			}
 			if isWebRequest(r) {
+				var redirectURL string
 				if isWebClientRequest(r) {
-					s.renderClientForbiddenPage(w, r, err)
+					if claims.MustSetTwoFactorAuth {
+						redirectURL = webClientMFAPath
+					} else {
+						redirectURL = webChangeClientPwdPath
+					}
 				} else {
-					s.renderForbiddenPage(w, r, err)
+					if claims.MustSetTwoFactorAuth {
+						redirectURL = webAdminMFAPath
+					} else {
+						redirectURL = webChangeAdminPwdPath
+					}
 				}
+				http.Redirect(w, r, redirectURL, http.StatusFound)
 			} else {
+				var err error
+				if claims.MustSetTwoFactorAuth {
+					if len(claims.RequiredTwoFactorProtocols) > 0 {
+						protocols := strings.Join(claims.RequiredTwoFactorProtocols, ", ")
+						err = util.NewI18nError(
+							util.NewGenericError(
+								fmt.Sprintf("Two-factor authentication requirements not met, please configure two-factor authentication for the following protocols: %v",
+									protocols)),
+							util.I18nError2FARequired,
+							util.I18nErrorArgs(map[string]any{
+								"val": protocols,
+							}),
+						)
+					} else {
+						err = util.NewI18nError(
+							util.NewGenericError("Two-factor authentication requirements not met, please configure two-factor authentication"),
+							util.I18nError2FARequiredGeneric,
+						)
+					}
+				} else {
+					err = util.NewI18nError(
+						util.NewGenericError("Password change required. Please set a new password to continue to use your account"),
+						util.I18nErrorChangePwdRequired,
+					)
+				}
 				sendAPIResponse(w, r, err, "", http.StatusForbidden)
 			}
 			return
@@ -381,9 +391,12 @@ func checkNodeToken(tokenAuth *jwt.Signer) func(next http.Handler) http.Handler 
 				sendAPIResponse(w, r, fmt.Errorf("the provided token is not valid"), "", http.StatusUnauthorized)
 				return
 			}
+<<<<<<< HEAD
 			// Single-use invalidation of node tokens is a best-effort hygiene measure.
 			// It is not intended to be a security control and is neither documented nor
 			// advertised as such.
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 			_ = invalidatedJWTTokens.Add(claims.ID, time.Now().Add(2*time.Minute).UTC())
 
 			c := &jwt.Claims{
@@ -416,7 +429,7 @@ func checkAPIKeyAuth(tokenAuth *jwt.Signer, scope dataprovider.APIKeyScope) func
 			}
 			keyParams := strings.SplitN(apiKey, ".", 3)
 			if len(keyParams) < 2 {
-				logger.Debug(logSender, "", "invalid api key %q", apiKey)
+				logger.Debug(logSender, "", "invalid api key format")
 				sendAPIResponse(w, r, errors.New("the provided api key is not valid"), "", http.StatusBadRequest)
 				return
 			}
@@ -430,20 +443,33 @@ func checkAPIKeyAuth(tokenAuth *jwt.Signer, scope dataprovider.APIKeyScope) func
 			k, err := dataprovider.APIKeyExists(keyID)
 			if err != nil {
 				_ = handleDefenderEventLoginFailed(util.GetIPFromRemoteAddress(r.RemoteAddr), util.NewRecordNotFoundError("invalid api key"))
+<<<<<<< HEAD
 				logger.Debug(logSender, "", "invalid api key %q: %v", apiKey, err)
+=======
+				logger.Debug(logSender, "", "invalid api key ID %q: %v", keyID, err)
+>>>>>>> refs/upstream-tags/v2.8.0
 				sendAPIResponse(w, r, errors.New("the provided api key is not valid"), "", http.StatusBadRequest)
 				return
 			}
 			if k.Scope != scope {
 				_ = handleDefenderEventLoginFailed(util.GetIPFromRemoteAddress(r.RemoteAddr), dataprovider.ErrInvalidCredentials)
+<<<<<<< HEAD
 				logger.Debug(logSender, "", "unable to authenticate api key %q: invalid scope: got %d, wanted: %d",
 					apiKey, k.Scope, scope)
+=======
+				logger.Debug(logSender, "", "unable to authenticate api key ID %q: invalid scope: got %d, wanted: %d",
+					keyID, k.Scope, scope)
+>>>>>>> refs/upstream-tags/v2.8.0
 				sendAPIResponse(w, r, fmt.Errorf("the provided api key is invalid for this request"), "", http.StatusForbidden)
 				return
 			}
 			if err := k.Authenticate(key); err != nil {
 				_ = handleDefenderEventLoginFailed(util.GetIPFromRemoteAddress(r.RemoteAddr), dataprovider.ErrInvalidCredentials)
+<<<<<<< HEAD
 				logger.Debug(logSender, "", "unable to authenticate api key %q: %v", apiKey, err)
+=======
+				logger.Debug(logSender, "", "unable to authenticate api key ID %q: %v", keyID, err)
+>>>>>>> refs/upstream-tags/v2.8.0
 				sendAPIResponse(w, r, fmt.Errorf("the provided api key cannot be authenticated"), "", http.StatusUnauthorized)
 				return
 			}
@@ -453,8 +479,13 @@ func checkAPIKeyAuth(tokenAuth *jwt.Signer, scope dataprovider.APIKeyScope) func
 				}
 				if err := authenticateAdminWithAPIKey(apiUser, keyID, tokenAuth, r); err != nil {
 					_ = handleDefenderEventLoginFailed(util.GetIPFromRemoteAddress(r.RemoteAddr), err)
+<<<<<<< HEAD
 					logger.Debug(logSender, "", "unable to authenticate admin %q associated with api key %q: %v",
 						apiUser, apiKey, err)
+=======
+					logger.Debug(logSender, "", "unable to authenticate admin %q associated with api key ID %q: %v",
+						apiUser, keyID, err)
+>>>>>>> refs/upstream-tags/v2.8.0
 					sendAPIResponse(w, r, fmt.Errorf("the admin associated with the provided api key cannot be authenticated"),
 						"", http.StatusUnauthorized)
 					return
@@ -465,8 +496,8 @@ func checkAPIKeyAuth(tokenAuth *jwt.Signer, scope dataprovider.APIKeyScope) func
 					apiUser = k.User
 				}
 				if err := authenticateUserWithAPIKey(apiUser, keyID, tokenAuth, r); err != nil {
-					logger.Debug(logSender, "", "unable to authenticate user %q associated with api key %q: %v",
-						apiUser, apiKey, err)
+					logger.Debug(logSender, "", "unable to authenticate user %q associated with api key ID %q: %v",
+						apiUser, keyID, err)
 					updateLoginMetrics(&dataprovider.User{BaseUser: sdk.BaseUser{Username: apiUser}},
 						dataprovider.LoginMethodPassword, util.GetIPFromRemoteAddress(r.RemoteAddr), err, r)
 					code := http.StatusUnauthorized
@@ -549,7 +580,7 @@ func authenticateUserWithAPIKey(username, keyID string, tokenAuth *jwt.Signer, r
 	if err := common.Config.ExecutePostConnectHook(ipAddr, protocol); err != nil {
 		return err
 	}
-	user, err := dataprovider.GetUserWithGroupSettings(username, "")
+	user, err := dataprovider.GetUserAfterAPIKeyAuth(username, ipAddr, protocol)
 	if err != nil {
 		updateLoginMetrics(&dataprovider.User{BaseUser: sdk.BaseUser{Username: username}},
 			dataprovider.LoginMethodPassword, ipAddr, err, r)
@@ -577,7 +608,7 @@ func authenticateUserWithAPIKey(username, keyID string, tokenAuth *jwt.Signer, r
 	}
 	c := &jwt.Claims{
 		Username:    user.Username,
-		Permissions: user.Filters.WebClient,
+		Permissions: user.EffectiveWebClientPermissions(),
 		Role:        user.Role,
 		APIKeyID:    keyID,
 	}

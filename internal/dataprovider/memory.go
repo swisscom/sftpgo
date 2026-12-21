@@ -294,8 +294,8 @@ func (p *MemoryProvider) updateTransferQuota(username string, uploadSize, downlo
 		user.UsedUploadDataTransfer = uploadSize
 		user.UsedDownloadDataTransfer = downloadSize
 	} else {
-		user.UsedUploadDataTransfer += uploadSize
-		user.UsedDownloadDataTransfer += downloadSize
+		user.UsedUploadDataTransfer = addToQuotaCounter(user.UsedUploadDataTransfer, uploadSize)
+		user.UsedDownloadDataTransfer = addToQuotaCounter(user.UsedDownloadDataTransfer, downloadSize)
 	}
 	user.LastQuotaUpdate = util.GetTimeAsMsSinceEpoch(time.Now())
 	providerLog(logger.LevelDebug, "transfer quota updated for user %q, ul increment: %v dl increment: %v is reset? %v",
@@ -319,8 +319,8 @@ func (p *MemoryProvider) updateQuota(username string, filesAdd int, sizeAdd int6
 		user.UsedQuotaSize = sizeAdd
 		user.UsedQuotaFiles = filesAdd
 	} else {
-		user.UsedQuotaSize += sizeAdd
-		user.UsedQuotaFiles += filesAdd
+		user.UsedQuotaSize = addToQuotaCounter(user.UsedQuotaSize, sizeAdd)
+		user.UsedQuotaFiles = addToQuotaCounterInt(user.UsedQuotaFiles, filesAdd)
 	}
 	user.LastQuotaUpdate = util.GetTimeAsMsSinceEpoch(time.Now())
 	providerLog(logger.LevelDebug, "quota updated for user %q, files increment: %v size increment: %v is reset? %v",
@@ -550,7 +550,7 @@ func (p *MemoryProvider) dumpFolders() ([]vfs.BaseVirtualFolder, error) {
 		return folders, errMemoryProviderClosed
 	}
 	for _, f := range p.dbHandle.vfolders {
-		folders = append(folders, f)
+		folders = append(folders, f.GetACopy())
 	}
 	return folders, nil
 }
@@ -579,6 +579,7 @@ func (p *MemoryProvider) getRecentlyUpdatedUsers(after int64) ([]User, error) {
 				if err != nil {
 					continue
 				}
+				p.addVirtualFoldersToGroup(&group)
 				groupMapping[group.Name] = group
 			}
 			user.applyGroupSettings(groupMapping)
@@ -588,6 +589,27 @@ func (p *MemoryProvider) getRecentlyUpdatedUsers(after int64) ([]User, error) {
 		users = append(users, user)
 	}
 
+	return users, nil
+}
+
+func (p *MemoryProvider) getUsersAccountState(usernames []string) ([]User, error) {
+	p.dbHandle.Lock()
+	defer p.dbHandle.Unlock()
+
+	if p.dbHandle.isClosed {
+		return nil, errMemoryProviderClosed
+	}
+	users := make([]User, 0, len(usernames))
+	for _, username := range usernames {
+		if u, ok := p.dbHandle.users[username]; ok {
+			var user User
+			user.Username = u.Username
+			user.Status = u.Status
+			user.ExpirationDate = u.ExpirationDate
+			user.CreatedAt = u.CreatedAt
+			users = append(users, user)
+		}
+	}
 	return users, nil
 }
 
@@ -612,6 +634,7 @@ func (p *MemoryProvider) getUsersForQuotaCheck(toFetch map[string]bool) ([]User,
 					if err != nil {
 						continue
 					}
+					p.addVirtualFoldersToGroup(&group)
 					groupMapping[group.Name] = group
 				}
 				user.applyGroupSettings(groupMapping)
@@ -639,15 +662,15 @@ func (p *MemoryProvider) getUsers(limit int, offset int, order, role string) ([]
 	itNum := 0
 	if order == OrderASC {
 		for _, username := range p.dbHandle.usernames {
+			u := p.dbHandle.users[username]
+			if !u.hasRole(role) {
+				continue
+			}
 			itNum++
 			if itNum <= offset {
 				continue
 			}
-			u := p.dbHandle.users[username]
 			user := u.getACopy()
-			if !user.hasRole(role) {
-				continue
-			}
 			p.addVirtualFoldersToUser(&user)
 			user.PrepareForRendering()
 			users = append(users, user)
@@ -656,17 +679,16 @@ func (p *MemoryProvider) getUsers(limit int, offset int, order, role string) ([]
 			}
 		}
 	} else {
-		for i := len(p.dbHandle.usernames) - 1; i >= 0; i-- {
+		for _, username := range slices.Backward(p.dbHandle.usernames) {
+			u := p.dbHandle.users[username]
+			if !u.hasRole(role) {
+				continue
+			}
 			itNum++
 			if itNum <= offset {
 				continue
 			}
-			username := p.dbHandle.usernames[i]
-			u := p.dbHandle.users[username]
 			user := u.getACopy()
-			if !user.hasRole(role) {
-				continue
-			}
 			p.addVirtualFoldersToUser(&user)
 			user.PrepareForRendering()
 			users = append(users, user)
@@ -878,7 +900,7 @@ func (p *MemoryProvider) dumpAdmins() ([]Admin, error) {
 		return admins, errMemoryProviderClosed
 	}
 	for _, admin := range p.dbHandle.admins {
-		admins = append(admins, admin)
+		admins = append(admins, admin.getACopy())
 	}
 	return admins, nil
 }
@@ -911,12 +933,11 @@ func (p *MemoryProvider) getAdmins(limit int, offset int, order string) ([]Admin
 			}
 		}
 	} else {
-		for i := len(p.dbHandle.adminsUsernames) - 1; i >= 0; i-- {
+		for _, username := range slices.Backward(p.dbHandle.adminsUsernames) {
 			itNum++
 			if itNum <= offset {
 				continue
 			}
-			username := p.dbHandle.adminsUsernames[i]
 			a := p.dbHandle.admins[username]
 			admin := a.getACopy()
 			admin.HideConfidentialData()
@@ -945,8 +966,8 @@ func (p *MemoryProvider) updateFolderQuota(name string, filesAdd int, sizeAdd in
 		folder.UsedQuotaSize = sizeAdd
 		folder.UsedQuotaFiles = filesAdd
 	} else {
-		folder.UsedQuotaSize += sizeAdd
-		folder.UsedQuotaFiles += filesAdd
+		folder.UsedQuotaSize = addToQuotaCounter(folder.UsedQuotaSize, sizeAdd)
+		folder.UsedQuotaFiles = addToQuotaCounterInt(folder.UsedQuotaFiles, filesAdd)
 	}
 	folder.LastQuotaUpdate = util.GetTimeAsMsSinceEpoch(time.Now())
 	p.dbHandle.vfolders[name] = folder
@@ -980,12 +1001,11 @@ func (p *MemoryProvider) getGroups(limit, offset int, order string, _ bool) ([]G
 			}
 		}
 	} else {
-		for i := len(p.dbHandle.groupnames) - 1; i >= 0; i-- {
+		for _, name := range slices.Backward(p.dbHandle.groupnames) {
 			itNum++
 			if itNum <= offset {
 				continue
 			}
-			name := p.dbHandle.groupnames[i]
 			g := p.dbHandle.groups[name]
 			group := g.getACopy()
 			p.addVirtualFoldersToGroup(&group)
@@ -1134,14 +1154,11 @@ func (p *MemoryProvider) deleteGroup(group Group) error {
 	if err != nil {
 		return err
 	}
-	if len(g.Users) > 0 {
+	if len(g.Users) > 0 || len(g.Admins) > 0 {
 		return util.NewValidationError(fmt.Sprintf("the group %q is referenced, it cannot be removed", group.Name))
 	}
 	for _, oldFolder := range g.VirtualFolders {
 		p.removeRelationFromFolderMapping(oldFolder.Name, "", g.Name)
-	}
-	for _, a := range g.Admins {
-		p.removeGroupFromAdminMapping(g.Name, a)
 	}
 	delete(p.dbHandle.groups, group.Name)
 	// this could be more efficient
@@ -1270,22 +1287,6 @@ func (p *MemoryProvider) removeAdminFromGroupMapping(username, groupname string)
 	}
 	g.Admins = admins
 	p.dbHandle.groups[groupname] = g
-}
-
-func (p *MemoryProvider) removeGroupFromAdminMapping(groupname, username string) {
-	admin, err := p.adminExistsInternal(username)
-	if err != nil {
-		// the admin does not exist so there is no associated group
-		return
-	}
-	var newGroups []AdminGroupMapping
-	for _, g := range admin.Groups {
-		if g.Name != groupname {
-			newGroups = append(newGroups, g)
-		}
-	}
-	admin.Groups = newGroups
-	p.dbHandle.admins[admin.Username] = admin
 }
 
 func (p *MemoryProvider) addUserToGroupMapping(username, groupname string) error {
@@ -1483,12 +1484,11 @@ func (p *MemoryProvider) getFolders(limit, offset int, order string, _ bool) ([]
 			}
 		}
 	} else {
-		for i := len(p.dbHandle.vfoldersNames) - 1; i >= 0; i-- {
+		for _, name := range slices.Backward(p.dbHandle.vfoldersNames) {
 			itNum++
 			if itNum <= offset {
 				continue
 			}
-			name := p.dbHandle.vfoldersNames[i]
 			f := p.dbHandle.vfolders[name]
 			folder := f.GetACopy()
 			folder.PrepareForRendering()
@@ -1594,33 +1594,8 @@ func (p *MemoryProvider) deleteFolder(f vfs.BaseVirtualFolder) error {
 	if err != nil {
 		return err
 	}
-	for _, username := range folder.Users {
-		user, err := p.userExistsInternal(username)
-		if err == nil {
-			var folders []vfs.VirtualFolder
-			for idx := range user.VirtualFolders {
-				userFolder := &user.VirtualFolders[idx]
-				if folder.Name != userFolder.Name {
-					folders = append(folders, *userFolder)
-				}
-			}
-			user.VirtualFolders = folders
-			p.dbHandle.users[user.Username] = user
-		}
-	}
-	for _, groupname := range folder.Groups {
-		group, err := p.groupExistsInternal(groupname)
-		if err == nil {
-			var folders []vfs.VirtualFolder
-			for idx := range group.VirtualFolders {
-				groupFolder := &group.VirtualFolders[idx]
-				if folder.Name != groupFolder.Name {
-					folders = append(folders, *groupFolder)
-				}
-			}
-			group.VirtualFolders = folders
-			p.dbHandle.groups[group.Name] = group
-		}
+	if len(folder.Users) > 0 || len(folder.Groups) > 0 {
+		return util.NewValidationError(fmt.Sprintf("the folder %q is referenced, it cannot be removed", folder.Name))
 	}
 	delete(p.dbHandle.vfolders, folder.Name)
 	p.dbHandle.vfoldersNames = []string{}
@@ -1748,12 +1723,11 @@ func (p *MemoryProvider) getAPIKeys(limit int, offset int, order string) ([]APIK
 	}
 	itNum := 0
 	if order == OrderDESC {
-		for i := len(p.dbHandle.apiKeysIDs) - 1; i >= 0; i-- {
+		for _, keyID := range slices.Backward(p.dbHandle.apiKeysIDs) {
 			itNum++
 			if itNum <= offset {
 				continue
 			}
-			keyID := p.dbHandle.apiKeysIDs[i]
 			k := p.dbHandle.apiKeys[keyID]
 			apiKey := k.getACopy()
 			apiKey.HideConfidentialData()
@@ -1790,7 +1764,7 @@ func (p *MemoryProvider) dumpAPIKeys() ([]APIKey, error) {
 		return apiKeys, errMemoryProviderClosed
 	}
 	for _, k := range p.dbHandle.apiKeys {
-		apiKeys = append(apiKeys, k)
+		apiKeys = append(apiKeys, k.getACopy())
 	}
 	return apiKeys, nil
 }
@@ -1974,8 +1948,7 @@ func (p *MemoryProvider) getShares(limit int, offset int, order, username string
 	shares := make([]Share, 0, limit)
 	itNum := 0
 	if order == OrderDESC {
-		for i := len(p.dbHandle.sharesIDs) - 1; i >= 0; i-- {
-			shareID := p.dbHandle.sharesIDs[i]
+		for _, shareID := range slices.Backward(p.dbHandle.sharesIDs) {
 			s := p.dbHandle.shares[shareID]
 			if s.Username != username {
 				continue
@@ -2022,7 +1995,7 @@ func (p *MemoryProvider) dumpShares() ([]Share, error) {
 		return shares, errMemoryProviderClosed
 	}
 	for _, s := range p.dbHandle.shares {
-		shares = append(shares, s)
+		shares = append(shares, s.getACopy())
 	}
 	return shares, nil
 }
@@ -2102,6 +2075,10 @@ func (p *MemoryProvider) addSharedSession(_ Session) error {
 	return ErrNotImplemented
 }
 
+func (p *MemoryProvider) addUniqueSharedSession(_ Session) error {
+	return ErrNotImplemented
+}
+
 func (p *MemoryProvider) deleteSharedSession(_ string, _ SessionType) error {
 	return ErrNotImplemented
 }
@@ -2140,12 +2117,11 @@ func (p *MemoryProvider) getEventActions(limit, offset int, order string, _ bool
 			}
 		}
 	} else {
-		for i := len(p.dbHandle.actionsNames) - 1; i >= 0; i-- {
+		for _, name := range slices.Backward(p.dbHandle.actionsNames) {
 			itNum++
 			if itNum <= offset {
 				continue
 			}
-			name := p.dbHandle.actionsNames[i]
 			a := p.dbHandle.actions[name]
 			action := a.getACopy()
 			action.PrepareForRendering()
@@ -2291,12 +2267,11 @@ func (p *MemoryProvider) getEventRules(limit, offset int, order string) ([]Event
 			}
 		}
 	} else {
-		for i := len(p.dbHandle.rulesNames) - 1; i >= 0; i-- {
+		for _, name := range slices.Backward(p.dbHandle.rulesNames) {
 			itNum++
 			if itNum <= offset {
 				continue
 			}
-			name := p.dbHandle.rulesNames[i]
 			r := p.dbHandle.rules[name]
 			rule := r.getACopy()
 			p.addActionsToRule(&rule)
@@ -2575,20 +2550,8 @@ func (p *MemoryProvider) deleteRole(role Role) error {
 	if err != nil {
 		return err
 	}
-	if len(oldRole.Admins) > 0 {
+	if len(oldRole.Admins) > 0 || len(oldRole.Users) > 0 {
 		return util.NewValidationError(fmt.Sprintf("the role %q is referenced, it cannot be removed", oldRole.Name))
-	}
-	for _, username := range oldRole.Users {
-		user, err := p.userExistsInternal(username)
-		if err != nil {
-			continue
-		}
-		if user.Role == role.Name {
-			user.Role = ""
-			p.dbHandle.users[username] = user
-		} else {
-			providerLog(logger.LevelError, "user %q does not have the expected role %q, actual %q", username, role.Name, user.Role)
-		}
 	}
 	delete(p.dbHandle.roles, role.Name)
 	p.dbHandle.roleNames = make([]string, 0, len(p.dbHandle.roles))
@@ -2625,12 +2588,11 @@ func (p *MemoryProvider) getRoles(limit int, offset int, order string, _ bool) (
 			}
 		}
 	} else {
-		for i := len(p.dbHandle.roleNames) - 1; i >= 0; i-- {
+		for _, name := range slices.Backward(p.dbHandle.roleNames) {
 			itNum++
 			if itNum <= offset {
 				continue
 			}
-			name := p.dbHandle.roleNames[i]
 			r := p.dbHandle.roles[name]
 			role := r.getACopy()
 			roles = append(roles, role)
@@ -2757,8 +2719,8 @@ func (p *MemoryProvider) getIPListEntries(listType IPListType, filter, from, ord
 			}
 		}
 	} else {
-		for i := len(p.dbHandle.ipListEntriesKeys) - 1; i >= 0; i-- {
-			e := p.dbHandle.ipListEntries[p.dbHandle.ipListEntriesKeys[i]]
+		for _, v := range slices.Backward(p.dbHandle.ipListEntriesKeys) {
+			e := p.dbHandle.ipListEntries[v]
 			if e.Type == listType && e.satisfySearchConstraints(filter, from, order) {
 				entry := e.getACopy()
 				entry.PrepareForRendering()
@@ -2784,9 +2746,8 @@ func (p *MemoryProvider) dumpIPListEntries() ([]IPListEntry, error) {
 	if p.dbHandle.isClosed {
 		return nil, errMemoryProviderClosed
 	}
-	if count := len(p.dbHandle.ipListEntriesKeys); count > ipListMemoryLimit {
-		providerLog(logger.LevelInfo, "IP lists excluded from dump, too many entries: %d", count)
-		return nil, nil
+	if count := len(p.dbHandle.ipListEntriesKeys); count > ipListDumpLimit {
+		return nil, errTooManyIPListEntries(int64(count))
 	}
 	entries := make([]IPListEntry, 0, len(p.dbHandle.ipListEntries))
 	for _, k := range p.dbHandle.ipListEntriesKeys {
@@ -3022,11 +2983,6 @@ func (p *MemoryProvider) reloadConfig() error {
 	}
 	if fi.Size() == 0 {
 		err = errors.New("dump configuration file is invalid, its size must be > 0")
-		providerLog(logger.LevelError, "error loading dump: %v", err)
-		return err
-	}
-	if fi.Size() > 20971520 {
-		err = errors.New("dump configuration file is invalid, its size must be <= 20971520 bytes")
 		providerLog(logger.LevelError, "error loading dump: %v", err)
 		return err
 	}

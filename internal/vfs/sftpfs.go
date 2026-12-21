@@ -17,6 +17,7 @@ package vfs
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/hex"
@@ -67,6 +68,7 @@ type SFTPFsConfig struct {
 	Password               *kms.Secret `json:"password,omitempty"`
 	PrivateKey             *kms.Secret `json:"private_key,omitempty"`
 	KeyPassphrase          *kms.Secret `json:"key_passphrase,omitempty"`
+	RootAnchor             string      `json:"-"`
 	forbiddenSelfUsernames []string    `json:"-"`
 }
 
@@ -154,13 +156,15 @@ func (c *SFTPFsConfig) setEmptyCredentialsIfNil() {
 }
 
 func (c *SFTPFsConfig) isSameResource(other SFTPFsConfig) bool {
-	if c.EqualityCheckMode > 0 || other.EqualityCheckMode > 0 {
+	if c.EqualityCheckMode != 1 || other.EqualityCheckMode != 1 {
 		if c.Username != other.Username {
 			return false
 		}
 	}
 	return c.Endpoint == other.Endpoint
 }
+
+const maxSFTPFingerprints = 10
 
 // validate returns an error if the configuration is not valid
 func (c *SFTPFsConfig) validate() error {
@@ -180,6 +184,9 @@ func (c *SFTPFsConfig) validate() error {
 	}
 	if c.BufferSize < 0 || c.BufferSize > 16 {
 		return errors.New("invalid buffer_size, valid range is 0-16")
+	}
+	if len(c.Fingerprints) > maxSFTPFingerprints {
+		return fmt.Errorf("too many fingerprints, the maximum allowed is %d", maxSFTPFingerprints)
 	}
 	if !isEqualityCheckModeValid(c.EqualityCheckMode) {
 		return errors.New("invalid equality_check_mode")
@@ -246,9 +253,8 @@ func (c *SFTPFsConfig) validateCredentials() error {
 // ValidateAndEncryptCredentials validates the config and encrypts credentials if they are in plain text
 func (c *SFTPFsConfig) ValidateAndEncryptCredentials(additionalData string) error {
 	if err := c.validate(); err != nil {
-		var errI18n *util.I18nError
 		errValidation := util.NewValidationError(fmt.Sprintf("could not validate SFTP fs config: %v", err))
-		if errors.As(err, &errI18n) {
+		if errI18n, ok := errors.AsType[*util.I18nError](err); ok {
 			return util.NewI18nError(errValidation, errI18n.Message)
 		}
 		return util.NewI18nError(errValidation, util.I18nErrorFsValidation)
@@ -441,13 +447,14 @@ func (fs *SFTPFs) Create(name string, flag, _ int) (File, PipeWriter, func(), er
 		return f, nil, nil, err
 	}
 	// buffering is enabled
-	f, err := client.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	r, w, err := createPipeFn(fs.localTempDir, 0)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	r, w, err := createPipeFn(fs.localTempDir, 0)
+	f, err := client.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
-		f.Close()
+		r.Close()
+		w.Close()
 		return nil, nil, nil, err
 	}
 	p := NewPipeWriter(w)
@@ -522,6 +529,7 @@ func (fs *SFTPFs) Mkdir(name string) error {
 	return client.Mkdir(name)
 }
 
+<<<<<<< HEAD
 func (fs *SFTPFs) Symlink(source, target string) error {
 	client, err := fs.conn.getClient()
 	if err != nil {
@@ -530,6 +538,8 @@ func (fs *SFTPFs) Symlink(source, target string) error {
 	return client.Symlink(source, target)
 }
 
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 // Readlink returns the destination of the named symbolic link. A link whose
 // target escapes the prefix is rejected earlier by ResolvePath (which follows the
 // leaf), so this is reached only for in-prefix links and reports the immediate
@@ -594,11 +604,11 @@ func (fs *SFTPFs) ReadDir(dirname string) (DirLister, error) {
 	if err != nil {
 		return nil, err
 	}
-	files, err := client.ReadDir(dirname)
+	d, err := client.OpenDir(dirname)
 	if err != nil {
 		return nil, err
 	}
-	return &baseDirLister{files}, nil
+	return &sftpDirLister{d: d}, nil
 }
 
 // IsUploadResumeSupported returns true if resuming uploads is supported.
@@ -637,13 +647,15 @@ func (*SFTPFs) IsNotSupported(err error) bool {
 	if err == nil {
 		return false
 	}
-	return err == ErrVfsUnsupported
+	return errors.Is(err, ErrVfsUnsupported)
 }
 
 // CheckRootPath creates the specified local root directory if it does not exists
 func (fs *SFTPFs) CheckRootPath(username string, uid int, gid int) bool {
 	// local directory for temporary files in buffer mode
 	osFs := NewOsFs(fs.ConnectionID(), fs.localTempDir, "", nil)
+	defer osFs.Close()
+
 	osFs.CheckRootPath(username, uid, gid)
 	if fs.config.Prefix == "/" {
 		return true
@@ -651,6 +663,12 @@ func (fs *SFTPFs) CheckRootPath(username string, uid int, gid int) bool {
 	client, err := fs.conn.getClient()
 	if err != nil {
 		return false
+	}
+	if fs.config.RootAnchor != "" {
+		if _, err := fs.ResolvePath("/"); err != nil {
+			fsLog(fs, logger.LevelWarn, "unable to resolve root directory %q for user %q: %v", fs.config.Prefix, username, err)
+			return false
+		}
 	}
 	if err := client.MkdirAll(fs.config.Prefix); err != nil {
 		fsLog(fs, logger.LevelDebug, "error creating root directory %q for user %q: %v", fs.config.Prefix, username, err)
@@ -660,8 +678,13 @@ func (fs *SFTPFs) CheckRootPath(username string, uid int, gid int) bool {
 }
 
 // ScanRootDirContents returns the number of files contained in a directory and
-// their size
+// their size. A sub-path root is resolved first, like any requested path.
 func (fs *SFTPFs) ScanRootDirContents() (int, int64, error) {
+	if fs.config.RootAnchor != "" {
+		if _, err := fs.ResolvePath("/"); err != nil {
+			return 0, 0, err
+		}
+	}
 	return fs.GetDirSize(fs.config.Prefix)
 }
 
@@ -712,22 +735,11 @@ func (fs *SFTPFs) GetRelativePath(name string) string {
 // Walk walks the file tree rooted at root, calling walkFn for each file or
 // directory in the tree, including root
 func (fs *SFTPFs) Walk(root string, walkFn filepath.WalkFunc) error {
-	client, err := fs.conn.getClient()
+	info, err := fs.Lstat(root)
 	if err != nil {
-		return err
+		return walkFn(root, nil, err)
 	}
-	walker := client.Walk(root)
-	for walker.Step() {
-		err := walker.Err()
-		if err != nil {
-			return err
-		}
-		err = walkFn(walker.Path(), walker.Stat(), err)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	return walkDirEntries(fs, root, info, walkFn, 0)
 }
 
 // Join joins any number of path elements into a single path
@@ -787,10 +799,18 @@ func (fs *SFTPFs) RealPath(p string) (string, error) {
 }
 
 func (fs *SFTPFs) canonicalRealPath(name string) (string, error) {
+<<<<<<< HEAD
+=======
+	if strings.Contains(name, "\\") {
+		fsLog(fs, logger.LevelError, "unable to get real path, %q contains a backslash", name)
+		return "", &pathResolutionError{err: "path with a backslash"}
+	}
+>>>>>>> refs/upstream-tags/v2.8.0
 	client, err := fs.conn.getClient()
 	if err != nil {
 		return "", err
 	}
+<<<<<<< HEAD
 	name = path.Clean("/" + strings.ReplaceAll(name, "\\", "/"))
 	resolved := "/"
 	var rest []string
@@ -833,6 +853,18 @@ func (fs *SFTPFs) canonicalRealPath(name string) (string, error) {
 		if linksWalked > maxResolvedSymlinks {
 			fsLog(fs, logger.LevelError, "unable to get real path, too many links: %d", linksWalked)
 			return "", &pathResolutionError{err: "too many links"}
+=======
+	name = path.Clean("/" + name)
+	resolved := "/"
+	var rest []string
+	if seed := fs.walkSeed(); seed != "/" {
+		if name == seed {
+			return seed, nil
+		}
+		if below, ok := strings.CutPrefix(name, seed+"/"); ok {
+			resolved = seed
+			rest = strings.Split(below, "/")
+>>>>>>> refs/upstream-tags/v2.8.0
 		}
 		target, err := client.ReadLink(candidate)
 		if err != nil {
@@ -847,7 +879,109 @@ func (fs *SFTPFs) canonicalRealPath(name string) (string, error) {
 		}
 		rest = append(strings.Split(strings.TrimPrefix(target, "/"), "/"), rest...)
 	}
+<<<<<<< HEAD
 	return path.Clean(resolved), nil
+=======
+	if len(rest) == 0 {
+		rest = strings.Split(strings.TrimPrefix(name, "/"), "/")
+	}
+	linksWalked := 0
+	for len(rest) > 0 {
+		switch rest[0] {
+		case "", ".":
+			rest = rest[1:]
+			continue
+		case "..":
+			resolved = path.Dir(resolved)
+			rest = rest[1:]
+			continue
+		}
+		candidates := walkCandidates(resolved, rest)
+		infos, errs := lstatAll(client, candidates)
+		next := rest[len(candidates):]
+		for idx, candidate := range candidates {
+			if errs[idx] != nil {
+				if fs.IsNotExist(errs[idx]) {
+					return path.Clean(path.Join(append([]string{candidate}, rest[idx+1:]...)...)), nil
+				}
+				return "", errs[idx]
+			}
+			if infos[idx].Mode()&os.ModeSymlink == 0 {
+				resolved = candidate
+				continue
+			}
+			linksWalked++
+			if linksWalked > maxResolvedSymlinks {
+				fsLog(fs, logger.LevelError, "unable to get real path, too many links: %d", linksWalked)
+				return "", &pathResolutionError{err: "too many links"}
+			}
+			target, err := client.ReadLink(candidate)
+			if err != nil {
+				return "", fmt.Errorf("unable to resolve link to %q: %w", candidate, err)
+			}
+			if strings.Contains(target, "\\") {
+				fsLog(fs, logger.LevelError, "unable to get real path, link %q has a target with a backslash: %q",
+					candidate, target)
+				return "", &pathResolutionError{err: "link target with a backslash"}
+			}
+			if path.IsAbs(target) {
+				resolved = "/"
+			}
+			next = append(strings.Split(strings.TrimPrefix(target, "/"), "/"), rest[idx+1:]...)
+			break
+		}
+		rest = next
+	}
+	return path.Clean(resolved), nil
+}
+
+func (fs *SFTPFs) walkSeed() string {
+	prefix := fs.config.Prefix
+	if prefix == "" {
+		prefix = "/"
+	}
+	anchor := fs.config.RootAnchor
+	switch {
+	case anchor == "" || anchor == "/" || anchor == prefix:
+		return prefix
+	case strings.HasPrefix(prefix, anchor+"/"):
+		return anchor
+	default:
+		return "/"
+	}
+}
+
+const maxParallelLstat = 5
+
+func walkCandidates(resolved string, rest []string) []string {
+	var candidates []string
+	current := resolved
+	for _, comp := range rest {
+		if comp == "" || comp == "." || comp == ".." || len(candidates) == maxParallelLstat {
+			break
+		}
+		current = path.Join(current, comp)
+		candidates = append(candidates, current)
+	}
+	return candidates
+}
+
+func lstatAll(client *sftp.Client, paths []string) ([]os.FileInfo, []error) {
+	infos := make([]os.FileInfo, len(paths))
+	errs := make([]error, len(paths))
+	if len(paths) == 1 {
+		infos[0], errs[0] = client.Lstat(paths[0])
+		return infos, errs
+	}
+	var wg sync.WaitGroup
+	for idx, p := range paths {
+		wg.Go(func() {
+			infos[idx], errs[idx] = client.Lstat(p)
+		})
+	}
+	wg.Wait()
+	return infos, errs
+>>>>>>> refs/upstream-tags/v2.8.0
 }
 
 func (fs *SFTPFs) isSubDir(name string) error {
@@ -870,26 +1004,21 @@ func (fs *SFTPFs) isSubDir(name string) error {
 func (fs *SFTPFs) GetDirSize(dirname string) (int, int64, error) {
 	numFiles := 0
 	size := int64(0)
-	client, err := fs.conn.getClient()
-	if err != nil {
-		return numFiles, size, err
-	}
 	isDir, err := isDirectory(fs, dirname)
 	if err == nil && isDir {
-		walker := client.Walk(dirname)
-		for walker.Step() {
-			err := walker.Err()
+		err = fs.Walk(dirname, func(_ string, info os.FileInfo, err error) error {
 			if err != nil {
-				return numFiles, size, err
+				return err
 			}
-			if walker.Stat().Mode().IsRegular() {
-				size += walker.Stat().Size()
+			if info.Mode().IsRegular() {
+				size += info.Size()
 				numFiles++
 				if numFiles%1000 == 0 {
 					fsLog(fs, logger.LevelDebug, "dirname %q scan in progress, files: %d, size: %d", dirname, numFiles, size)
 				}
 			}
-		}
+			return nil
+		})
 	}
 	return numFiles, size, err
 }
@@ -950,21 +1079,27 @@ type sftpConnection struct {
 	sftpClient   *sftp.Client
 	mu           sync.RWMutex
 	isConnected  bool
-	sessions     map[string]bool
+	sessionsMu   sync.RWMutex // guards sessions and lastActivity
+	sessions     map[string]int
 	lastActivity time.Time
 	signer       ssh.Signer
 }
+
+var (
+	sftpConnectTimeout = 15 * time.Second
+	sftpDirListTimeout = 30 * time.Second
+)
 
 func newSFTPConnection(config *SFTPFsConfig, sessionID string) *sftpConnection {
 	c := &sftpConnection{
 		config:       config,
 		logSender:    fmt.Sprintf(`%s "%s@%s"`, sftpFsName, config.Username, config.Endpoint),
 		isConnected:  false,
-		sessions:     map[string]bool{},
+		sessions:     map[string]int{},
 		lastActivity: time.Now().UTC(),
 		signer:       nil,
 	}
-	c.sessions[sessionID] = true
+	c.sessions[sessionID] = 1
 	return c
 }
 
@@ -973,6 +1108,23 @@ func (c *sftpConnection) OpenConnection() error {
 	defer c.mu.Unlock()
 
 	return c.openConnNoLock()
+}
+
+func (c *sftpConnection) getSSHClient(clientConfig *ssh.ClientConfig) (*ssh.Client, net.Conn, error) {
+	conn, err := net.DialTimeout("tcp", c.config.Endpoint, clientConfig.Timeout)
+	if err != nil {
+		return nil, nil, fmt.Errorf("sftpfs: unable to connect: %w", err)
+	}
+	if err := conn.SetDeadline(time.Now().Add(clientConfig.Timeout)); err != nil {
+		conn.Close()
+		return nil, nil, fmt.Errorf("sftpfs: unable to set the connection deadline: %w", err)
+	}
+	clientConn, chans, reqs, err := ssh.NewClientConn(conn, c.config.Endpoint, clientConfig)
+	if err != nil {
+		// NewClientConn closes conn on handshake failure
+		return nil, nil, fmt.Errorf("sftpfs: unable to connect: %w", err)
+	}
+	return ssh.NewClient(clientConn, chans, reqs), conn, nil
 }
 
 func (c *sftpConnection) openConnNoLock() error {
@@ -999,17 +1151,15 @@ func (c *sftpConnection) openConnNoLock() error {
 				}
 			}
 			if len(c.config.Fingerprints) > 0 {
-				for _, provided := range c.config.Fingerprints {
-					if provided == fp {
-						return nil
-					}
+				if slices.Contains(c.config.Fingerprints, fp) {
+					return nil
 				}
 				return fmt.Errorf("invalid fingerprint %q", fp)
 			}
 			logger.Log(logger.LevelWarn, c.logSender, "", "login without host key validation, please provide at least a fingerprint!")
 			return nil
 		},
-		Timeout:       15 * time.Second,
+		Timeout:       sftpConnectTimeout,
 		ClientVersion: fmt.Sprintf("SSH-2.0-%s", version.GetServerVersion("_", false)),
 	}
 	if c.signer != nil {
@@ -1024,14 +1174,27 @@ func (c *sftpConnection) openConnNoLock() error {
 	clientConfig.Ciphers = append(supportedAlgos.Ciphers, ssh.InsecureCipherAES128CBC)
 	clientConfig.KeyExchanges = append(supportedAlgos.KeyExchanges, insecureAlgos.KeyExchanges...)
 	clientConfig.MACs = append(supportedAlgos.MACs, insecureAlgos.MACs...)
-	sshClient, err := ssh.Dial("tcp", c.config.Endpoint, clientConfig)
+	sshClient, conn, err := c.getSSHClient(clientConfig)
 	if err != nil {
-		return fmt.Errorf("sftpfs: unable to connect: %w", err)
+		return err
+	}
+	deadline := time.Now().Add(clientConfig.Timeout)
+	if err := conn.SetDeadline(deadline); err != nil {
+		sshClient.Close()
+		return fmt.Errorf("sftpfs: unable to set the connection deadline: %w", err)
 	}
 	sftpClient, err := sftp.NewClient(sshClient, c.getClientOptions()...)
 	if err != nil {
 		sshClient.Close()
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("sftpfs: opening the sftp channel timed out after %s: %w", clientConfig.Timeout, err)
+		}
 		return fmt.Errorf("sftpfs: unable to create SFTP client: %w", err)
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		sshClient.Close()
+		sftpClient.Close()
+		return fmt.Errorf("sftpfs: unable to reset the connection deadline: %w", err)
 	}
 	c.sshClient = sshClient
 	c.sftpClient = sftpClient
@@ -1116,49 +1279,55 @@ func (c *sftpConnection) Close() error {
 	defer c.mu.Unlock()
 
 	logger.Debug(c.logSender, "", "closing connection")
-	var sftpErr, sshErr error
-	if c.sftpClient != nil {
-		sftpErr = c.sftpClient.Close()
-	}
+	var sshErr error
 	if c.sshClient != nil {
 		sshErr = c.sshClient.Close()
 	}
-	if sftpErr != nil {
-		return sftpErr
+	if c.sftpClient != nil {
+		c.sftpClient.Close()
 	}
 	c.isConnected = false
 	return sshErr
 }
 
 func (c *sftpConnection) AddSession(sessionID string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.sessionsMu.Lock()
+	defer c.sessionsMu.Unlock()
 
-	c.sessions[sessionID] = true
-	logger.Debug(c.logSender, "", "added session %s, active sessions: %d", sessionID, len(c.sessions))
+	c.sessions[sessionID]++
+	logger.Debug(c.logSender, "", "added session %s, active sessions: %d, ref count: %d",
+		sessionID, len(c.sessions), c.sessions[sessionID])
 }
 
 func (c *sftpConnection) RemoveSession(sessionID string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.sessionsMu.Lock()
+	defer c.sessionsMu.Unlock()
 
-	delete(c.sessions, sessionID)
-	logger.Debug(c.logSender, "", "removed session %s, active sessions: %d", sessionID, len(c.sessions))
-	if len(c.sessions) == 0 {
-		c.lastActivity = time.Now().UTC()
+	if count, ok := c.sessions[sessionID]; ok {
+		if count > 1 {
+			c.sessions[sessionID]--
+			logger.Debug(c.logSender, "", "decremented session %s, remaining refs: %d, active sessions: %d",
+				sessionID, c.sessions[sessionID], len(c.sessions))
+		} else {
+			delete(c.sessions, sessionID)
+			logger.Debug(c.logSender, "", "removed session %s, active sessions: %d", sessionID, len(c.sessions))
+		}
+		if len(c.sessions) == 0 {
+			c.lastActivity = time.Now().UTC()
+		}
 	}
 }
 
 func (c *sftpConnection) ActiveSessions() int {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.sessionsMu.RLock()
+	defer c.sessionsMu.RUnlock()
 
 	return len(c.sessions)
 }
 
 func (c *sftpConnection) GetLastActivity() time.Time {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.sessionsMu.RLock()
+	defer c.sessionsMu.RUnlock()
 
 	if len(c.sessions) > 0 {
 		return time.Now().UTC()
@@ -1248,4 +1417,30 @@ func (c *sftpConnectionsCache) Cleanup() {
 	}
 
 	c.RUnlock()
+}
+
+type sftpDirLister struct {
+	d *sftp.Dir
+}
+
+func (l *sftpDirLister) Next(limit int) ([]os.FileInfo, error) {
+	if limit <= 0 {
+		return nil, errInvalidDirListerLimit
+	}
+	ctx, cancelFn := context.WithTimeout(context.Background(), sftpDirListTimeout)
+	defer cancelFn()
+
+	files, err := l.d.ReaddirContext(ctx, limit)
+	validIdx := 0
+	for _, fi := range files {
+		if addressesEntry(fi.Name()) {
+			files[validIdx] = fi
+			validIdx++
+		}
+	}
+	return files[:validIdx], err
+}
+
+func (l *sftpDirLister) Close() error {
+	return l.d.Close()
 }

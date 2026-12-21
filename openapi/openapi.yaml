@@ -29,7 +29,11 @@ info:
     SFTPGo supports groups to simplify the administration of multiple accounts by letting you assign settings once to a group, instead of multiple times to each individual user.
     The SFTPGo WebClient allows end users to change their credentials, browse and manage their files in the browser and setup two-factor authentication which works with Authy, Google Authenticator and other compatible apps.
     From the WebClient each authorized user can also create HTTP/S links to externally share files and folders securely, by setting limits to the number of downloads/uploads, protecting the share with a password, limiting access by source IP address, setting an automatic expiration date.
+<<<<<<< HEAD
   version: v2.7.6
+=======
+  version: v2.8.0
+>>>>>>> refs/upstream-tags/v2.8.0
   contact:
     name: API support
     url: 'https://github.com/drakkan/sftpgo'
@@ -106,8 +110,9 @@ paths:
         - BasicAuth: []
       tags:
         - public shares
+      deprecated: true
       summary: Upload one or more files to the shared path
-      description: The share must be defined with the write scope and the associated user must have the upload permission
+      description: 'The share must be defined with the write scope and the associated user must have the upload permission. The uploaded files are written to temporary files on the server before being stored. Deprecated, use "/shares/{id}/{fileName}"'
       operationId: upload_to_share
       requestBody:
         content:
@@ -736,7 +741,7 @@ paths:
       tags:
         - connections
       summary: Get connections details
-      description: Returns the active users and info about their current uploads/downloads
+      description: Returns the active users and info about their current uploads/downloads. An authenticated SSH connection with no open SFTP, SCP or SSH command session is listed with protocol `SSH` and no command
       operationId: get_connections
       responses:
         '200':
@@ -1570,7 +1575,7 @@ paths:
       tags:
         - folders
       summary: Delete folder
-      description: Deletes an existing folder
+      description: Deletes an existing folder. A folder referenced by users or groups cannot be deleted, remove the references first
       operationId: delete_folder
       responses:
         '200':
@@ -1762,7 +1767,7 @@ paths:
       tags:
         - groups
       summary: Delete group
-      description: Deletes an existing group
+      description: Deletes an existing group. A group referenced by users or admins cannot be deleted, remove the references first
       operationId: delete_group
       responses:
         '200':
@@ -1942,7 +1947,7 @@ paths:
       tags:
         - roles
       summary: Delete role
-      description: Deletes an existing role
+      description: Deletes an existing role. A role referenced by users or admins cannot be deleted, remove the references first
       operationId: delete_role
       responses:
         '200':
@@ -2891,7 +2896,7 @@ paths:
               schema:
                 type: object
                 properties:
-                  mesage:
+                  message:
                     type: string
                     example: 'API key created. This is the only time the API key is visible, please save it.'
                   key:
@@ -4525,8 +4530,9 @@ paths:
     post:
       tags:
         - user APIs
+      deprecated: true
       summary: Upload files
-      description: Upload one or more files for the logged in user
+      description: 'Upload one or more files for the logged in user. The uploaded files are written to temporary files on the server before being stored. Deprecated, use "files/upload"'
       operationId: create_user_files
       parameters:
         - in: query
@@ -4869,11 +4875,11 @@ components:
           * `rename_files` - rename files is allowed
           * `rename_dirs` - rename directories is allowed
           * `create_dirs` - create directories is allowed
-          * `create_symlinks` - create links is allowed
+          * `create_symlinks` - accepted for compatibility, without effect: clients cannot create symbolic links
           * `chmod` changing file or directory permissions is allowed
           * `chown` changing file or directory owner and group is allowed
           * `chtimes` changing file or directory access and modification time is allowed
-          * `copy`, copying files or directories is allowed
+          * `copy`, server-side copy of files or directories is allowed (REST API, WebClient and the `sftpgo-copy` SSH command)
     AdminPermissions:
       type: string
       enum:
@@ -5393,6 +5399,11 @@ components:
         tls_username:
           type: string
           description: 'defines the TLS certificate field to use as username. For FTP clients it must match the name provided using the "USER" command. For WebDAV, if no username is provided, the CN will be used as username. For WebDAV clients it must match the implicit or provided username. Ignored if mutual TLS is disabled. Currently the only supported value is `CommonName`'
+        tls_certs:
+          type: array
+          items:
+            type: string
+          description: 'allowed TLS client certificates in PEM format. If set, they are checked before tls_username'
         hooks:
           $ref: '#/components/schemas/HooksFilter'
         disable_fs_checks:
@@ -5552,8 +5563,11 @@ components:
           description: 'Set this to "true" to force the request to use path-style addressing, i.e., "http://s3.amazonaws.com/BUCKET/KEY". By default, the S3 client will use virtual hosted bucket addressing when possible ("http://BUCKET.s3.amazonaws.com/KEY")'
         key_prefix:
           type: string
-          description: 'key_prefix is similar to a chroot directory for a local filesystem. If specified the user will only see contents that starts with this prefix and so you can restrict access to a specific virtual folder. The prefix, if not empty, must not start with "/" and must end with "/". If empty the whole bucket contents will be available'
+          description: 'key_prefix is similar to a chroot directory for a local filesystem. If specified the user will only see contents that starts with this prefix and so you can restrict access to a specific virtual folder. The prefix is normalized on save: a leading "/" is removed and a trailing "/" is added; a non-empty value that resolves to the storage root is rejected. If empty the whole bucket contents will be available'
           example: folder/subfolder/
+        skip_tls_verify:
+          type: boolean
+          description: 'if enabled the S3 client accepts any TLS certificate presented by the server and any host name in that certificate. In this mode, TLS is susceptible to man-in-the-middle attacks. This should be used only for testing.'
       description: S3 Compatible Object Storage configuration details
     GCSConfig:
       type: object
@@ -5579,7 +5593,7 @@ components:
           description: 'The ACL to apply to uploaded objects. Leave empty to use the default ACL. For more information and available ACLs, refer to the JSON API here: https://cloud.google.com/storage/docs/access-control/lists#predefined-acl'
         key_prefix:
           type: string
-          description: 'key_prefix is similar to a chroot directory for a local filesystem. If specified the user will only see contents that starts with this prefix and so you can restrict access to a specific virtual folder. The prefix, if not empty, must not start with "/" and must end with "/". If empty the whole bucket contents will be available'
+          description: 'key_prefix is similar to a chroot directory for a local filesystem. If specified the user will only see contents that starts with this prefix and so you can restrict access to a specific virtual folder. The prefix is normalized on save: a leading "/" is removed and a trailing "/" is added; a non-empty value that resolves to the storage root is rejected. If empty the whole bucket contents will be available'
           example: folder/subfolder/
         upload_part_size:
           type: integer
@@ -5624,7 +5638,7 @@ components:
             - Cool
         key_prefix:
           type: string
-          description: 'key_prefix is similar to a chroot directory for a local filesystem. If specified the user will only see contents that starts with this prefix and so you can restrict access to a specific virtual folder. The prefix, if not empty, must not start with "/" and must end with "/". If empty the whole container contents will be available'
+          description: 'key_prefix is similar to a chroot directory for a local filesystem. If specified the user will only see contents that starts with this prefix and so you can restrict access to a specific virtual folder. The prefix is normalized on save: a leading "/" is removed and a trailing "/" is added; a non-empty value that resolves to the storage root is rejected. If empty the whole container contents will be available'
           example: folder/subfolder/
         use_emulator:
           type: boolean
@@ -5722,7 +5736,7 @@ components:
             - 1
           description: |
              Defines how to check if this config points to the same server as another config. If different configs point to the same server the renaming between the fs configs is allowed:
-              * `0` username and endpoint must match. This is the default
+              * `0` username, API key and endpoint must match. This is the default
               * `1` only the endpoint must match
     FilesystemConfig:
       type: object
@@ -5775,6 +5789,11 @@ components:
           items:
             type: string
           description: list of usernames associated with this virtual folder
+        groups:
+          type: array
+          items:
+            type: string
+          description: list of group names associated with this virtual folder
         filesystem:
           $ref: '#/components/schemas/FilesystemConfig'
       description: 'Defines the filesystem for the virtual folder and the used quota limits. The same folder can be shared among multiple users and each user can have different quota limits or a different virtual path.'
@@ -5788,11 +5807,15 @@ components:
             quota_size:
               type: integer
               format: int64
-              description: 'Quota as size in bytes. 0 means unlimited, -1 means included in user quota. Please note that quota is updated if files are added/removed via SFTPGo otherwise a quota scan or a manual quota update is needed'
+              description: 'Quota as size in bytes. 0 means unlimited, -1 means included in user quota. Quota applies to the whole folder, so every mapping of the same folder uses the same limits. Please note that quota is updated if files are added/removed via SFTPGo otherwise a quota scan or a manual quota update is needed'
             quota_files:
               type: integer
               format: int32
-              description: 'Quota as number of files. 0 means unlimited, , -1 means included in user quota. Please note that quota is updated if files are added/removed via SFTPGo otherwise a quota scan or a manual quota update is needed'
+              description: 'Quota as number of files. 0 means unlimited, -1 means included in user quota. Quota applies to the whole folder, so every mapping of the same folder uses the same limits. Please note that quota is updated if files are added/removed via SFTPGo otherwise a quota scan or a manual quota update is needed'
+            subpath:
+              type: string
+              maxLength: 191
+              description: 'Re-roots the mapping: the mount at `virtual_path` serves the folder starting from this sub-path. Canonical POSIX path with a leading slash. Supported for local, encrypted, S3, GCS, Azure Blob and SFTP folders. On group mappings the `%username%` and `%role%` placeholders are supported.'
           required:
             - virtual_path
       description: 'A virtual folder is a mapping between a SFTPGo virtual path and a filesystem path outside the user home directory. The specified paths must be absolute and the virtual path cannot be "/", it must be a sub directory. The parent directory for the specified virtual path must exist. SFTPGo will try to automatically create any missing parent directory for the configured virtual folders at user login.'
@@ -6078,6 +6101,16 @@ components:
             type: string
             example: ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEUWwDwEWhTbF0MqAsp/oXK1HR2cElhM8oo1uVmL3ZeDKDiTm4ljMr92wfTgIGDqIoxmVqgYIkAOAhuykAVWBzc= user@host
             description: Public keys in OpenSSH format
+        additional_emails:
+          type: array
+          items:
+            type: string
+            format: email
+        tls_certs:
+          type: array
+          items:
+            type: string
+          description: 'TLS client certificates in PEM format'
     APIKey:
       type: object
       properties:
@@ -6187,6 +6220,10 @@ components:
           type: integer
           format: int64
           description: last client activity as unix timestamp in milliseconds
+        current_time:
+          type: integer
+          format: int64
+          description: server time, when the status was collected, as unix timestamp in milliseconds
         protocol:
           type: string
           enum:
@@ -6298,6 +6335,12 @@ components:
           description: the port used for serving requests
         enable_https:
           type: boolean
+        certificate_file:
+          type: string
+          description: 'path to the certificate for this binding, if empty the global one is used'
+        certificate_key_file:
+          type: string
+          description: 'path to the private key matching certificate_file, if empty the global one is used'
         min_tls_version:
           $ref: '#/components/schemas/TLSVersions'
         client_auth_type:
@@ -6308,14 +6351,37 @@ components:
           items:
             type: string
           description: 'List of supported cipher suites for TLS version 1.2. If empty  a default list of secure cipher suites is used, with a preference order based on hardware performance'
+        tls_protocols:
+          type: array
+          items:
+            type: string
+          description: 'HTTP protocols enabled, in preference order. Supported values: `http/1.1`, `h2`'
         prefix:
           type: string
           description: 'Prefix for WebDAV resources, if empty WebDAV resources will be available at the `/` URI'
+        proxy_mode:
+          type: integer
+          enum:
+            - 0
+            - 1
+          description: |
+            Proxy mode:
+              * `0` - use the binding specific client IP proxy headers configuration
+              * `1` - use the common proxy protocol configuration
         proxy_allowed:
           type: array
           items:
             type: string
           description: 'List of IP addresses and IP ranges allowed to set proxy headers'
+        client_ip_proxy_header:
+          type: string
+          description: 'Allowed client IP proxy header such as `X-Forwarded-For`, `X-Real-IP`'
+        client_ip_header_depth:
+          type: integer
+          description: 'Position, starting from the right, of the client IP to trust in headers containing multiple IP addresses. 0 means the rightmost one'
+        disable_www_auth_header:
+          type: boolean
+          description: 'If enabled, the WWW-Authenticate header is not added after an authentication error'
     PassiveIPOverride:
       type: object
       properties:
@@ -6348,6 +6414,12 @@ components:
               * `0` - clear or explicit TLS
               * `1` - explicit TLS required
               * `2` - implicit TLS
+        certificate_file:
+          type: string
+          description: 'path to the certificate for this binding, if empty the global one is used'
+        certificate_key_file:
+          type: string
+          description: 'path to the private key matching certificate_file, if empty the global one is used'
         min_tls_version:
           $ref: '#/components/schemas/TLSVersions'
         force_passive_ip:
@@ -6357,6 +6429,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/PassiveIPOverride'
+        passive_host:
+          type: string
+          description: 'Hostname for passive connections, resolved each time a passive connection is requested'
         client_auth_type:
           type: integer
           description: 1 means that client certificate authentication is required in addition to FTP authentication
@@ -6383,15 +6458,6 @@ components:
             Active connections security:
               * `0` - require matching peer IP addresses of control and data connection
               * `1` - disable any checks
-        ignore_ascii_transfer_type:
-          type: integer
-          enum:
-            - 0
-            - 1
-          description: |
-            Ignore client requests to perform ASCII translations:
-              * `0` - ASCII translations are enabled
-              * `1` - ASCII translations are silently ignored
         debug:
           type: boolean
           description: 'If enabled any FTP command will be logged'
@@ -6767,6 +6833,13 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Role'
+        ip_lists:
+          type: array
+          items:
+            $ref: '#/components/schemas/IPListEntry'
+        configs:
+          type: object
+          description: 'configurations stored in the data provider (SFTP, SMTP, ACME, branding)'
         version:
           type: integer
     PwdChange:
@@ -7192,6 +7265,10 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ConditionPattern'
+          description: >-
+            Virtual path patterns to match. On Windows and macOS local storage, pattern and path
+            are compared in lowercase ASCII: ranges work as expected when written with letters of one
+            case, e.g. "[a-z]" or "[A-Z]"
         protocols:
           type: array
           items:

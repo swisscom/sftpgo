@@ -96,13 +96,16 @@ func (d *dbDefender) AddEvent(ip, protocol string, event HostEvent) bool {
 	}
 
 	score := d.getScore(event)
+	if score == 0 {
+		return false
+	}
 
 	host, err := dataprovider.AddDefenderEvent(ip, score, d.getStartObservationTime())
 	if err != nil {
 		return false
 	}
 	d.logEvent(ip, protocol, event, host.Score)
-	if host.Score > d.config.Threshold {
+	if host.Score >= d.config.Threshold {
 		d.logBan(ip, protocol)
 		banTime := time.Now().Add(time.Duration(d.config.BanTime) * time.Minute)
 		err = dataprovider.SetDefenderBanTime(ip, util.GetTimeAsMsSinceEpoch(banTime))

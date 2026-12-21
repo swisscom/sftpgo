@@ -96,8 +96,10 @@ func getTokenDuration(audience tokenAudience) time.Duration {
 		return apiTokenDuration
 	case tokenAudienceWebAdmin, tokenAudienceWebClient:
 		return cookieTokenDuration
-	case tokenAudienceWebAdminPartial, tokenAudienceWebClientPartial, tokenAudienceOAuth2:
+	case tokenAudienceWebAdminPartial, tokenAudienceWebClientPartial:
 		return 5 * time.Minute
+	case tokenAudienceOAuth2:
+		return 10 * time.Minute
 	default:
 		logger.Error(logSender, "", "token duration not handled for audience: %q", audience)
 		return 20 * time.Minute
@@ -189,7 +191,21 @@ func invalidateToken(r *http.Request) error {
 	if token.ID == "" {
 		return errInvalidToken
 	}
+<<<<<<< HEAD
 	return invalidatedJWTTokens.Add(token.ID, token.Expiry.Time().Add(1*time.Minute).UTC())
+=======
+	return invalidatedJWTTokens.Add(token.ID, getTokenInvalidationExpiry(token))
+}
+
+func getTokenInvalidationExpiry(token *jwt.Claims) time.Time {
+	expiresAt := token.Expiry.Time()
+	if token.HasAnyAudience([]string{tokenAudienceWebAdmin, tokenAudienceWebClient}) {
+		if renewedExpiry := time.Now().Add(cookieTokenDuration); renewedExpiry.After(expiresAt) {
+			expiresAt = renewedExpiry
+		}
+	}
+	return expiresAt.Add(1 * time.Minute).UTC()
+>>>>>>> refs/upstream-tags/v2.8.0
 }
 
 func getUserFromToken(r *http.Request) *dataprovider.User {
@@ -402,7 +418,12 @@ func validateIPForToken(token *jwt.Claims, ip string) error {
 }
 
 func checkTokenSignature(r *http.Request, token *jwt.Claims) error {
+	// OIDC sessions are checked against the account signature in validateOIDCToken
 	if _, ok := r.Context().Value(oidcTokenKey).(string); ok {
+		return nil
+	}
+	// the tokens issued by checkNodeToken have no account signature
+	if token.NodeID != "" {
 		return nil
 	}
 	var err error

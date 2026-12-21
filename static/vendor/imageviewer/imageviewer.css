@@ -51,6 +51,15 @@
     opacity: 1;
 }
 
+<<<<<<< HEAD
+=======
+.iv-btn:focus-visible {
+    opacity: 1;
+    outline: 2px solid #fff;
+    outline-offset: -2px;
+}
+
+>>>>>>> refs/upstream-tags/v2.8.0
 .iv-btn:disabled {
     opacity: 0.3;
     cursor: default;

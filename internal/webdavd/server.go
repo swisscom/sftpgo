@@ -71,7 +71,7 @@ func (s *webDavServer) listenAndServe(compressor *middleware.Compressor) error {
 			OptionsSuccessStatus: s.config.Cors.OptionsSuccessStatus,
 			AllowPrivateNetwork:  s.config.Cors.AllowPrivateNetwork,
 		})
-		handler = c.Handler(handler)
+		handler = setRequestDeadlines(c.Handler(handler))
 	}
 	httpServer.Handler = handler
 	if mgr := certMgr.Load(); mgr != nil && s.binding.EnableHTTPS {
@@ -123,11 +123,15 @@ func (s *webDavServer) verifyTLSConnection(state tls.ConnectionState) error {
 			return errors.New("TLS connection cannot be verified: unable to get verification chain")
 		}
 		for _, verifiedChain := range state.VerifiedChains {
+<<<<<<< HEAD
 			var caCrt *x509.Certificate
 			if len(verifiedChain) > 0 {
 				caCrt = verifiedChain[len(verifiedChain)-1]
 			}
 			if mgr.IsRevoked(clientCrt, caCrt) {
+=======
+			if mgr.IsChainRevoked(verifiedChain) {
+>>>>>>> refs/upstream-tags/v2.8.0
 				logger.Debug(logSender, "", "tls handshake error, client certificate %q has been revoked", clientCrtName)
 				return common.ErrCrtRevoked
 			}
@@ -137,7 +141,7 @@ func (s *webDavServer) verifyTLSConnection(state tls.ConnectionState) error {
 	return nil
 }
 
-// returns true if we have to handle a HEAD response, for a directory, ourself
+// returns true if we have to handle a HEAD/GET response, for a directory, ourself
 func (s *webDavServer) checkRequestMethod(ctx context.Context, r *http.Request, connection *Connection) bool {
 	// see RFC4918, section 9.4
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
@@ -147,13 +151,7 @@ func (s *webDavServer) checkRequestMethod(ctx context.Context, r *http.Request, 
 		}
 		info, err := connection.Stat(ctx, p)
 		if err == nil && info.IsDir() {
-			if r.Method == http.MethodHead {
-				return true
-			}
-			r.Method = "PROPFIND"
-			if r.Header.Get("Depth") == "" {
-				r.Header.Add("Depth", "1")
-			}
+			return true
 		}
 	}
 	return false
@@ -173,17 +171,28 @@ func (s *webDavServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		time.Now().Add(60*time.Second),
 		time.Now().Add(60*time.Second),
 	)
+	if r.ProtoMajor == 1 {
+		defer func() {
+			responseControllerDeadlines(
+				http.NewResponseController(w),
+				time.Now().Add(60*time.Second),
+				time.Now().Add(60*time.Second),
+			)
+		}()
+	}
 	w.Header().Set("Server", version.GetServerVersion("/", false))
 	ipAddr := s.checkRemoteAddress(r)
 
 	common.Connections.AddClientConnection(ipAddr)
-	defer common.Connections.RemoveClientConnection(ipAddr)
 
 	if err := common.Connections.IsNewConnectionAllowed(ipAddr, common.ProtocolWebDAV); err != nil {
+		common.Connections.RemoveClientConnection(ipAddr)
 		logger.Log(logger.LevelDebug, common.ProtocolWebDAV, "", "connection not allowed from ip %q: %v", ipAddr, err)
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
+	defer common.Connections.RemoveClientConnection(ipAddr)
+
 	if common.IsBanned(ipAddr, common.ProtocolWebDAV) {
 		http.Error(w, common.ErrConnectionDenied.Error(), http.StatusForbidden)
 		return
@@ -251,11 +260,26 @@ func (s *webDavServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	dataprovider.UpdateLastLogin(&user)
 
 	if s.checkRequestMethod(ctx, r, connection) {
+<<<<<<< HEAD
 		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 		w.WriteHeader(http.StatusMultiStatus)
 		_, _ = w.Write([]byte(""))
 		writeLog(r, http.StatusMultiStatus, nil)
+=======
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte("OK\r\n"))
+		}
+		writeLog(r, http.StatusOK, nil)
+>>>>>>> refs/upstream-tags/v2.8.0
 		return
+	}
+
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodPost:
+		w.Header().Set("Content-Disposition", "attachment")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox")
 	}
 
 	handler := webdav.Handler{
@@ -263,6 +287,7 @@ func (s *webDavServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		FileSystem: connection,
 		LockSystem: lockSystem,
 		Logger:     writeLog,
+		CleanPath:  util.CleanPath,
 	}
 	handler.ServeHTTP(w, r.WithContext(ctx))
 }
@@ -320,8 +345,10 @@ func (s *webDavServer) authenticate(r *http.Request, ip string) (dataprovider.Us
 				dataprovider.CacheWebDAVUser(cachedUser)
 				return cachedUser.User, false, cachedUser.LockSystem, loginMethod, nil
 			}
-			updateLoginMetrics(&cachedUser.User, ip, loginMethod, dataprovider.ErrInvalidCredentials, r)
-			return user, false, nil, loginMethod, dataprovider.ErrInvalidCredentials
+			if cu == nil {
+				updateLoginMetrics(&cachedUser.User, ip, loginMethod, dataprovider.ErrInvalidCredentials, r)
+				return user, false, nil, loginMethod, dataprovider.ErrInvalidCredentials
+			}
 		}
 	}
 	user, loginMethod, err = dataprovider.CheckCompositeCredentials(username, password, ip, loginMethod,
@@ -390,6 +417,17 @@ func (s *webDavServer) checkRemoteAddress(r *http.Request) string {
 	return ipAddr
 }
 
+func setRequestDeadlines(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		responseControllerDeadlines(
+			http.NewResponseController(w),
+			time.Now().Add(60*time.Second),
+			time.Now().Add(60*time.Second),
+		)
+		next.ServeHTTP(w, r)
+	})
+}
+
 func responseControllerDeadlines(rc *http.ResponseController, read, write time.Time) {
 	if err := rc.SetReadDeadline(read); err != nil {
 		logger.Error(logSender, "", "unable to set read timeout to %s: %v", read, err)
@@ -454,7 +492,8 @@ func updateLoginMetrics(user *dataprovider.User, ip, loginMethod string, err err
 		logger.LoginLog(user.Username, ip, loginMethod, common.ProtocolWebDAV, "", r.UserAgent(), r.TLS != nil, "")
 		plugin.Handler.NotifyLogEvent(notifier.LogEventTypeLoginOK, common.ProtocolWebDAV, user.Username, ip, "", nil)
 		common.DelayLogin(nil)
-	} else if err != common.ErrInternalFailure && err != common.ErrNoCredentials {
+	} else if err != common.ErrInternalFailure && err != common.ErrNoCredentials &&
+		!dataprovider.IsAccountConfigError(err) {
 		logger.ConnectionFailedLog(user.Username, ip, loginMethod, common.ProtocolWebDAV, err.Error())
 		event := common.HostEventLoginFailed
 		logEv := notifier.LogEventTypeLoginFailed

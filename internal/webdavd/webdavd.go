@@ -21,6 +21,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+<<<<<<< HEAD
+=======
+	"runtime"
+>>>>>>> refs/upstream-tags/v2.8.0
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -46,10 +50,18 @@ const (
 )
 
 var (
+<<<<<<< HEAD
 	certMgr         atomic.Pointer[common.CertManager]
 	serviceStatus   ServiceStatus
 	serviceStatusMu sync.RWMutex
 	timeFormats     = []string{
+=======
+	certMgr               atomic.Pointer[common.CertManager]
+	serviceStatus         ServiceStatus
+	serviceStatusMu       sync.RWMutex
+	customMimeTypeMapping map[string]string
+	timeFormats           = []string{
+>>>>>>> refs/upstream-tags/v2.8.0
 		http.TimeFormat,
 		"Mon, _2 Jan 2006 15:04:05 GMT",
 		time.RFC850,
@@ -96,10 +108,8 @@ func (c *UsersCacheConfig) getExpirationTime() time.Time {
 	return time.Time{}
 }
 
-// MimeCacheConfig defines the cache configuration for mime types
+// MimeCacheConfig defines the configuration for mime types
 type MimeCacheConfig struct {
-	Enabled        bool                `json:"enabled" mapstructure:"enabled"`
-	MaxSize        int                 `json:"max_size" mapstructure:"max_size"`
 	CustomMappings []CustomMimeMapping `json:"custom_mappings" mapstructure:"custom_mappings"`
 }
 
@@ -327,19 +337,11 @@ func (c *Configuration) Initialize(configDir string) error {
 		return err
 	}
 	logger.Info(logSender, "", "initializing WebDAV server with config %+v", *c)
-	mimeTypeCache = mimeCache{
-		maxSize:   c.Cache.MimeTypes.MaxSize,
-		mimeTypes: make(map[string]string),
-	}
-	if !c.Cache.MimeTypes.Enabled {
-		mimeTypeCache.maxSize = 0
-	} else {
-		customMimeTypeMapping = make(map[string]string)
-		for _, m := range c.Cache.MimeTypes.CustomMappings {
-			if m.Mime != "" {
-				logger.Debug(logSender, "", "adding custom mime mapping for extension %q, mime type %q", m.Ext, m.Mime)
-				customMimeTypeMapping[m.Ext] = m.Mime
-			}
+	customMimeTypeMapping = make(map[string]string)
+	for _, m := range c.Cache.MimeTypes.CustomMappings {
+		if m.Mime != "" {
+			logger.Debug(logSender, "", "adding custom mime mapping for extension %q, mime type %q", m.Ext, m.Mime)
+			customMimeTypeMapping[m.Ext] = m.Mime
 		}
 	}
 

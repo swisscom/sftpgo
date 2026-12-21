@@ -81,9 +81,30 @@ concept**:
 - Generic best-practice or compliance-scanner checklist items (TLS version,
   cookie flags, version disclosure, directory listing) with no demonstrated
   code-level security impact.
+<<<<<<< HEAD
 - Theoretical findings with no demonstrated, realistic impact.
 - Issues that depend only on access the reporter already legitimately has,
   without additional impact.
+=======
+- Behavior that works as described in the
+  [documentation](https://docs.sftpgo.com/latest/) (Markdown sources in the
+  [docs repository](https://github.com/sftpgo/docs)).
+- Theoretical findings with no demonstrated, realistic impact.
+- Issues that depend only on access the reporter already legitimately has,
+  without additional impact.
+- Access to data or credentials by an administrator holding any of the
+  `add_users`, `edit_users`, `manage_groups` or `manage_folders` permissions,
+  whatever its role. These permissions set home directories, mapped paths and
+  storage configurations, endpoints included, so they reach all the storage
+  and files SFTPGo can access, its own configuration and database included,
+  the credentials stored in those configurations and the cloud identity the
+  SFTPGo process runs with: grant them only to fully trusted
+  administrators. Hiding stored secrets from these administrators in the REST
+  API and WebAdmin, and encrypting them at rest with a KMS master key, are
+  not boundaries against them. The limits that the documentation describes on
+  which accounts and settings an administrator can view or change through the
+  REST API and WebAdmin remain in scope.
+>>>>>>> refs/upstream-tags/v2.8.0
 
 The distinction is the nature of the issue, not the volume of documentation or
 the presence of a screenshot: a flaw in SFTPGo's code is in scope even if a
@@ -93,7 +114,11 @@ hardening control is not in scope, even with a generic demonstration.
 Out-of-scope reports are still welcome as ordinary improvement suggestions —
 they are triaged as normal hardening work rather than security advisories. The
 available hardening controls, and how to configure them, are described in the
+<<<<<<< HEAD
 documentation.
+=======
+[documentation](https://docs.sftpgo.com/latest/).
+>>>>>>> refs/upstream-tags/v2.8.0
 
 ## Filesystem and Storage Trust Model
 
@@ -104,6 +129,7 @@ normalized and symbolic links are resolved so that a link pointing outside the
 root is rejected rather than followed. This is a userspace check layered on the
 storage, not an operating-system chroot.
 
+<<<<<<< HEAD
 A **deterministic** failure of it — a request path or a persistent symbolic link
 that escapes the root and is not rejected — is a path-traversal flaw in SFTPGo
 and is in scope; please report it. The timing window inherent to any userspace
@@ -134,6 +160,24 @@ scope** as security advisories:
   Whether the link was placed externally on the storage (see above) or created
   through SFTPGo by an authorized user, reaching a restricted directory this way
   is an operator-owned or external-storage outcome, not a code flaw.
+=======
+A **deterministic** failure of it — a request path or a symbolic link that
+escapes the root and is not rejected — is a path-traversal flaw in SFTPGo and is
+in scope; please report it. The timing window inherent to any userspace
+resolve-then-operate model is, by contrast, a known limitation rather than a
+separate vulnerability: clients cannot create symbolic links, and the service
+account's own operating-system permissions remain the underlying boundary.
+
+The layout of the storage beneath the user's root is trusted. Links, bind
+mounts, junctions and hard links placed on the storage outside SFTPGo are
+followed by the operating system, and per-directory permissions and file
+pattern filters apply to the virtual path the client requests, not to the
+location it resolves to. These effects are described in the
+[local filesystem documentation](https://docs.sftpgo.com/latest/localfs/) and
+are out of scope as security advisories, even when a redirect leads outside the
+user's root: placing one requires access to the storage beyond the SFTPGo
+boundary.
+>>>>>>> refs/upstream-tags/v2.8.0
 
 ## AI-Assisted and Automated Reports
 

@@ -129,10 +129,12 @@ func checkUserCache() {
 			webDAVUsersCache.remove(user.Username)
 			cachedUserPasswords.Remove(user.Username)
 			delayedQuotaUpdater.resetUserQuota(user.Username)
+			delayedQuotaUpdater.resetUserTransferQuota(user.Username)
 		} else {
 			webDAVUsersCache.swap(&user, "")
 		}
 	}
+	webDAVUsersCache.removeMissing()
 	lastUserCacheUpdate.Store(checkTime)
 	providerLog(logger.LevelDebug, "end user cache check, new update time %v", util.GetTimeFromMsecSinceEpoch(lastUserCacheUpdate.Load()))
 }

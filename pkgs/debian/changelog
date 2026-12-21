@@ -1,3 +1,18 @@
+<<<<<<< HEAD
+=======
+sftpgo (2.7.1-1ppa1) bionic; urgency=medium
+
+  * New upstream release
+
+ -- Nicola Murino <nicola.murino@gmail.com>  Fri, 13 Mar 2026 21:05:12 +0100
+
+sftpgo (2.7.0-1ppa1) bionic; urgency=medium
+
+  * New upstream release
+
+ -- Nicola Murino <nicola.murino@gmail.com>  Thu, 23 Oct 2025 20:05:08 +0200
+
+>>>>>>> refs/upstream-tags/v2.8.0
 sftpgo (2.6.6-1ppa1) bionic; urgency=medium
 
   * New upstream release

@@ -195,7 +195,7 @@ type AdminFilters struct {
 	// Require two factor authentication
 	RequireTwoFactor bool `json:"require_two_factor"`
 	// Time-based one time passwords configuration
-	TOTPConfig AdminTOTPConfig `json:"totp_config,omitempty"`
+	TOTPConfig AdminTOTPConfig `json:"totp_config"`
 	// Recovery codes to use if the user loses access to their second factor auth device.
 	// Each code can only be used once, you should use these codes to login and disable or
 	// reset 2FA for your account
@@ -244,7 +244,7 @@ type Admin struct {
 	Password       string       `json:"password,omitempty"`
 	Email          string       `json:"email,omitempty"`
 	Permissions    []string     `json:"permissions"`
-	Filters        AdminFilters `json:"filters,omitempty"`
+	Filters        AdminFilters `json:"filters"`
 	Description    string       `json:"description,omitempty"`
 	AdditionalInfo string       `json:"additional_info,omitempty"`
 	// Groups membership
@@ -258,6 +258,9 @@ type Admin struct {
 	// Role name. If set the admin can only administer users with the same role.
 	// Role admins cannot be super administrators
 	Role string `json:"role,omitempty"`
+	// plainPassword is true if the password is chosen by the admin itself and so
+	// it is plain text
+	plainPassword bool
 }
 
 // CountUnusedRecoveryCodes returns the number of unused recovery codes
@@ -271,27 +274,39 @@ func (a *Admin) CountUnusedRecoveryCodes() int {
 	return unused
 }
 
+// SetPlainPassword sets a password chosen by the admin itself: it is always
+// treated as plain text and hashed
+func (a *Admin) SetPlainPassword(password string) {
+	a.Password = password
+	a.plainPassword = true
+}
+
 func (a *Admin) hashPassword() error {
-	if a.Password != "" && !util.IsStringPrefixInSlice(a.Password, internalHashPwdPrefixes) {
-		if config.PasswordValidation.Admins.MinEntropy > 0 {
-			if err := passwordvalidator.Validate(a.Password, config.PasswordValidation.Admins.MinEntropy); err != nil {
-				return util.NewI18nError(util.NewValidationError(err.Error()), util.I18nErrorPasswordComplexity)
-			}
-		}
-		if config.PasswordHashing.Algo == HashingAlgoBcrypt {
-			pwd, err := bcrypt.GenerateFromPassword([]byte(a.Password), config.PasswordHashing.BcryptOptions.Cost)
-			if err != nil {
-				return err
-			}
-			a.Password = util.BytesToString(pwd)
-		} else {
-			pwd, err := argon2id.CreateHash(a.Password, argon2Params)
-			if err != nil {
-				return err
-			}
-			a.Password = pwd
+	if a.Password == "" || (!a.plainPassword && util.IsStringPrefixInSlice(a.Password, internalHashPwdPrefixes)) {
+		return nil
+	}
+	if err := ValidatePasswordLength(a.Password); err != nil {
+		return err
+	}
+	if config.PasswordValidation.Admins.MinEntropy > 0 {
+		if err := passwordvalidator.Validate(a.Password, config.PasswordValidation.Admins.MinEntropy); err != nil {
+			return util.NewI18nError(util.NewValidationError(err.Error()), util.I18nErrorPasswordComplexity)
 		}
 	}
+	if config.PasswordHashing.Algo == HashingAlgoBcrypt {
+		pwd, err := bcrypt.GenerateFromPassword([]byte(a.Password), config.PasswordHashing.BcryptOptions.Cost)
+		if err != nil {
+			return err
+		}
+		a.Password = string(pwd)
+	} else {
+		pwd, err := argon2id.CreateHash(a.Password, argon2Params)
+		if err != nil {
+			return err
+		}
+		a.Password = pwd
+	}
+	a.plainPassword = false
 	return nil
 }
 
@@ -518,8 +533,9 @@ func (a *Admin) RenderAsJSON(reload bool) ([]byte, error) {
 		admin.HideConfidentialData()
 		return json.Marshal(admin)
 	}
-	a.HideConfidentialData()
-	return json.Marshal(a)
+	admin := a.getACopy()
+	admin.HideConfidentialData()
+	return json.Marshal(admin)
 }
 
 // HideConfidentialData hides admin confidential data

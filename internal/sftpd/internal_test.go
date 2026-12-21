@@ -17,16 +17,25 @@ package sftpd
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+<<<<<<< HEAD
+=======
+	"sync/atomic"
+>>>>>>> refs/upstream-tags/v2.8.0
 	"testing"
 	"time"
 
@@ -169,6 +178,19 @@ func TestRemoveNonexistentQuotaScan(t *testing.T) {
 	assert.False(t, common.QuotaScans.RemoveUserQuotaScan("username"))
 }
 
+func TestConnectionIDFromSessionID(t *testing.T) {
+	for _, size := range []int{0, 20, sha256.Size, sha512.Size384, sha512.Size} {
+		sessionID := make([]byte, size)
+		_, err := rand.Read(sessionID)
+		assert.NoError(t, err)
+		connID := getConnectionID(sessionID)
+		assert.Equal(t, hex.EncodeToString(sessionID[:min(size, sha256.Size)]), connID)
+		conn := common.NewBaseConnection(fmt.Sprintf("%s_%d", connID, int64(math.MaxInt64)), common.ProtocolSFTP,
+			"", "", dataprovider.User{})
+		assert.LessOrEqual(t, len(conn.GetID()), 100)
+	}
+}
+
 func TestGetOSOpenFlags(t *testing.T) {
 	var flags sftp.FileOpenFlags
 	flags.Write = true
@@ -181,10 +203,18 @@ func TestGetOSOpenFlags(t *testing.T) {
 	// append flag should be ignored to allow resume
 	assert.NotEqual(t, 0, osFlags&os.O_WRONLY)
 	assert.NotEqual(t, 0, osFlags&os.O_EXCL)
+
+	// an append only open is a write without truncation, the flags must not be 0
+	// since vfs.Fs.Create truncates the file in this case
+	assert.Equal(t, os.O_WRONLY, getOSOpenFlags(sftp.FileOpenFlags{Append: true}))
+	assert.Equal(t, os.O_RDWR, getOSOpenFlags(sftp.FileOpenFlags{Read: true, Append: true}))
+	assert.Equal(t, os.O_WRONLY|os.O_CREATE, getOSOpenFlags(sftp.FileOpenFlags{Creat: true}))
+	assert.Equal(t, os.O_WRONLY|os.O_TRUNC, getOSOpenFlags(sftp.FileOpenFlags{Trunc: true}))
+	assert.Equal(t, os.O_RDWR|os.O_CREATE|os.O_TRUNC, getOSOpenFlags(sftp.FileOpenFlags{Read: true, Write: true, Creat: true, Trunc: true}))
 }
 
 func TestUploadResumeInvalidOffset(t *testing.T) {
-	testfile := "testfile" //nolint:goconst
+	testfile := "testfile"
 	file, err := os.Create(testfile)
 	assert.NoError(t, err)
 	user := dataprovider.User{
@@ -225,6 +255,44 @@ func TestUploadResumeInvalidOffset(t *testing.T) {
 
 	err = os.Remove(testfile)
 	assert.NoError(t, err)
+}
+
+func TestUploadWriteOffsetExceedsLimit(t *testing.T) {
+	testfile := filepath.Join(os.TempDir(), "testfile_offset")
+	file, err := os.Create(testfile)
+	require.NoError(t, err)
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username: "testuser",
+			HomeDir:  os.TempDir(),
+		},
+	}
+	fs := vfs.NewOsFs("", os.TempDir(), "", nil)
+	conn := common.NewBaseConnection("", common.ProtocolSFTP, "", "", user)
+	baseTransfer := common.NewBaseTransfer(file, conn, nil, testfile, testfile, "/testfile_offset",
+		common.TransferUpload, 0, 0, 10, 0, true, fs, dataprovider.TransferQuota{})
+	transfer := newTransfer(baseTransfer, nil, nil, nil)
+	n, err := transfer.WriteAt([]byte("test"), 6)
+	assert.NoError(t, err)
+	assert.Equal(t, 4, n)
+	// a few bytes at a far offset must not grow the file beyond the allowed size
+	n, err = transfer.WriteAt([]byte("test"), 1<<30)
+	if assert.Error(t, err) {
+		assert.ErrorIs(t, err, sftp.ErrSSHFxFailure)
+	}
+	assert.Equal(t, 0, n)
+	assert.True(t, conn.IsQuotaExceededError(transfer.ErrTransfer))
+	fi, err := file.Stat()
+	if assert.NoError(t, err) {
+		assert.Equal(t, int64(10), fi.Size())
+	}
+	err = transfer.Close()
+	if assert.Error(t, err) {
+		assert.ErrorIs(t, err, sftp.ErrSSHFxFailure)
+	}
+	// the quota error removed the partial upload
+	assert.NoFileExists(t, testfile)
+	assert.Len(t, conn.GetTransfers(), 0)
 }
 
 func TestReadWriteErrors(t *testing.T) {
@@ -382,7 +450,7 @@ func TestUploadFiles(t *testing.T) {
 
 func TestWithInvalidHome(t *testing.T) {
 	u := dataprovider.User{}
-	u.HomeDir = "home_rel_path" //nolint:goconst
+	u.HomeDir = "home_rel_path"
 	_, err := loginUser(&u, dataprovider.LoginMethodPassword, "", nil)
 	assert.Error(t, err, "login a user with an invalid home_dir must fail")
 
@@ -489,6 +557,17 @@ func TestSSHCommandPath(t *testing.T) {
 
 	sshCommand.args = []string{"-f", "/a space.txt"}
 	assert.Equal(t, "/a space.txt", sshCommand.getDestPath())
+	for _, cmd := range []string{`test '/dir/name'"'"''`, `test "/dir/name'"`, `test /dir/name\'`} {
+		_, args, err := parseCommandPayload(cmd)
+		assert.NoError(t, err)
+		sshCommand.args = args
+		assert.Equal(t, "/dir/name'", sshCommand.getDestPath())
+	}
+	sshCommand.args = []string{"/dir/'"}
+	assert.Equal(t, "/dir/'", sshCommand.getDestPath())
+	sshCommand.args = []string{"\"/dir/name\"", "'/dir/name'/"}
+	assert.Equal(t, "/\"/dir/name\"", sshCommand.getSourcePath())
+	assert.Equal(t, "/'/dir/name'/", sshCommand.getDestPath())
 }
 
 func TestSSHParseCommandPayload(t *testing.T) {
@@ -974,6 +1053,9 @@ func TestSCPParseUploadMessage(t *testing.T) {
 
 	_, _, err = scpCommand.parseUploadMessage(fs, "D0755 invalidsize testdir")
 	assert.Error(t, err, "parsing upload message with invalid size must fail")
+
+	_, _, err = scpCommand.parseUploadMessage(fs, "C0644 -1 testfile")
+	assert.ErrorContains(t, err, "invalid size")
 
 	_, _, err = scpCommand.parseUploadMessage(fs, "D0755 0 ")
 	assert.Error(t, err, "parsing upload message with invalid name must fail")
@@ -1466,6 +1548,101 @@ func TestSCPDownloadFileData(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+type scpTestChannel struct {
+	MockChannel
+	in  *bytes.Buffer
+	out bytes.Buffer
+}
+
+func (c *scpTestChannel) Read(data []byte) (int, error) {
+	return c.in.Read(data)
+}
+
+func (c *scpTestChannel) Write(data []byte) (int, error) {
+	return c.out.Write(data)
+}
+
+func TestSCPDownloadSizeAndName(t *testing.T) {
+	assert.Equal(t, "T1183832947 0 1183832947 0\n", getSCPTimeMessage(time.Unix(1183832947, 500)))
+	assert.Equal(t, "T0 0 0 0\n", getSCPTimeMessage(time.Unix(-86400, 0)))
+	assert.Equal(t, "T0 0 0 0\n", getSCPTimeMessage(time.Date(1500, 1, 1, 0, 0, 0, 0, time.UTC)))
+	assert.Equal(t, "file.txt", encodeSCPName("file.txt"))
+	assert.Equal(t, `a\^JE\^J`, encodeSCPName("a\nE\n"))
+
+	testDir := t.TempDir()
+	testFile := filepath.Join(testDir, "testfile")
+	err := os.WriteFile(testFile, []byte("test"), os.ModePerm)
+	assert.NoError(t, err)
+	stat, err := os.Stat(testFile)
+	assert.NoError(t, err)
+	dirStat, err := os.Stat(testDir)
+	assert.NoError(t, err)
+
+	fs := vfs.NewOsFs("", testDir, "", nil)
+	defer fs.Close()
+	connection := &Connection{
+		BaseConnection: common.NewBaseConnection("", common.ProtocolSCP, "", "", dataprovider.User{
+			BaseUser: sdk.BaseUser{HomeDir: testDir}}),
+	}
+	defer connection.CloseFS() //nolint:errcheck
+	scpCommand := scpCommand{
+		sshCommand: sshCommand{
+			command:    "scp",
+			connection: connection,
+			args:       []string{"-r", "-f", "/"},
+		},
+	}
+	newTestTransfer := func() *transfer {
+		file, err := os.Open(testFile)
+		require.NoError(t, err)
+		baseTransfer := common.NewBaseTransfer(file, connection.BaseConnection, nil, file.Name(), file.Name(),
+			"/testfile", common.TransferDownload, 0, 0, 0, 0, false, fs, dataprovider.TransferQuota{})
+		return newTransfer(baseTransfer, nil, nil, nil)
+	}
+	mode := getFileModeAsString(stat.Mode(), false)
+	// the file grows after the stat, only the announced size is sent
+	err = os.WriteFile(testFile, []byte("test\x00E\nC0644 0 extra\n"), os.ModePerm)
+	assert.NoError(t, err)
+	channel := &scpTestChannel{in: bytes.NewBuffer([]byte{0, 0})}
+	connection.channel = channel
+	transfer := newTestTransfer()
+	err = scpCommand.sendDownloadFileData(fs, filepath.Join(testDir, "a\nE\nb"), stat, transfer)
+	assert.NoError(t, err)
+	assert.NoError(t, transfer.Close())
+	assert.Equal(t, fmt.Sprintf("C%s 4 a\\^JE\\^Jb\ntest\x00", mode), channel.out.String())
+	// the file shrinks after the stat
+	err = os.WriteFile(testFile, []byte("te"), os.ModePerm)
+	assert.NoError(t, err)
+	channel = &scpTestChannel{in: bytes.NewBuffer([]byte{0, 0})}
+	connection.channel = channel
+	transfer = newTestTransfer()
+	err = scpCommand.sendDownloadFileData(fs, testFile, stat, transfer)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	transfer.TransferError(err)
+	assert.Error(t, transfer.Close())
+	assert.True(t, strings.HasPrefix(channel.out.String(), fmt.Sprintf("C%s 4 testfile\nte\x02", mode)),
+		channel.out.String())
+	// empty file
+	err = os.WriteFile(testFile, nil, os.ModePerm)
+	assert.NoError(t, err)
+	emptyStat, err := os.Stat(testFile)
+	assert.NoError(t, err)
+	channel = &scpTestChannel{in: bytes.NewBuffer([]byte{0, 0})}
+	connection.channel = channel
+	transfer = newTestTransfer()
+	err = scpCommand.sendDownloadFileData(fs, testFile, emptyStat, transfer)
+	assert.NoError(t, err)
+	assert.NoError(t, transfer.Close())
+	assert.Equal(t, fmt.Sprintf("C%s 0 testfile\n\x00", mode), channel.out.String())
+	// directory name
+	channel = &scpTestChannel{in: bytes.NewBuffer([]byte{0})}
+	connection.channel = channel
+	err = scpCommand.sendDownloadProtocolMessages("/d\nE\nE\nD0700 0 .ssh", dirStat)
+	assert.NoError(t, err)
+	assert.Equal(t, fmt.Sprintf("D%s 0 d\\^JE\\^JE\\^JD0700 0 .ssh\n", getFileModeAsString(dirStat.Mode(), true)),
+		channel.out.String())
+}
+
 func TestSCPUploadFiledata(t *testing.T) {
 	testfile := "testfile"
 	buf := make([]byte, 65535)
@@ -1561,7 +1738,8 @@ func TestSCPUploadFiledata(t *testing.T) {
 
 	transfer.Connection.AddTransfer(transfer)
 	err = scpCommand.getUploadFileData(2, transfer)
-	assert.ErrorContains(t, err, os.ErrClosed.Error())
+	assert.Error(t, err)
+	assert.NotErrorIs(t, err, os.ErrClosed)
 	transfer.Connection.RemoveTransfer(transfer)
 
 	err = os.Remove(testfile)
@@ -1583,8 +1761,8 @@ func TestUploadError(t *testing.T) {
 		BaseConnection: common.NewBaseConnection("", common.ProtocolSCP, "", "", user),
 	}
 
-	testfile := "testfile"
-	fileTempName := "temptestfile"
+	testfile := filepath.Join(os.TempDir(), "testfile")
+	fileTempName := filepath.Join(os.TempDir(), "temptestfile")
 	file, err := os.Create(fileTempName)
 	assert.NoError(t, err)
 	baseTransfer := common.NewBaseTransfer(file, connection.BaseConnection, nil, testfile, file.Name(),
@@ -1663,6 +1841,29 @@ func TestTransferFailingReader(t *testing.T) {
 	err = tr.Close()
 	assert.NoError(t, err)
 
+	tr = newTransfer(baseTransfer, nil, nil, nil)
+	_, err = tr.ReadAt(buf, 0)
+	assert.ErrorIs(t, err, sftp.ErrSSHFxOpUnsupported)
+
+	err = tr.Close()
+	assert.NoError(t, err)
+	// a pipe writer, used with write buffering, cannot be read
+	r, w, err := pipeat.Pipe()
+	assert.NoError(t, err)
+	pipeWriter := vfs.NewPipeWriter(w)
+	baseTransfer = common.NewBaseTransfer(nil, connection.BaseConnection, nil, fsPath, fsPath, filepath.Base(fsPath),
+		common.TransferUpload, 0, 0, 0, 0, false, fs, dataprovider.TransferQuota{})
+	tr = newTransfer(baseTransfer, pipeWriter, nil, nil)
+	_, err = tr.ReadAt(buf, 0)
+	assert.ErrorIs(t, err, sftp.ErrSSHFxOpUnsupported)
+	err = r.Close()
+	assert.NoError(t, err)
+	go func() {
+		pipeWriter.Done(nil)
+	}()
+	err = tr.Close()
+	assert.NoError(t, err)
+
 	err = os.Remove(fsPath)
 	assert.NoError(t, err)
 	assert.Len(t, connection.GetTransfers(), 0)
@@ -1681,12 +1882,20 @@ func TestConfigsFromProvider(t *testing.T) {
 	assert.Len(t, c.PublicKeyAlgorithms, 0)
 	configs := dataprovider.Configs{
 		SFTPD: &dataprovider.SFTPDConfigs{
+<<<<<<< HEAD
 			HostKeyAlgos:  []string{ssh.KeyAlgoRSA},
 			KexAlgorithms: []string{ssh.InsecureKeyExchangeDHGEXSHA1},
 			Ciphers:       []string{ssh.InsecureCipherAES128CBC},
 			MACs:          []string{ssh.HMACSHA512ETM},
 			//lint:ignore SA1019 the test covers the DSA algorithm
 			PublicKeyAlgos: []string{ssh.InsecureKeyAlgoDSA},
+=======
+			HostKeyAlgos:   []string{ssh.KeyAlgoRSA},
+			KexAlgorithms:  []string{ssh.InsecureKeyExchangeDHGEXSHA1},
+			Ciphers:        []string{ssh.InsecureCipherAES128CBC},
+			MACs:           []string{ssh.HMACSHA512ETM},
+			PublicKeyAlgos: []string{ssh.KeyAlgoRSA},
+>>>>>>> refs/upstream-tags/v2.8.0
 		},
 	}
 	err = dataprovider.UpdateConfigs(&configs, "", "", "")
@@ -1706,6 +1915,86 @@ func TestConfigsFromProvider(t *testing.T) {
 
 	err = dataprovider.UpdateConfigs(nil, "", "", "")
 	assert.NoError(t, err)
+}
+
+func TestRemovedKeyAlgorithms(t *testing.T) {
+	c := Configuration{
+		HostKeyAlgorithms:   []string{"ssh-dss", ssh.KeyAlgoED25519, "ssh-dss-cert-v01@openssh.com"},
+		PublicKeyAlgorithms: []string{ssh.KeyAlgoED25519, "ssh-dss"},
+	}
+	serverConfig := &ssh.ServerConfig{}
+	require.NoError(t, c.configureKeyAlgos(serverConfig))
+	assert.Equal(t, []string{ssh.KeyAlgoED25519}, c.HostKeyAlgorithms)
+	assert.Equal(t, []string{ssh.KeyAlgoED25519}, serverConfig.PublicKeyAuthAlgorithms)
+	// with only removed algorithms the defaults apply
+	c = Configuration{
+		HostKeyAlgorithms:   []string{"ssh-dss"},
+		PublicKeyAlgorithms: []string{"ssh-dss"},
+	}
+	require.NoError(t, c.configureKeyAlgos(serverConfig))
+	assert.Equal(t, preferredHostKeyAlgos, c.HostKeyAlgorithms)
+	assert.Equal(t, preferredPublicKeyAlgos, serverConfig.PublicKeyAuthAlgorithms)
+}
+
+func TestMLDSAHostKey(t *testing.T) {
+	require.Contains(t, preferredHostKeyAlgos, ssh.KeyAlgoMLDSA65)
+	require.Contains(t, preferredPublicKeyAlgos, ssh.KeyAlgoMLDSA65)
+	// ML-DSA-65 private key in PKCS#8 format
+	const mldsaPrivateKey = `-----BEGIN PRIVATE KEY-----
+MDQCAQAwCwYJYIZIAWUDBAMSBCKAIIuovNqC/VLZiTG097pBt+m1KH4ZMYeRot4G
+sMmhivsy
+-----END PRIVATE KEY-----`
+	configDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "id_mldsa65"), []byte(mldsaPrivateKey), 0600))
+	hostKeys := serviceStatus.HostKeys
+	t.Cleanup(func() {
+		// restore the fingerprints of the running server, used to detect SFTP self connections
+		serviceStatus.HostKeys = hostKeys
+		var fp []string
+		for _, k := range hostKeys {
+			fp = append(fp, k.Fingerprint)
+		}
+		vfs.SetSFTPFingerprints(fp)
+	})
+	c := Configuration{HostKeys: []string{"id_mldsa65"}}
+	serverConfig := &ssh.ServerConfig{NoClientAuth: true}
+	require.NoError(t, c.configureKeyAlgos(serverConfig))
+	require.NoError(t, c.checkAndLoadHostKeys(configDir, serverConfig))
+	require.Len(t, serviceStatus.HostKeys, 1)
+	assert.Equal(t, []string{ssh.KeyAlgoMLDSA65}, serviceStatus.HostKeys[0].Algorithms)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	go func() {
+		serverConn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		conn, chans, reqs, err := ssh.NewServerConn(serverConn, serverConfig)
+		if err == nil {
+			go ssh.DiscardRequests(reqs)
+			go func() {
+				for newCh := range chans {
+					_ = newCh.Reject(ssh.Prohibited, "")
+				}
+			}()
+			_ = conn.Wait()
+		}
+		serverConn.Close()
+	}()
+	var hostKeyType string
+	conn, err := ssh.Dial("tcp", listener.Addr().String(), &ssh.ClientConfig{
+		HostKeyAlgorithms: []string{ssh.KeyAlgoMLDSA65},
+		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
+			hostKeyType = key.Type()
+			return nil
+		},
+		Timeout: 5 * time.Second,
+	})
+	require.NoError(t, err)
+	conn.Close()
+	assert.Equal(t, ssh.KeyAlgoMLDSA65, hostKeyType)
 }
 
 func TestSupportedSecurityOptions(t *testing.T) {
@@ -2060,6 +2349,18 @@ func (f mockCommandExecutor) CombinedOutput(ctx context.Context, name string, ar
 	return f.Output, f.Err
 }
 
+type mockConnMetadata struct {
+	ssh.ConnMetadata
+}
+
+func (mockConnMetadata) User() string {
+	return "user"
+}
+
+func (mockConnMetadata) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2022}
+}
+
 func TestVerifyWithOPKSSH(t *testing.T) {
 	sshCert := []byte(`ssh-rsa-cert-v01@openssh.com AAAAHHNzaC1yc2EtY2VydC12MDFAb3BlbnNzaC5jb20AAAAg4+hKHVPKv183MU/Q7XD/mzDBFSc2YY3eraltxLMGJo0AAAADAQABAAABAQCe6jMoy1xCQgiZkZJ7gi6NLj4uRqz2OaUGK/OJYZTfBqK+SlS9iymAluHu9K+cc4+0qxx0gn7dRTJWINSgzvca6ayYe995EKgD1hE5krh9BH0bRrXB+hGqyslcZOgLNO+v8jYojClQbRtET2tS+xb4k33GCuL5wgla2790ZgOQgs7huQUjG0S8c1W+EYt6fI4cWE/DeEBnv9sqryS8rOb0PbM6WUd7XBadwySFWYQUX0ei56GNt12Z4gADEGlFQV/OnV0PvnTcAMGUl0rfToPgJ4jgogWKoTVWuZ9wyA/x+2LRLRvgm2a969ig937/AH0i0Wq+FzqfK7EXQ99Yf5K/AAAAAAAAAAAAAAACAAAAFGhvc3QuZXhhbXBsZS5jb20ta2V5AAAAFAAAABBob3N0LmV4YW1wbGUuY29tAAAAAGXEzYAAAAAAd8sP4wAAAAAAAAAAAAAAAAAAARcAAAAHc3NoLXJzYQAAAAMBAAEAAAEBAL4PXUPSERufZWCW/hhEnylk3IeMgaa+2HcNY5Cur77a8fYy6OYZAPF+vhJUT0akwGUpTeXAZumAgHECDrJlw1J+jo9ZVT0AKDo0wU77IzNzYxob7+dpB02NJ7DLAXmPauQ07Zc5pWJFVKtmuh7YH9pjYtNXSMOXye7k06PBGzX+ztIt7nPWvD9fR2mZeTSoljeBCGZHwdlnV2ESQlQbBoEI93RPxqxJh/UCDatQPhpDbyverr2ZvB9Y45rqsx6ZVmu5RXl3MfBU1U21W/4ia2di3PybyD4rSmVoam0efcqxo6cBKSHe26OFoTuS9zgdH0iCWL37vqOFmJ7eH91M3nMAAAEUAAAADHJzYS1zaGEyLTI1NgAAAQA/ByIegNZYJRRl413S/8LxGvTZnbxsPwaluoJ/54niGZV9P28THz7d9jXfSHPjalhH93jNPfTYXvI4opnDC37ua1Nu8KKfk40IWXnnDdZLWraUxEidIzhmfVtz8kGdGoFQ8H0EzubL7zKNOTlfSfOoDlmQVOuxT/+eh2mEp4ri0/+8J1mLfLBr8tREX0/iaNjK+RKdcyTMicKursAYMCDdu8vlaphxea+ocyHM9izSX/l33t44V13ueTqIOh2Zbl2UE2k+jk+0dc1CmV0SEoiWiIyt8TRM4yQry1vPlQLsrf28sYM/QMwnhCVhyZO3vs5F25aQWrB9d51VEzBW9/fd host.example.com`)
 	key, _, _, _, err := ssh.ParseAuthorizedKey(sshCert)
@@ -2087,6 +2388,627 @@ func TestVerifyWithOPKSSH(t *testing.T) {
 		Output: ssh.MarshalAuthorizedKey(cert.SignatureKey),
 	}
 	err = c.verifyWithOPKSSH("", cert)
+	assert.NoError(t, err)
+	c.OPKSSHPath = "opkssh"
+	fp := ssh.FingerprintSHA256(cert.Key)
+	revokedCertManager.mu.Lock()
+	revokedCertManager.certs[fp] = true
+	revokedCertManager.mu.Unlock()
+	defer func() {
+		revokedCertManager.mu.Lock()
+		delete(revokedCertManager.certs, fp)
+		revokedCertManager.mu.Unlock()
+	}()
+	_, err = c.validatePublicKeyCredentials(mockConnMetadata{}, cert)
+	assert.ErrorContains(t, err, "is revoked")
+}
+
+func TestOsFsRootEscapeMatrix(t *testing.T) {
+	if runtime.GOOS == osWindows {
+		t.Skip(`This test is POSIX-specific`)
+	}
+	base := t.TempDir()
+	realhome := filepath.Join(base, "realhome")
+	if err := os.MkdirAll(filepath.Join(base, "outside", "exdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "realhome_evil"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(realhome, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// rootDir is a symlink to the real home
+	if err := os.Symlink(realhome, filepath.Join(base, "homelink")); err != nil {
+		t.Fatal(err)
+	}
+
+	links := map[string]string{
+		"a/sub":         "..",                                // in-home: a/sub -> realhome
+		"dirlink_out":   "../outside",                        // existing dir symlink -> outside
+		"dirlink_in":    "a",                                 // existing dir symlink -> in-home
+		"danglingdir":   "../outside/nope",                   // dangling intermediate -> outside
+		"evil_rel":      "../outside/x",                      // dangling leaf, relative, escaping
+		"evil_abs":      filepath.Join(base, "outside", "x"), // dangling leaf, absolute, escaping
+		"evil_existing": "../outside",                        // existing leaf -> outside dir
+		"evil_sibling":  "../realhome_evil",                  // existing leaf -> prefix-sibling
+		"chain1":        "chain2",                            // in-home chain
+		"chain2":        "a",
+		"ok_leaf":       "a/missingfile", // in-home dangling
+	}
+	for link, target := range links {
+		if err := os.Symlink(target, filepath.Join(realhome, link)); err != nil {
+			t.Fatalf("symlink %s -> %s: %v", link, target, err)
+		}
+	}
+
+	fs := vfs.NewOsFs("conn", filepath.Join(base, "homelink"), "", nil).(*vfs.OsFs)
+
+	// sanity: confirm the negative cases genuinely escape.
+	if tgt, _ := filepath.EvalSymlinks(filepath.Join(realhome, "evil_existing")); tgt == "" || strings.HasPrefix(tgt, realhome+string(os.PathSeparator)) {
+		t.Fatalf("test setup error: evil_existing does not escape the home, resolved %q", tgt)
+	}
+
+	// ResolvePath is lexical so each escaping path resolves without error but
+	// every operation on it must be blocked, while in-home paths stay usable.
+	mustReject := []string{
+		"/evil_rel",                  // dangling leaf rel
+		"/evil_abs",                  // dangling leaf abs
+		"/evil_existing",             // existing leaf -> outside
+		"/evil_existing/sub",         // through existing escaping leaf
+		"/evil_sibling/file",         // prefix-sibling boundary
+		"/dirlink_out/exdir/newfile", // existing dir reached via escaping symlink
+		"/dirlink_out/newfile",       // escaping intermediate symlink (existing)
+		"/danglingdir/newfile",       // dangling intermediate
+		"/a/sub/evil_rel",            // nested in-home symlink + escaping dangling leaf
+		"/a/sub/evil_existing",       // nested in-home symlink + escaping existing leaf
+	}
+	for _, p := range mustReject {
+		r, err := fs.ResolvePath(p)
+		if err != nil {
+			t.Errorf("ResolvePath(%q) returned %v, want nil (confinement is enforced at operation time)", p, err)
+			continue
+		}
+		if _, statErr := fs.Stat(r); !fs.IsPermission(statErr) {
+			t.Errorf("ESCAPE: %q must be blocked at operation time, got %v", p, statErr)
+		}
+	}
+
+	mustAllow := []string{
+		"/ok_leaf",            // in-home dangling leaf
+		"/dirlink_in/newfile", // in-home dir symlink
+		"/dirlink_in",         // the in-home symlink itself
+		"/chain1/newfile",     // in-home chain
+		"/a/newfile",          // new file in existing dir
+		"/newfile",            // new file in home root
+		"/a/sub/newfile",      // new file reached via in-home symlink
+		"/a/b/c/deepnew",      // several new nested dirs
+	}
+	for _, p := range mustAllow {
+		r, err := fs.ResolvePath(p)
+		if err != nil {
+			t.Errorf("false denial: in-home path %q ResolvePath error: %v", p, err)
+			continue
+		}
+		// an in-home path is never a confinement error: it either exists or not
+		if _, statErr := fs.Stat(r); fs.IsPermission(statErr) {
+			t.Errorf("false denial: in-home path %q blocked: %v", p, statErr)
+		}
+	}
+
+	// end-to-end proof: drive the real create flow for an escaping dangling leaf and
+	// confirm nothing is written outside the home
+	probe := filepath.Join(base, "outside", "x")
+	if rp, err := fs.ResolvePath("/evil_rel"); err == nil {
+		if f, _, _, oerr := fs.Create(rp, 0, 0); oerr == nil {
+			f.Close()
+		}
+	}
+	if _, err := os.Stat(probe); !os.IsNotExist(err) {
+		t.Errorf("ESCAPE: a file was created outside the home at %q", probe)
+	}
+}
+
+func TestOsFsResolvePathDotDotThroughSymlink(t *testing.T) {
+	if runtime.GOOS == osWindows {
+		t.Skip(`This test is POSIX-specific`)
+	}
+	base := t.TempDir()
+	home := filepath.Join(base, "home")
+	if err := os.MkdirAll(filepath.Join(home, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(home, filepath.Join(home, "sub", "q")); err != nil {
+		t.Fatal(err)
+	}
+	pTarget := filepath.Join(home, "sub", "q") + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "escape"
+	if err := os.Symlink(pTarget, filepath.Join(home, "p")); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := vfs.NewOsFs("conn", home, "", nil).(*vfs.OsFs)
+	// ResolvePath is lexical; the escape is blocked when the path is used.
+	r, err := fs.ResolvePath("/p")
+	if err != nil {
+		t.Fatalf("ResolvePath(/p) returned %v, want nil", err)
+	}
+	if f, _, _, oerr := fs.Create(r, 0, 0); oerr == nil {
+		if f != nil {
+			f.Close()
+		}
+		t.Errorf("ESCAPE: /p resolves outside the home but the create was allowed (resolved=%q)", r)
+	}
+	if _, serr := os.Stat(filepath.Join(base, "escape")); !os.IsNotExist(serr) {
+		t.Errorf("ESCAPE: a file was created outside the home")
+	}
+}
+
+func TestOsFsReadlinkSymlinkedHome(t *testing.T) {
+	base := t.TempDir()
+	realhome := filepath.Join(base, "realhome")
+	if err := os.MkdirAll(filepath.Join(realhome, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realhome, filepath.Join(base, "homelink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("sub/target", filepath.Join(realhome, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../escape", filepath.Join(realhome, "esc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("..", filepath.Join(realhome, "sub", "q")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("sub/q/../escape", filepath.Join(realhome, "esc2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(realhome, "sub", "target"), filepath.Join(realhome, "abs_in")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "outside"), filepath.Join(realhome, "abs_out")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("b", filepath.Join(realhome, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("c", filepath.Join(realhome, "b")); err != nil {
+		t.Fatal(err)
+	}
+	fs := vfs.NewOsFs("c", filepath.Join(base, "homelink"), "", nil).(*vfs.OsFs)
+	// close the root so the TempDir cleanup works on Windows too
+	defer fs.Close()
+
+	inRoot := map[string]string{
+		"link": "/sub/target",
+		"a":    "/b", // one-level (not /c)
+	}
+	for link, want := range inRoot {
+		if got, err := fs.Readlink(filepath.Join(base, "homelink", link)); err != nil || got != want {
+			t.Errorf("Readlink(%s) = %q, %v; want %q", link, got, err, want)
+		}
+	}
+	// targets that escape the root are rejected, matching what an access through
+	// the link would do: "esc2" escapes through an intermediate symlink and must
+	// not be collapsed away lexically, an absolute target is reinterpreted by
+	// os.Root and rejected too
+	for _, link := range []string{"esc", "esc2", "abs_in", "abs_out"} {
+		if _, err := fs.Readlink(filepath.Join(base, "homelink", link)); err == nil {
+			t.Errorf("Readlink(%s) did not reject an escaping target", link)
+		}
+	}
+}
+
+func TestOsFsRelativeToRootUNCNoLoop(t *testing.T) {
+	fs := vfs.NewOsFs("c", `\\host\share`, "", nil).(*vfs.OsFs)
+	if got := fs.GetRelativePath(`\\host\share\`); got != "/" {
+		t.Errorf("GetRelativePath(UNC root) = %q, want /", got)
+	}
+}
+
+func TestOsFsResolvePathSymlinkLoops(t *testing.T) {
+	base := t.TempDir()
+	home := filepath.Join(base, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fs := vfs.NewOsFs("conn", home, "", nil).(*vfs.OsFs)
+	// close the root so the TempDir cleanup works on Windows too
+	defer fs.Close()
+
+	mustSymlink := func(target, link string) {
+		t.Helper()
+		if err := os.Symlink(target, filepath.Join(home, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustSymlink("loop_b", "loop_a") // mutual loop, caught by EvalSymlinks (ELOOP)
+	mustSymlink("loop_a", "loop_b")
+	mustSymlink("self", "self") // self loop, caught by EvalSymlinks
+	// self-reference through a missing component: the resolver detects the
+	// nonexistent component and returns instead of looping
+	mustSymlink("missing/../dangling_self", "dangling_self")
+
+	for _, p := range []string{"/loop_a", "/loop_b", "/self", "/dangling_self"} {
+		_, err := fs.ResolvePath(p)
+		t.Logf("loop case %q terminated, err=%v", p, err)
+	}
+}
+
+func TestCheckAuthErrorAccountConfig(t *testing.T) {
+	oldConfig := common.Config
+	cfg := common.Config
+	cfg.DefenderConfig.Enabled = true
+	cfg.DefenderConfig.Driver = common.DefenderDriverMemory
+	cfg.DefenderConfig.Threshold = 100
+	cfg.DefenderConfig.ScoreInvalid = 2
+	cfg.DefenderConfig.ScoreValid = 2
+	err := common.Initialize(cfg, 0)
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		err := common.Initialize(oldConfig, 0)
+		assert.NoError(t, err)
+	})
+
+	newAuthError := func(err error, username string) error {
+		return &authenticationError{
+			err:         err,
+			loginMethod: dataprovider.SSHLoginMethodPublicKey,
+			username:    username,
+		}
+	}
+	ip := "172.16.44.9"
+	checkAuthError(ip, &ssh.ServerAuthError{
+		Errors: []error{newAuthError(dataprovider.ErrPlaceholderUnset, "misconfigured")},
+	})
+	hosts, err := common.GetDefenderHosts()
+	assert.NoError(t, err)
+	assert.Empty(t, hosts)
+
+	checkAuthError(ip, &ssh.ServerAuthError{
+		Errors: []error{
+			newAuthError(dataprovider.ErrPlaceholderUnset, "misconfigured"),
+			newAuthError(dataprovider.ErrInvalidCredentials, "guessed"),
+		},
+	})
+	hosts, err = common.GetDefenderHosts()
+	assert.NoError(t, err)
+	assert.Len(t, hosts, 1, "the guess following the misconfiguration is scored")
+	common.DeleteDefenderHost(ip)
+}
+
+func TestReserveOpenDir(t *testing.T) {
+	oldValue := common.Config.MaxPerHostConnections
+	t.Cleanup(func() { common.Config.MaxPerHostConnections = oldValue })
+	const maxOpenDirs = 4
+	common.Config.MaxPerHostConnections = maxOpenDirs
+
+	newConn := func(remoteAddr string) *Connection {
+		return &Connection{
+			BaseConnection: common.NewBaseConnection(xid.New().String(), common.ProtocolSFTP, "", remoteAddr,
+				dataprovider.User{}),
+		}
+	}
+	// the connections of one IP share the limit
+	c1 := newConn("192.0.2.1:1234")
+	c2 := newConn("192.0.2.1:5678")
+	releases := make([]func(), 0, maxOpenDirs)
+	for i := range maxOpenDirs {
+		c := c1
+		if i%2 == 1 {
+			c = c2
+		}
+		release, err := c.reserveOpenDir()
+		require.NoError(t, err)
+		releases = append(releases, release)
+	}
+	_, err := c1.reserveOpenDir()
+	assert.ErrorIs(t, err, errTooManyOpenDirs)
+	_, err = c2.reserveOpenDir()
+	assert.ErrorIs(t, err, errTooManyOpenDirs)
+	// another IP has its own limit
+	release, err := newConn("192.0.2.2:1234").reserveOpenDir()
+	require.NoError(t, err)
+	release()
+	// releasing twice frees one slot
+	releases[0]()
+	releases[0]()
+	release, err = c2.reserveOpenDir()
+	require.NoError(t, err)
+	_, err = c1.reserveOpenDir()
+	assert.ErrorIs(t, err, errTooManyOpenDirs)
+	release()
+	for _, release := range releases[1:] {
+		release()
+	}
+	// 0 means unlimited
+	common.Config.MaxPerHostConnections = 0
+	for range maxOpenDirs + 1 {
+		release, err := c1.reserveOpenDir()
+		require.NoError(t, err)
+		defer release()
+	}
+}
+
+func TestSessionSlot(t *testing.T) {
+	var open atomic.Int32
+	// a channel without handler
+	open.Add(1)
+	s := newSessionSlot(&open)
+	s.release()
+	assert.Zero(t, open.Load())
+	// the last of the channel and the handler frees the slot, in either order
+	open.Add(1)
+	s = newSessionSlot(&open)
+	s.acquire()
+	s.release()
+	assert.Equal(t, int32(1), open.Load())
+	s.release()
+	assert.Zero(t, open.Load())
+}
+
+func TestTransferAbortSignal(t *testing.T) {
+	testfile := "testfile_abort"
+	file, err := os.Create(testfile)
+	assert.NoError(t, err)
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username: "testuser",
+		},
+	}
+	fs := vfs.NewOsFs("", os.TempDir(), "", nil)
+	conn := common.NewBaseConnection("", common.ProtocolSFTP, "", "", user)
+	baseTransfer := common.NewBaseTransfer(file, conn, nil, file.Name(), file.Name(), testfile,
+		common.TransferUpload, 0, 0, 0, 0, false, fs, dataprovider.TransferQuota{})
+	transfer := newTransfer(baseTransfer, nil, nil, nil)
+	n, err := transfer.WriteAt([]byte("test"), 0)
+	assert.NoError(t, err)
+	assert.Equal(t, 4, n)
+	transfer.SignalClose(common.ErrQuotaExceeded)
+	_, err = transfer.WriteAt([]byte("test"), 4)
+	if assert.Error(t, err) {
+		assert.ErrorIs(t, err, sftp.ErrSSHFxFailure)
+	}
+	assert.ErrorIs(t, transfer.ErrTransfer, common.ErrQuotaExceeded)
+	n, err = transfer.WriteAt([]byte("test"), 8)
+	assert.Equal(t, 0, n)
+	if assert.Error(t, err) {
+		assert.ErrorIs(t, err, sftp.ErrSSHFxFailure)
+	}
+	info, err := file.Stat()
+	if assert.NoError(t, err) {
+		assert.Equal(t, int64(8), info.Size())
+	}
+	_, err = transfer.ReadAt(make([]byte, 4), 0)
+	assert.Error(t, err)
+	err = transfer.Close()
+	assert.Error(t, err)
+
+	// the quota error removed the partial upload, recreate the file for the download
+	err = os.WriteFile(testfile, []byte("test data"), 0666)
+	assert.NoError(t, err)
+	file, err = os.Open(testfile)
+	require.NoError(t, err)
+	baseTransfer = common.NewBaseTransfer(file, conn, nil, file.Name(), file.Name(), testfile,
+		common.TransferDownload, 0, 0, 0, 0, false, fs, dataprovider.TransferQuota{})
+	transfer = newTransfer(baseTransfer, nil, nil, nil)
+	n, err = transfer.ReadAt(make([]byte, 4), 0)
+	assert.NoError(t, err)
+	assert.Equal(t, 4, n)
+	transfer.SignalClose(common.ErrReadQuotaExceeded)
+	_, err = transfer.ReadAt(make([]byte, 4), 0)
+	assert.Error(t, err)
+	assert.ErrorIs(t, transfer.ErrTransfer, common.ErrReadQuotaExceeded)
+	err = transfer.Close()
+	assert.Error(t, err)
+
+	err = os.Remove(testfile)
+	assert.NoError(t, err)
+}
+
+type noDiskSizeFs struct {
+	vfs.Fs
+}
+
+func (fs *noDiskSizeFs) GetAvailableDiskSize(_ string) (*sftp.StatVFS, error) {
+	return nil, vfs.ErrStorageSizeUnavailable
+}
+
+func TestStatVFSNegativeUsedQuota(t *testing.T) {
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username: "testuser",
+			HomeDir:  os.TempDir(),
+		},
+	}
+	connection := &Connection{
+		BaseConnection: common.NewBaseConnection("", common.ProtocolSFTP, "", "", user),
+	}
+	fs := &noDiskSizeFs{Fs: vfs.NewOsFs("", os.TempDir(), "", nil)}
+	for _, quotaResult := range []vfs.QuotaCheckResult{
+		{HasSpace: true, UsedSize: -8 * 1024 * 1024 * 1024 * 1024, UsedFiles: -1000000},
+		{HasSpace: true, QuotaSize: 1000, UsedSize: -1000, QuotaFiles: 10, UsedFiles: -10},
+		{HasSpace: true, QuotaSize: 1000, UsedSize: 2000, QuotaFiles: 10, UsedFiles: 20},
+	} {
+		stat, err := connection.getStatVFSFromQuotaResult(fs, "/", quotaResult)
+		require.NoError(t, err)
+		assert.Greater(t, stat.Bsize, uint64(0))
+		assert.LessOrEqual(t, stat.Bfree, stat.Blocks)
+		assert.LessOrEqual(t, stat.Ffree, stat.Files)
+	}
+}
+
+func TestTransferReadQuotaAtEOF(t *testing.T) {
+	testfile := "testfile_read_eof"
+	err := os.WriteFile(testfile, []byte("test data"), 0666)
+	assert.NoError(t, err)
+	file, err := os.Open(testfile)
+	require.NoError(t, err)
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username: "testuser",
+		},
+	}
+	fs := vfs.NewOsFs("", os.TempDir(), "", nil)
+	conn := common.NewBaseConnection("", common.ProtocolSFTP, "", "", user)
+	baseTransfer := common.NewBaseTransfer(file, conn, nil, file.Name(), file.Name(), testfile,
+		common.TransferDownload, 0, 0, 0, 0, false, fs, dataprovider.TransferQuota{AllowedDLSize: 4})
+	transfer := newTransfer(baseTransfer, nil, nil, nil)
+	// the read reaches the end of the file and returns the data together with io.EOF
+	_, err = transfer.ReadAt(make([]byte, 32), 0)
+	if assert.Error(t, err) {
+		assert.ErrorIs(t, err, sftp.ErrSSHFxFailure)
+		assert.ErrorIs(t, err, common.ErrReadQuotaExceeded)
+	}
+	assert.ErrorIs(t, transfer.ErrTransfer, common.ErrReadQuotaExceeded)
+	err = transfer.Close()
+	assert.Error(t, err)
+
+	err = os.Remove(testfile)
+	assert.NoError(t, err)
+}
+
+func TestUploadWriteAfterError(t *testing.T) {
+	testfile := filepath.Join(os.TempDir(), "testfile_after_error")
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username: "testuser",
+			HomeDir:  os.TempDir(),
+		},
+	}
+	fs := vfs.NewOsFs("", os.TempDir(), "", nil)
+	conn := common.NewBaseConnection("", common.ProtocolSFTP, "", "", user)
+	data := []byte("1234567890")
+	transferQuota := dataprovider.TransferQuota{}
+	newResume := func() *transfer {
+		err := os.WriteFile(testfile, data, 0666)
+		require.NoError(t, err)
+		file, err := os.OpenFile(testfile, os.O_WRONLY, 0666)
+		require.NoError(t, err)
+		baseTransfer := common.NewBaseTransfer(file, conn, nil, testfile, testfile, "/testfile_after_error",
+			common.TransferUpload, 10, 10, 0, 0, false, fs, transferQuota)
+		return newTransfer(baseTransfer, nil, nil, nil)
+	}
+	// the writes in flight when the transfer is aborted fill the holes
+	tr := newResume()
+	tr.SignalClose(common.ErrTransferAborted)
+	n, err := tr.WriteAt(data, 30)
+	assert.Error(t, err)
+	assert.Equal(t, 10, n)
+	n, err = tr.WriteAt(data, 20)
+	assert.Error(t, err)
+	assert.Equal(t, 10, n)
+	n, err = tr.WriteAt(data, 10)
+	assert.Error(t, err)
+	assert.Equal(t, 10, n)
+	n, err = tr.WriteAt(data, 20)
+	assert.Error(t, err)
+	assert.Equal(t, 0, n)
+	n, err = tr.WriteAt(data, 40)
+	assert.Error(t, err)
+	assert.Equal(t, 0, n)
+	assert.Error(t, tr.Close())
+	content, err := os.ReadFile(testfile)
+	assert.NoError(t, err)
+	assert.Equal(t, bytes.Repeat(data, 4), content)
+	// without holes nothing is accepted after the error
+	tr = newResume()
+	tr.SignalClose(common.ErrTransferAborted)
+	n, err = tr.WriteAt(data, 10)
+	assert.Error(t, err)
+	assert.Equal(t, 10, n)
+	n, err = tr.WriteAt(data, 10)
+	assert.Error(t, err)
+	assert.Equal(t, 0, n)
+	n, err = tr.WriteAt(data, 0)
+	assert.Error(t, err)
+	assert.Equal(t, 0, n)
+	assert.Error(t, tr.Close())
+	content, err = os.ReadFile(testfile)
+	assert.NoError(t, err)
+	assert.Equal(t, bytes.Repeat(data, 2), content)
+	// a hole left at the close, the added content is removed
+	tr = newResume()
+	tr.SignalClose(common.ErrTransferAborted)
+	n, err = tr.WriteAt(data, 20)
+	assert.Error(t, err)
+	assert.Equal(t, 10, n)
+	n, err = tr.WriteAt(data, 30)
+	assert.Error(t, err)
+	assert.Equal(t, 0, n)
+	assert.Error(t, tr.Close())
+	content, err = os.ReadFile(testfile)
+	assert.NoError(t, err)
+	assert.Equal(t, data, content)
+	// the holes cannot be filled if the transfer is aborted because the user is over quota
+	tr = newResume()
+	tr.SignalClose(conn.GetQuotaExceededError())
+	n, err = tr.WriteAt(data, 20)
+	assert.ErrorIs(t, err, common.ErrQuotaExceeded)
+	assert.Equal(t, 10, n)
+	n, err = tr.WriteAt(data, 10)
+	assert.ErrorIs(t, err, common.ErrQuotaExceeded)
+	assert.Equal(t, 0, n)
+	assert.Error(t, tr.Close())
+	content, err = os.ReadFile(testfile)
+	assert.NoError(t, err)
+	assert.Equal(t, data, content)
+	// or if its limits are exceeded, also if it was aborted for another reason
+	transferQuota = dataprovider.TransferQuota{AllowedULSize: 15}
+	for _, aborted := range []bool{false, true} {
+		tr = newResume()
+		n, err = tr.WriteAt(data, 30)
+		assert.NoError(t, err)
+		assert.Equal(t, 10, n)
+		if aborted {
+			tr.SignalClose(common.ErrTransferAborted)
+		}
+		n, err = tr.WriteAt(data, 20)
+		assert.Error(t, err)
+		assert.Equal(t, 10, n)
+		n, err = tr.WriteAt(data, 10)
+		assert.Error(t, err)
+		assert.Equal(t, 0, n)
+		assert.Error(t, tr.Close())
+		content, err = os.ReadFile(testfile)
+		assert.NoError(t, err)
+		assert.Equal(t, data, content)
+	}
+	assert.NoError(t, os.Remove(testfile))
+	assert.Len(t, conn.GetTransfers(), 0)
+}
+
+func TestUploadReadAfterError(t *testing.T) {
+	testfile := filepath.Join(os.TempDir(), "testfile_read_after_error")
+	data := []byte("1234567890")
+	err := os.WriteFile(testfile, data, 0666)
+	require.NoError(t, err)
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username: "testuser",
+			HomeDir:  os.TempDir(),
+		},
+	}
+	fs := vfs.NewOsFs("", os.TempDir(), "", nil)
+	conn := common.NewBaseConnection("", common.ProtocolSFTP, "", "", user)
+	file, err := os.OpenFile(testfile, os.O_RDWR, 0666)
+	require.NoError(t, err)
+	baseTransfer := common.NewBaseTransfer(file, conn, nil, testfile, testfile, "/testfile_read_after_error",
+		common.TransferUpload, 10, 10, 0, 0, false, fs, dataprovider.TransferQuota{})
+	tr := newTransfer(baseTransfer, nil, nil, nil)
+	buf := make([]byte, len(data))
+	n, err := tr.ReadAt(buf, 0)
+	assert.NoError(t, err)
+	assert.Equal(t, len(data), n)
+	tr.TransferError(errors.New("write error"))
+	n, err = tr.ReadAt(buf, 0)
+	assert.Error(t, err)
+	assert.Equal(t, 0, n)
+	assert.Error(t, tr.Close())
+	err = os.Remove(testfile)
 	assert.NoError(t, err)
 }
 

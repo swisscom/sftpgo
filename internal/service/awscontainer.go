@@ -97,7 +97,15 @@ func getAWSConfig(ctx context.Context) (aws.Config, error) {
 }
 
 func setInstallationCode(cfg aws.Config) error {
+<<<<<<< HEAD
 	if dataprovider.HasAdmin() {
+=======
+	hasAdmin, err := dataprovider.HasAdmin()
+	if err != nil {
+		return fmt.Errorf("unable to check if an admin exists: %w", err)
+	}
+	if hasAdmin {
+>>>>>>> refs/upstream-tags/v2.8.0
 		return nil
 	}
 	installationCode := util.GenerateUniqueID()

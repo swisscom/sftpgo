@@ -15,6 +15,7 @@
 package httpd
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -35,7 +36,9 @@ import (
 type Connection struct {
 	*common.BaseConnection
 	request *http.Request
-	rc      *http.ResponseController
+	// rcMu protects rc: a request handler removes the connection before returning
+	rcMu sync.Mutex
+	rc   *http.ResponseController
 }
 
 func newConnection(conn *common.BaseConnection, w http.ResponseWriter, r *http.Request) *Connection {
@@ -71,9 +74,11 @@ func (c *Connection) GetRemoteAddress() string {
 
 // Disconnect closes the active transfer
 func (c *Connection) Disconnect() (err error) {
+	c.rcMu.Lock()
 	if c.rc != nil {
 		responseControllerDeadlines(c.rc, time.Now().Add(5*time.Second), time.Now().Add(5*time.Second))
 	}
+	c.rcMu.Unlock()
 	return c.SignalTransfersAbort()
 }
 
@@ -83,6 +88,15 @@ func (c *Connection) GetCommand() string {
 		return strings.ToUpper(c.request.Method)
 	}
 	return ""
+}
+
+// CloseFS releases the response controller, that cannot be used once the
+// request handler returns, and closes the filesystem
+func (c *Connection) CloseFS() error {
+	c.rcMu.Lock()
+	c.rc = nil
+	c.rcMu.Unlock()
+	return c.BaseConnection.CloseFS()
 }
 
 // Stat returns a FileInfo describing the named file/directory, or an error,
@@ -108,10 +122,10 @@ func (c *Connection) ReadDir(name string) (vfs.DirLister, error) {
 	return c.ListDir(name)
 }
 
-func (c *Connection) getFileReader(name string, offset int64, method string) (io.ReadCloser, error) {
+func (c *Connection) getFileReader(name string, offset int64, method string) (*httpdFile, error) {
 	c.UpdateLastActivity()
 
-	if err := common.Connections.IsNewTransferAllowed(c.User.Username); err != nil {
+	if err := common.Connections.IsNewTransferAllowed(c.BaseConnection); err != nil {
 		c.Log(logger.LevelInfo, "denying file read due to transfer count limits")
 		return nil, util.NewI18nError(c.GetPermissionDeniedError(), util.I18nError403Message)
 	}
@@ -194,20 +208,11 @@ func (c *Connection) getFileWriter(name string) (io.WriteCloser, error) {
 		return nil, c.GetPermissionDeniedError()
 	}
 
-	if common.Config.IsAtomicUploadEnabled() && fs.IsAtomicUploadSupported() {
-		_, _, err = fs.Rename(p, filePath, 0)
-		if err != nil {
-			c.Log(logger.LevelError, "error renaming existing file for atomic upload, source: %q, dest: %q, err: %+v",
-				p, filePath, err)
-			return nil, c.GetFsError(fs, err)
-		}
-	}
-
 	return c.handleUploadFile(fs, p, filePath, name, false, stat.Size())
 }
 
 func (c *Connection) handleUploadFile(fs vfs.Fs, resolvedPath, filePath, requestPath string, isNewFile bool, fileSize int64) (io.WriteCloser, error) {
-	if err := common.Connections.IsNewTransferAllowed(c.User.Username); err != nil {
+	if err := common.Connections.IsNewTransferAllowed(c.BaseConnection); err != nil {
 		c.Log(logger.LevelInfo, "denying file write due to transfer count limits")
 		return nil, util.NewI18nError(c.GetPermissionDeniedError(), util.I18nError403Message)
 	}
@@ -232,7 +237,7 @@ func (c *Connection) handleUploadFile(fs vfs.Fs, resolvedPath, filePath, request
 
 	initialSize := int64(0)
 	truncatedSize := int64(0) // bytes truncated and not included in quota
-	if !isNewFile {
+	if !isNewFile && filePath == resolvedPath {
 		if vfs.HasTruncateSupport(fs) {
 			vfolder, err := c.User.GetVirtualFolderForPath(path.Dir(requestPath))
 			if err == nil {
@@ -244,15 +249,17 @@ func (c *Connection) handleUploadFile(fs vfs.Fs, resolvedPath, filePath, request
 			initialSize = fileSize
 			truncatedSize = fileSize
 		}
-		if maxWriteSize > 0 {
-			maxWriteSize += fileSize
-		}
+	} else if !isNewFile {
+		truncatedSize = fileSize
 	}
 
 	vfs.SetPathPermissions(fs, filePath, c.User.GetUID(), c.User.GetGID())
 
 	baseTransfer := common.NewBaseTransfer(file, c.BaseConnection, cancelFn, resolvedPath, filePath, requestPath,
 		common.TransferUpload, 0, initialSize, maxWriteSize, truncatedSize, isNewFile, fs, transferQuota)
+	if !isNewFile && filePath != resolvedPath {
+		baseTransfer.SetFreshTemp()
+	}
 	return newHTTPDFile(baseTransfer, w, nil), nil
 }
 
@@ -268,6 +275,50 @@ func newThrottledReader(r io.ReadCloser, limit int64, conn *Connection) *throttl
 	t.abortTransfer.Store(false)
 	conn.AddTransfer(t)
 	return t
+}
+
+func parseUploadMultipartForm(w http.ResponseWriter, r *http.Request, connection *Connection,
+	parentDir string, transferQuota dataprovider.TransferQuota,
+) error {
+	if !connection.User.HasAnyPerm([]string{dataprovider.PermUpload, dataprovider.PermOverwrite}, parentDir) {
+		return connection.GetPermissionDeniedError()
+	}
+	if limit := getUploadBodyLimit(transferQuota); limit > 0 {
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+	}
+	t := newThrottledReader(r.Body, connection.User.UploadBandwidth, connection)
+	defer connection.RemoveTransfer(t)
+
+	r.Body = t
+	err := r.ParseMultipartForm(maxMultipartMem)
+	if err != nil && r.MultipartForm != nil {
+		_ = r.MultipartForm.RemoveAll()
+	}
+	return err
+}
+
+func getUploadParseErrorStatus(err error) int {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		return http.StatusRequestEntityTooLarge
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return http.StatusForbidden
+	}
+	return http.StatusBadRequest
+}
+
+// getUploadBodyLimit returns the maximum size allowed for a multipart upload
+// body based on the remaining data transfer quota, 0 means no limit
+func getUploadBodyLimit(transferQuota dataprovider.TransferQuota) int64 {
+	if transferQuota.TotalSize <= 0 && transferQuota.ULSize <= 0 {
+		return 0
+	}
+	allowed := transferQuota.AllowedTotalSize
+	if transferQuota.TotalSize <= 0 || (transferQuota.ULSize > 0 && transferQuota.AllowedULSize < allowed) {
+		allowed = transferQuota.AllowedULSize
+	}
+	return max(allowed, 0) + maxMultipartOverhead
 }
 
 type throttledReader struct {

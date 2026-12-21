@@ -39,26 +39,33 @@ import (
 )
 
 const (
+<<<<<<< HEAD
 	boltDatabaseVersion = 33
+=======
+	boltDatabaseVersion = 37
+>>>>>>> refs/upstream-tags/v2.8.0
 )
 
 var (
-	usersBucket     = []byte("users")
-	groupsBucket    = []byte("groups")
-	foldersBucket   = []byte("folders")
-	adminsBucket    = []byte("admins")
-	apiKeysBucket   = []byte("api_keys")
-	sharesBucket    = []byte("shares")
-	actionsBucket   = []byte("events_actions")
-	rulesBucket     = []byte("events_rules")
-	rolesBucket     = []byte("roles")
-	ipListsBucket   = []byte("ip_lists")
-	configsBucket   = []byte("configs")
-	dbVersionBucket = []byte("db_version")
-	dbVersionKey    = []byte("version")
-	configsKey      = []byte("configs")
-	boltBuckets     = [][]byte{usersBucket, groupsBucket, foldersBucket, adminsBucket, apiKeysBucket,
-		sharesBucket, actionsBucket, rulesBucket, rolesBucket, ipListsBucket, configsBucket, dbVersionBucket}
+	usersBucket               = []byte("users")
+	groupsBucket              = []byte("groups")
+	foldersBucket             = []byte("folders")
+	adminsBucket              = []byte("admins")
+	apiKeysBucket             = []byte("api_keys")
+	sharesBucket              = []byte("shares")
+	actionsBucket             = []byte("events_actions")
+	rulesBucket               = []byte("events_rules")
+	rolesBucket               = []byte("roles")
+	ipListsBucket             = []byte("ip_lists")
+	configsBucket             = []byte("configs")
+	usersIDPIdentitiesBucket  = []byte("users_idp_identities")
+	adminsIDPIdentitiesBucket = []byte("admins_idp_identities")
+	dbVersionBucket           = []byte("db_version")
+	dbVersionKey              = []byte("version")
+	configsKey                = []byte("configs")
+	boltBuckets               = [][]byte{usersBucket, groupsBucket, foldersBucket, adminsBucket, apiKeysBucket,
+		sharesBucket, actionsBucket, rulesBucket, rolesBucket, ipListsBucket, configsBucket, dbVersionBucket,
+		usersIDPIdentitiesBucket, adminsIDPIdentitiesBucket}
 )
 
 // BoltProvider defines the auth provider for bolt key/value store
@@ -335,8 +342,8 @@ func (p *BoltProvider) updateTransferQuota(username string, uploadSize, download
 			return err
 		}
 		if !reset {
-			user.UsedUploadDataTransfer += uploadSize
-			user.UsedDownloadDataTransfer += downloadSize
+			user.UsedUploadDataTransfer = addToQuotaCounter(user.UsedUploadDataTransfer, uploadSize)
+			user.UsedDownloadDataTransfer = addToQuotaCounter(user.UsedDownloadDataTransfer, downloadSize)
 		} else {
 			user.UsedUploadDataTransfer = uploadSize
 			user.UsedDownloadDataTransfer = downloadSize
@@ -372,8 +379,8 @@ func (p *BoltProvider) updateQuota(username string, filesAdd int, sizeAdd int64,
 			user.UsedQuotaSize = sizeAdd
 			user.UsedQuotaFiles = filesAdd
 		} else {
-			user.UsedQuotaSize += sizeAdd
-			user.UsedQuotaFiles += filesAdd
+			user.UsedQuotaSize = addToQuotaCounter(user.UsedQuotaSize, sizeAdd)
+			user.UsedQuotaFiles = addToQuotaCounterInt(user.UsedQuotaFiles, filesAdd)
 		}
 		user.LastQuotaUpdate = util.GetTimeAsMsSinceEpoch(time.Now())
 		buf, err := json.Marshal(user)
@@ -931,7 +938,11 @@ func (p *BoltProvider) getRecentlyUpdatedUsers(after int64) ([]User, error) {
 			if len(user.Groups) > 0 {
 				groupMapping := make(map[string]Group)
 				for idx := range user.Groups {
-					group, err := p.groupExistsInternal(user.Groups[idx].Name, groupsBucket)
+					g := groupsBucket.Get([]byte(user.Groups[idx].Name))
+					if g == nil {
+						continue
+					}
+					group, err := p.joinGroupAndFolders(g, foldersBucket)
 					if err != nil {
 						continue
 					}
@@ -943,6 +954,34 @@ func (p *BoltProvider) getRecentlyUpdatedUsers(after int64) ([]User, error) {
 			users = append(users, user)
 		}
 		return err
+	})
+	return users, err
+}
+
+func (p *BoltProvider) getUsersAccountState(usernames []string) ([]User, error) {
+	users := make([]User, 0, len(usernames))
+	err := p.dbHandle.View(func(tx *bolt.Tx) error {
+		bucket, err := p.getUsersBucket(tx)
+		if err != nil {
+			return err
+		}
+		for _, username := range usernames {
+			v := bucket.Get([]byte(username))
+			if v == nil {
+				continue
+			}
+			var user User
+			if err := json.Unmarshal(v, &user); err != nil {
+				return err
+			}
+			var state User
+			state.Username = user.Username
+			state.Status = user.Status
+			state.ExpirationDate = user.ExpirationDate
+			state.CreatedAt = user.CreatedAt
+			users = append(users, state)
+		}
+		return nil
 	})
 	return users, err
 }
@@ -987,7 +1026,11 @@ func (p *BoltProvider) getUsersForQuotaCheck(toFetch map[string]bool) ([]User, e
 				if len(user.Groups) > 0 {
 					groupMapping := make(map[string]Group)
 					for idx := range user.Groups {
-						group, err := p.groupExistsInternal(user.Groups[idx].Name, groupsBucket)
+						g := groupsBucket.Get([]byte(user.Groups[idx].Name))
+						if g == nil {
+							continue
+						}
+						group, err := p.joinGroupAndFolders(g, foldersBucket)
 						if err != nil {
 							continue
 						}
@@ -1026,8 +1069,14 @@ func (p *BoltProvider) getUsers(limit int, offset int, order, role string) ([]Us
 		itNum := 0
 		if order == OrderASC {
 			for k, v := cursor.First(); k != nil; k, v = cursor.Next() {
-				itNum++
-				if itNum <= offset {
+				if itNum < offset {
+					inRole, err := boltUserInRole(v, role)
+					if err != nil {
+						return err
+					}
+					if inRole {
+						itNum++
+					}
 					continue
 				}
 				user, err := p.joinUserAndFolders(v, foldersBucket)
@@ -1045,8 +1094,14 @@ func (p *BoltProvider) getUsers(limit int, offset int, order, role string) ([]Us
 			}
 		} else {
 			for k, v := cursor.Last(); k != nil; k, v = cursor.Prev() {
-				itNum++
-				if itNum <= offset {
+				if itNum < offset {
+					inRole, err := boltUserInRole(v, role)
+					if err != nil {
+						return err
+					}
+					if inRole {
+						itNum++
+					}
 					continue
 				}
 				user, err := p.joinUserAndFolders(v, foldersBucket)
@@ -1066,6 +1121,19 @@ func (p *BoltProvider) getUsers(limit int, offset int, order, role string) ([]Us
 		return err
 	})
 	return users, err
+}
+
+func boltUserInRole(v []byte, role string) (bool, error) {
+	if role == "" {
+		return true, nil
+	}
+	var user struct {
+		Role string `json:"role"`
+	}
+	if err := json.Unmarshal(v, &user); err != nil {
+		return false, err
+	}
+	return user.Role == role, nil
 }
 
 func (p *BoltProvider) dumpFolders() ([]vfs.BaseVirtualFolder, error) {
@@ -1212,73 +1280,9 @@ func (p *BoltProvider) updateFolder(folder *vfs.BaseVirtualFolder) error {
 	})
 }
 
-func (p *BoltProvider) deleteFolderMappings(folder vfs.BaseVirtualFolder, usersBucket, groupsBucket *bolt.Bucket) error {
-	for _, username := range folder.Users {
-		var u []byte
-		if u = usersBucket.Get([]byte(username)); u == nil {
-			continue
-		}
-		var user User
-		err := json.Unmarshal(u, &user)
-		if err != nil {
-			return err
-		}
-		var folders []vfs.VirtualFolder
-		for _, userFolder := range user.VirtualFolders {
-			if folder.Name != userFolder.Name {
-				folders = append(folders, userFolder)
-			}
-		}
-		user.VirtualFolders = folders
-		buf, err := json.Marshal(user)
-		if err != nil {
-			return err
-		}
-		err = usersBucket.Put([]byte(user.Username), buf)
-		if err != nil {
-			return err
-		}
-	}
-	for _, groupname := range folder.Groups {
-		var u []byte
-		if u = groupsBucket.Get([]byte(groupname)); u == nil {
-			continue
-		}
-		var group Group
-		err := json.Unmarshal(u, &group)
-		if err != nil {
-			return err
-		}
-		var folders []vfs.VirtualFolder
-		for _, groupFolder := range group.VirtualFolders {
-			if folder.Name != groupFolder.Name {
-				folders = append(folders, groupFolder)
-			}
-		}
-		group.VirtualFolders = folders
-		buf, err := json.Marshal(group)
-		if err != nil {
-			return err
-		}
-		err = groupsBucket.Put([]byte(group.Name), buf)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (p *BoltProvider) deleteFolder(baseFolder vfs.BaseVirtualFolder) error {
 	return p.dbHandle.Update(func(tx *bolt.Tx) error {
 		bucket, err := p.getFoldersBucket(tx)
-		if err != nil {
-			return err
-		}
-		usersBucket, err := p.getUsersBucket(tx)
-		if err != nil {
-			return err
-		}
-		groupsBucket, err := p.getGroupsBucket(tx)
 		if err != nil {
 			return err
 		}
@@ -1292,8 +1296,8 @@ func (p *BoltProvider) deleteFolder(baseFolder vfs.BaseVirtualFolder) error {
 		if err != nil {
 			return err
 		}
-		if err = p.deleteFolderMappings(folder, usersBucket, groupsBucket); err != nil {
-			return err
+		if len(folder.Users) > 0 || len(folder.Groups) > 0 {
+			return util.NewValidationError(fmt.Sprintf("the folder %q is referenced, it cannot be removed", folder.Name))
 		}
 
 		return bucket.Delete([]byte(folder.Name))
@@ -1319,8 +1323,8 @@ func (p *BoltProvider) updateFolderQuota(name string, filesAdd int, sizeAdd int6
 			folder.UsedQuotaSize = sizeAdd
 			folder.UsedQuotaFiles = filesAdd
 		} else {
-			folder.UsedQuotaSize += sizeAdd
-			folder.UsedQuotaFiles += filesAdd
+			folder.UsedQuotaSize = addToQuotaCounter(folder.UsedQuotaSize, sizeAdd)
+			folder.UsedQuotaFiles = addToQuotaCounterInt(folder.UsedQuotaFiles, filesAdd)
 		}
 		folder.LastQuotaUpdate = util.GetTimeAsMsSinceEpoch(time.Now())
 		buf, err := json.Marshal(folder)
@@ -1573,7 +1577,7 @@ func (p *BoltProvider) deleteGroup(group Group) error {
 		if err != nil {
 			return err
 		}
-		if len(oldGroup.Users) > 0 {
+		if len(oldGroup.Users) > 0 || len(oldGroup.Admins) > 0 {
 			return util.NewValidationError(fmt.Sprintf("the group %q is referenced, it cannot be removed", oldGroup.Name))
 		}
 		if len(oldGroup.VirtualFolders) > 0 {
@@ -1583,18 +1587,6 @@ func (p *BoltProvider) deleteGroup(group Group) error {
 			}
 			for idx := range oldGroup.VirtualFolders {
 				err = p.removeRelationFromFolderMapping(oldGroup.VirtualFolders[idx], "", oldGroup.Name, foldersBucket)
-				if err != nil {
-					return err
-				}
-			}
-		}
-		if len(oldGroup.Admins) > 0 {
-			adminsBucket, err := p.getAdminsBucket(tx)
-			if err != nil {
-				return err
-			}
-			for idx := range oldGroup.Admins {
-				err = p.removeGroupFromAdminMapping(oldGroup.Name, oldGroup.Admins[idx], adminsBucket)
 				if err != nil {
 					return err
 				}
@@ -2124,6 +2116,10 @@ func (p *BoltProvider) addSharedSession(_ Session) error {
 	return ErrNotImplemented
 }
 
+func (p *BoltProvider) addUniqueSharedSession(_ Session) error {
+	return ErrNotImplemented
+}
+
 func (p *BoltProvider) deleteSharedSession(_ string, _ SessionType) error {
 	return ErrNotImplemented
 }
@@ -2457,6 +2453,10 @@ func (p *BoltProvider) getRecentlyUpdatedRules(after int64) ([]EventRule, error)
 				action.BaseEventAction = baseAction
 				actions = append(actions, *action)
 			}
+			// rules updated by previous versions may have unsorted actions
+			sort.Slice(actions, func(i, j int) bool {
+				return actions[i].Order < actions[j].Order
+			})
 			rule.Actions = actions
 			rules = append(rules, rule)
 		}
@@ -2566,13 +2566,13 @@ func (p *BoltProvider) updateEventRule(rule *EventRule) error {
 		rule.ID = oldRule.ID
 		rule.CreatedAt = oldRule.CreatedAt
 		rule.UpdatedAt = util.GetTimeAsMsSinceEpoch(time.Now())
+		sort.Slice(rule.Actions, func(i, j int) bool {
+			return rule.Actions[i].Order < rule.Actions[j].Order
+		})
 		buf, err := json.Marshal(rule)
 		if err != nil {
 			return err
 		}
-		sort.Slice(rule.Actions, func(i, j int) bool {
-			return rule.Actions[i].Order < rule.Actions[j].Order
-		})
 		err = bucket.Put([]byte(rule.Name), buf)
 		if err == nil {
 			setLastRuleUpdate()
@@ -2740,19 +2740,8 @@ func (p *BoltProvider) deleteRole(role Role) error {
 		if err != nil {
 			return err
 		}
-		if len(oldRole.Admins) > 0 {
+		if len(oldRole.Admins) > 0 || len(oldRole.Users) > 0 {
 			return util.NewValidationError(fmt.Sprintf("the role %q is referenced, it cannot be removed", oldRole.Name))
-		}
-		if len(oldRole.Users) > 0 {
-			bucket, err := p.getUsersBucket(tx)
-			if err != nil {
-				return err
-			}
-			for _, username := range oldRole.Users {
-				if err := p.removeRoleFromUser(username, oldRole.Name, bucket); err != nil {
-					return err
-				}
-			}
 		}
 
 		return bucket.Delete([]byte(role.Name))
@@ -2926,7 +2915,7 @@ func (p *BoltProvider) getIPListEntries(listType IPListType, filter, from, order
 		if err != nil {
 			return err
 		}
-		prefix := []byte(fmt.Sprintf("%d_", listType))
+		prefix := []byte(listType.keyPrefix())
 		acceptKey := func(k []byte) bool {
 			return k != nil && bytes.HasPrefix(k, prefix)
 		}
@@ -2978,9 +2967,8 @@ func (p *BoltProvider) dumpIPListEntries() ([]IPListEntry, error) {
 		if err != nil {
 			return err
 		}
-		if count := bucket.Stats().KeyN; count > ipListMemoryLimit {
-			providerLog(logger.LevelInfo, "IP lists excluded from dump, too many entries: %d", count)
-			return nil
+		if count := bucket.Stats().KeyN; count > ipListDumpLimit {
+			return errTooManyIPListEntries(int64(count))
 		}
 		cursor := bucket.Cursor()
 		for k, v := cursor.First(); k != nil; k, v = cursor.Next() {
@@ -3008,7 +2996,7 @@ func (p *BoltProvider) countIPListEntries(listType IPListType) (int64, error) {
 			count = int64(bucket.Stats().KeyN)
 			return nil
 		}
-		prefix := []byte(fmt.Sprintf("%d_", listType))
+		prefix := []byte(listType.keyPrefix())
 		cursor := bucket.Cursor()
 		for k, _ := cursor.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = cursor.Next() {
 			count++
@@ -3040,7 +3028,7 @@ func (p *BoltProvider) getListEntriesForIP(ip string, listType IPListType) ([]IP
 		if err != nil {
 			return err
 		}
-		prefix := []byte(fmt.Sprintf("%d_", listType))
+		prefix := []byte(listType.keyPrefix())
 		cursor := bucket.Cursor()
 		for k, v := cursor.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = cursor.Next() {
 			var entry IPListEntry
@@ -3161,6 +3149,67 @@ func (p *BoltProvider) initializeDatabase() error {
 	return ErrNoInitRequired
 }
 
+func (p *BoltProvider) ipListEntriesInRolesBucket(tx *bolt.Tx) ([][]byte, [][]byte, error) {
+	bucket, err := p.getRolesBucket(tx)
+	if err != nil {
+		return nil, nil, err
+	}
+	var keys, values [][]byte
+	cursor := bucket.Cursor()
+	for k, v := cursor.First(); k != nil; k, v = cursor.Next() {
+		var entry struct {
+			IPOrNet string `json:"ipornet"`
+		}
+		if err := json.Unmarshal(v, &entry); err != nil || entry.IPOrNet == "" {
+			continue
+		}
+		keys = append(keys, bytes.Clone(k))
+		values = append(values, bytes.Clone(v))
+	}
+	return keys, values, nil
+}
+
+func (p *BoltProvider) repairIPListsBucket() error {
+	var found int
+	err := p.dbHandle.View(func(tx *bolt.Tx) error {
+		keys, _, err := p.ipListEntriesInRolesBucket(tx)
+		found = len(keys)
+		return err
+	})
+	if err != nil || found == 0 {
+		return err
+	}
+	err = p.dbHandle.Update(func(tx *bolt.Tx) error {
+		keys, values, err := p.ipListEntriesInRolesBucket(tx)
+		if err != nil {
+			return err
+		}
+		roles, err := p.getRolesBucket(tx)
+		if err != nil {
+			return err
+		}
+		ipLists, err := p.getIPListsBucket(tx)
+		if err != nil {
+			return err
+		}
+		for idx, key := range keys {
+			if err := ipLists.Put(key, values[idx]); err != nil {
+				return err
+			}
+			if err := roles.Delete(key); err != nil {
+				return err
+			}
+		}
+		found = len(keys)
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("unable to move the IP list entries to their bucket: %w", err)
+	}
+	providerLog(logger.LevelInfo, "%d IP list entries moved from the roles bucket to the IP lists bucket", found)
+	return nil
+}
+
 func (p *BoltProvider) migrateDatabase() error {
 	dbVersion, err := getBoltDatabaseVersion(p.dbHandle)
 	if err != nil {
@@ -3175,6 +3224,7 @@ func (p *BoltProvider) migrateDatabase() error {
 		providerLog(logger.LevelError, "%v", err)
 		logger.ErrorToConsole("%v", err)
 		return err
+<<<<<<< HEAD
 	case version == 29, version == 30, version == 31, version == 32:
 		logger.InfoToConsole("updating database schema version: %d -> 33", version)
 		providerLog(logger.LevelInfo, "updating database schema version: %d -> 33", version)
@@ -3184,6 +3234,18 @@ func (p *BoltProvider) migrateDatabase() error {
 			}
 		}
 		return updateBoltDatabaseVersion(p.dbHandle, 33)
+=======
+	case version >= 33 && version <= 36:
+		logger.InfoToConsole("updating database schema version: %d -> 37", version)
+		providerLog(logger.LevelInfo, "updating database schema version: %d -> 37", version)
+		if err := p.repairIPListsBucket(); err != nil {
+			providerLog(logger.LevelError, "%v", err)
+			logger.ErrorToConsole("%v", err)
+			return err
+		}
+		return updateBoltDatabaseVersion(p.dbHandle, 37)
+
+>>>>>>> refs/upstream-tags/v2.8.0
 	default:
 		if version > boltDatabaseVersion {
 			providerLog(logger.LevelError, "database schema version %d is newer than the supported one: %d", version,
@@ -3205,6 +3267,7 @@ func (p *BoltProvider) revertDatabase(targetVersion int) error {
 		return errors.New("current version match target version, nothing to do")
 	}
 	switch dbVersion.Version {
+<<<<<<< HEAD
 	case 30, 31, 32, 33:
 		logger.InfoToConsole("downgrading database schema version: %d -> 29", dbVersion.Version)
 		providerLog(logger.LevelInfo, "downgrading database schema version: %d -> 29", dbVersion.Version)
@@ -3214,9 +3277,64 @@ func (p *BoltProvider) revertDatabase(targetVersion int) error {
 			}
 		}
 		return updateBoltDatabaseVersion(p.dbHandle, 29)
+=======
+	case 34, 35, 36, 37:
+		if dbVersion.Version == 37 {
+			if err := p.removeIDPIdentities(); err != nil {
+				return err
+			}
+		}
+		logger.InfoToConsole("downgrading database schema version: %d -> 33", dbVersion.Version)
+		providerLog(logger.LevelInfo, "downgrading database schema version: %d -> 33", dbVersion.Version)
+		return updateBoltDatabaseVersion(p.dbHandle, 33)
+
+>>>>>>> refs/upstream-tags/v2.8.0
 	default:
 		return fmt.Errorf("database schema version not handled: %v", dbVersion.Version)
 	}
+}
+
+func (p *BoltProvider) removeIDPIdentities() error {
+	return p.dbHandle.Update(func(tx *bolt.Tx) error {
+		for _, name := range [][]byte{usersIDPIdentitiesBucket, adminsIDPIdentitiesBucket} {
+			if err := tx.DeleteBucket(name); err != nil && !errors.Is(err, bolterrors.ErrBucketNotFound) {
+				return err
+			}
+			if _, err := tx.CreateBucket(name); err != nil {
+				return err
+			}
+		}
+		for _, name := range [][]byte{usersBucket, adminsBucket} {
+			bucket := tx.Bucket(name)
+			if bucket == nil {
+				continue
+			}
+			var keys, values [][]byte
+			cursor := bucket.Cursor()
+			for k, v := cursor.First(); k != nil; k, v = cursor.Next() {
+				var obj map[string]json.RawMessage
+				if err := json.Unmarshal(v, &obj); err != nil {
+					return err
+				}
+				if _, ok := obj["idp_identity"]; !ok {
+					continue
+				}
+				delete(obj, "idp_identity")
+				buf, err := json.Marshal(obj)
+				if err != nil {
+					return err
+				}
+				keys = append(keys, bytes.Clone(k))
+				values = append(values, buf)
+			}
+			for idx, key := range keys {
+				if err := bucket.Put(key, values[idx]); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 func (p *BoltProvider) resetDatabase() error {
@@ -3253,6 +3371,10 @@ func (p *BoltProvider) joinRuleAndActions(r []byte, actionsBucket *bolt.Bucket) 
 		action.BaseEventAction = baseAction
 		actions = append(actions, *action)
 	}
+	// rules updated by previous versions may have unsorted actions
+	sort.Slice(actions, func(i, j int) bool {
+		return actions[i].Order < actions[j].Order
+	})
 	rule.Actions = actions
 	return rule, nil
 }
@@ -3303,17 +3425,6 @@ func (p *BoltProvider) joinUserAndFolders(u []byte, foldersBucket *bolt.Bucket) 
 	return user, err
 }
 
-func (p *BoltProvider) groupExistsInternal(name string, bucket *bolt.Bucket) (Group, error) {
-	var group Group
-	g := bucket.Get([]byte(name))
-	if g == nil {
-		err := util.NewRecordNotFoundError(fmt.Sprintf("group %q does not exist", name))
-		return group, err
-	}
-	err := json.Unmarshal(g, &group)
-	return group, err
-}
-
 func (p *BoltProvider) folderExistsInternal(name string, bucket *bolt.Bucket) (vfs.BaseVirtualFolder, error) {
 	var folder vfs.BaseVirtualFolder
 	f := bucket.Get([]byte(name))
@@ -3336,29 +3447,6 @@ func (p *BoltProvider) addFolderInternal(folder vfs.BaseVirtualFolder, bucket *b
 		return err
 	}
 	return bucket.Put([]byte(folder.Name), buf)
-}
-
-func (p *BoltProvider) removeRoleFromUser(username, role string, bucket *bolt.Bucket) error {
-	u := bucket.Get([]byte(username))
-	if u == nil {
-		providerLog(logger.LevelWarn, "user %q does not exist, cannot remove role %q", username, role)
-		return nil
-	}
-	var user User
-	err := json.Unmarshal(u, &user)
-	if err != nil {
-		return err
-	}
-	if user.Role == role {
-		user.Role = ""
-		buf, err := json.Marshal(user)
-		if err != nil {
-			return err
-		}
-		return bucket.Put([]byte(user.Username), buf)
-	}
-	providerLog(logger.LevelError, "user %q does not have the expected role %q, actual %q", username, role, user.Role)
-	return nil
 }
 
 func (p *BoltProvider) addAdminToRole(username, roleName string, bucket *bolt.Bucket) error {
@@ -3609,31 +3697,6 @@ func (p *BoltProvider) removeAdminFromGroupMapping(username, groupname string, b
 		return err
 	}
 	return bucket.Put([]byte(group.Name), buf)
-}
-
-func (p *BoltProvider) removeGroupFromAdminMapping(groupName, adminName string, bucket *bolt.Bucket) error {
-	var a []byte
-	if a = bucket.Get([]byte(adminName)); a == nil {
-		// the admin does not exist so there is no associated group
-		return nil
-	}
-	var admin Admin
-	err := json.Unmarshal(a, &admin)
-	if err != nil {
-		return err
-	}
-	var newGroups []AdminGroupMapping
-	for _, g := range admin.Groups {
-		if g.Name != groupName {
-			newGroups = append(newGroups, g)
-		}
-	}
-	admin.Groups = newGroups
-	buf, err := json.Marshal(admin)
-	if err != nil {
-		return err
-	}
-	return bucket.Put([]byte(adminName), buf)
 }
 
 func (p *BoltProvider) addRelationToFolderMapping(folderName string, user *User, group *Group, bucket *bolt.Bucket) error {
@@ -3895,7 +3958,7 @@ func (p *BoltProvider) getRolesBucket(tx *bolt.Tx) (*bolt.Bucket, error) {
 
 func (p *BoltProvider) getIPListsBucket(tx *bolt.Tx) (*bolt.Bucket, error) {
 	var err error
-	bucket := tx.Bucket(rolesBucket)
+	bucket := tx.Bucket(ipListsBucket)
 	if bucket == nil {
 		err = fmt.Errorf("unable to find IP lists bucket, bolt database structure not correcly defined")
 	}

@@ -17,8 +17,12 @@ package httpd
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"html/template"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +31,10 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+<<<<<<< HEAD
+=======
+	"slices"
+>>>>>>> refs/upstream-tags/v2.8.0
 	"strings"
 	"testing"
 	"time"
@@ -133,6 +141,509 @@ func TestOIDCInitialization(t *testing.T) {
 	err = config.initialize()
 	assert.NoError(t, err)
 	assert.Equal(t, "http://127.0.0.1:8081"+webOIDCRedirectPath, config.getRedirectURL())
+	config.QueryUserInfo = true
+	err = config.initialize()
+	assert.NoError(t, err)
+	// the sftpgo2 realm has no userinfo endpoint
+	config.ConfigURL = fmt.Sprintf("http://%v/auth/realms/sftpgo2", oidcMockAddr)
+	err = config.initialize()
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "userinfo endpoint")
+	}
+	config.QueryUserInfo = false
+	err = config.initialize()
+	assert.NoError(t, err)
+}
+
+func TestMergeOIDCClaims(t *testing.T) {
+	// ID token claims take precedence, empty values do not override
+	merged := mergeOIDCClaims(
+		map[string]any{"sub": "123", "preferred_username": "user", "email": "", "groups": []any{}},
+		map[string]any{"sub": "123", "preferred_username": "userinfo_user", "email": "user@example.com",
+			"groups": []any{"g1"}, "sftpgo_role": "admin", "empty": nil},
+	)
+	assert.Equal(t, "user", merged["preferred_username"])
+	assert.Equal(t, "user@example.com", merged["email"])
+	assert.Equal(t, []any{"g1"}, merged["groups"])
+	assert.Equal(t, "admin", merged["sftpgo_role"])
+	assert.NotContains(t, merged, "empty")
+	// claims describing the authentication event are read from the ID token only
+	merged = mergeOIDCClaims(
+		map[string]any{"sub": "123", "sid": "sid123"},
+		map[string]any{"sub": "123", "sid": "sid456", "auth_time": 1, "nonce": "nonce456"},
+	)
+	assert.Equal(t, "sid123", merged["sid"])
+	assert.NotContains(t, merged, "auth_time")
+	assert.NotContains(t, merged, "nonce")
+	merged = mergeOIDCClaims(nil, map[string]any{"preferred_username": "userinfo_user"})
+	assert.Equal(t, "userinfo_user", merged["preferred_username"])
+	merged = mergeOIDCClaims(map[string]any{"preferred_username": "user"}, nil)
+	assert.Equal(t, "user", merged["preferred_username"])
+}
+
+func TestOIDCAuthRequestBoundToBrowser(t *testing.T) {
+	server := getTestOIDCServer()
+	err := server.binding.OIDC.initialize()
+	assert.NoError(t, err)
+	err = server.initializeRouter()
+	require.NoError(t, err)
+
+	startAuth := func(r *http.Request) (string, *httptest.ResponseRecorder) {
+		rr := httptest.NewRecorder()
+		server.router.ServeHTTP(rr, r)
+		require.Equal(t, http.StatusFound, rr.Code)
+		return getOIDCPendingAuthFromResponse(t, rr).State, rr
+	}
+	newLoginRequest := func() *http.Request {
+		r, err := http.NewRequest(http.MethodGet, webClientOIDCLoginPath, nil)
+		require.NoError(t, err)
+		return r
+	}
+	checkRefused := func(r *http.Request) {
+		rr := httptest.NewRecorder()
+		server.router.ServeHTTP(rr, r)
+		assert.Equal(t, http.StatusBadRequest, rr.Code)
+		assert.Contains(t, rr.Body.String(), util.I18nInvalidAuth)
+		// a refused attempt leaves the state cookie in place
+		assert.Nil(t, getOIDCStateCookie(rr))
+	}
+
+	server.binding.OIDC.oauth2Config = &mockOAuth2Config{
+		tokenSource: &mockTokenSource{},
+		authCodeURL: webOIDCRedirectPath,
+		err:         common.ErrGenericFailure,
+	}
+
+	// the refused attempts must not discard the request: the browser that started
+	// it completes it afterwards, failing later on the token exchange
+	state, loginRR := startAuth(newLoginRequest())
+	stateCookie := getOIDCStateCookie(loginRR)
+	require.NotNil(t, stateCookie)
+	assert.True(t, stateCookie.HttpOnly)
+	assert.Equal(t, http.SameSiteLaxMode, stateCookie.SameSite)
+	assert.Equal(t, "/", stateCookie.Path)
+	assert.Equal(t, authStateValidity/1000, stateCookie.MaxAge)
+
+	r, err := http.NewRequest(http.MethodGet, webOIDCRedirectPath+"?state="+state, nil)
+	assert.NoError(t, err)
+	checkRefused(r)
+	// the state cookie of another browser
+	_, otherRR := startAuth(newLoginRequest())
+	r, err = http.NewRequest(http.MethodGet, webOIDCRedirectPath+"?state="+state, nil)
+	assert.NoError(t, err)
+	addOIDCStateCookie(r, otherRR)
+	checkRefused(r)
+	// a tampered state cookie
+	data, err := base64.RawURLEncoding.DecodeString(stateCookie.Value)
+	require.NoError(t, err)
+	data[len(data)/2] ^= 0x01
+	r, err = http.NewRequest(http.MethodGet, webOIDCRedirectPath+"?state="+state, nil)
+	assert.NoError(t, err)
+	r.AddCookie(&http.Cookie{Name: oidcStateCookieKey, Value: base64.RawURLEncoding.EncodeToString(data)})
+	checkRefused(r)
+	// a state cookie encrypted with another key
+	authReq := newTestOIDCPendingAuth(tokenAudienceWebClient)
+	authReq.State = state
+	value, err := encodeOIDCPendingAuth(authReq, util.GenerateRandomBytes(32))
+	assert.NoError(t, err)
+	r, err = http.NewRequest(http.MethodGet, webOIDCRedirectPath+"?state="+state, nil)
+	assert.NoError(t, err)
+	r.AddCookie(&http.Cookie{Name: oidcStateCookieKey, Value: value})
+	checkRefused(r)
+	// no state
+	r, err = http.NewRequest(http.MethodGet, webOIDCRedirectPath, nil)
+	assert.NoError(t, err)
+	addOIDCStateCookie(r, loginRR)
+	checkRefused(r)
+
+	rr := httptest.NewRecorder()
+	r, err = http.NewRequest(http.MethodGet, webOIDCRedirectPath+"?state="+state, nil)
+	assert.NoError(t, err)
+	addOIDCStateCookie(r, loginRR)
+	server.router.ServeHTTP(rr, r)
+	assert.Equal(t, http.StatusFound, rr.Code)
+	assert.Equal(t, webClientLoginPath, rr.Header().Get("Location"))
+	assert.True(t, isOIDCStateCookieRemoved(rr))
+
+	// a request started later replaces the state cookie, so the earlier one can no
+	// longer be completed while the later one can
+	firstState, firstRR := startAuth(newLoginRequest())
+	r = newLoginRequest()
+	addOIDCStateCookie(r, firstRR)
+	secondState, secondRR := startAuth(r)
+	assert.NotEqual(t, firstState, secondState)
+
+	r, err = http.NewRequest(http.MethodGet, webOIDCRedirectPath+"?state="+firstState, nil)
+	assert.NoError(t, err)
+	addOIDCStateCookie(r, secondRR)
+	checkRefused(r)
+
+	rr = httptest.NewRecorder()
+	r, err = http.NewRequest(http.MethodGet, webOIDCRedirectPath+"?state="+secondState, nil)
+	assert.NoError(t, err)
+	addOIDCStateCookie(r, secondRR)
+	server.router.ServeHTTP(rr, r)
+	assert.Equal(t, http.StatusFound, rr.Code)
+	assert.Equal(t, webClientLoginPath, rr.Header().Get("Location"))
+	assert.True(t, isOIDCStateCookieRemoved(rr))
+}
+
+const base64URLAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+func newTestOIDCPendingAuth(audience tokenAudience) oidcPendingAuth {
+	return newOIDCPendingAuth(audience)
+}
+
+func newOIDCRedirectRequest(authReq oidcPendingAuth) (*http.Request, error) {
+	r, err := http.NewRequest(http.MethodGet, webOIDCRedirectPath+"?state="+authReq.State, nil)
+	if err != nil {
+		return nil, err
+	}
+	value, err := encodeOIDCPendingAuth(authReq, oidcStateKey)
+	if err != nil {
+		return nil, err
+	}
+	r.AddCookie(&http.Cookie{Name: oidcStateCookieKey, Value: value})
+	return r, nil
+}
+
+func getOIDCStateCookie(rr *httptest.ResponseRecorder) *http.Cookie {
+	for _, c := range rr.Result().Cookies() {
+		if c.Name == oidcStateCookieKey {
+			return c
+		}
+	}
+	return nil
+}
+
+func addOIDCStateCookie(r *http.Request, rr *httptest.ResponseRecorder) {
+	if c := getOIDCStateCookie(rr); c != nil {
+		r.AddCookie(&http.Cookie{Name: c.Name, Value: c.Value})
+	}
+}
+
+func getOIDCPendingAuthFromResponse(t *testing.T, rr *httptest.ResponseRecorder) oidcPendingAuth {
+	t.Helper()
+
+	c := getOIDCStateCookie(rr)
+	require.NotNil(t, c)
+	authReq, err := decodeOIDCPendingAuth(c.Value, oidcStateKey)
+	require.NoError(t, err)
+	return authReq
+}
+
+func isOIDCStateCookieRemoved(rr *httptest.ResponseRecorder) bool {
+	c := getOIDCStateCookie(rr)
+	return c != nil && c.MaxAge < 0
+}
+
+func TestOIDCQueryUserInfo(t *testing.T) {
+	oidcMgr, ok := oidcMgr.(*memoryOIDCManager)
+	require.True(t, ok)
+	server := getTestOIDCServer()
+	server.binding.OIDC.QueryUserInfo = true
+	server.binding.OIDC.CustomFields = []string{"email"}
+	err := server.binding.OIDC.initialize()
+	assert.NoError(t, err)
+	err = server.initializeRouter()
+	require.NoError(t, err)
+
+	admin := dataprovider.Admin{
+		Username:    "oidc_user",
+		Password:    "p",
+		Permissions: []string{dataprovider.PermAdminAny},
+		Status:      1,
+	}
+	err = dataprovider.AddAdmin(&admin, "", "", "")
+	assert.NoError(t, err)
+	defer func() {
+		err := dataprovider.DeleteAdmin(admin.Username, "", "", "")
+		assert.NoError(t, err)
+	}()
+
+	// the mock user info endpoint returns preferred_username "oidc_user" and sftpgo_role "admin"
+	token := (&oauth2.Token{
+		AccessToken: "123",
+		Expiry:      time.Now().Add(5 * time.Minute),
+	}).WithExtra(map[string]any{"id_token": "id_token_val"})
+	server.binding.OIDC.oauth2Config = &mockOAuth2Config{
+		tokenSource: &mockTokenSource{},
+		token:       token,
+	}
+	// minimal ID token: username and role come from the user info response
+	authReq := newTestOIDCPendingAuth(tokenAudienceWebAdmin)
+	idToken := &oidc.IDToken{
+		Nonce:   authReq.Nonce,
+		Expiry:  time.Now().Add(5 * time.Minute),
+		Subject: "123",
+	}
+	setIDTokenClaims(idToken, []byte(`{"sub":"123","sid":"sid789"}`))
+	server.binding.OIDC.verifier = &mockOIDCVerifier{token: idToken}
+	rr := httptest.NewRecorder()
+	r, err := newOIDCRedirectRequest(authReq)
+	assert.NoError(t, err)
+	server.router.ServeHTTP(rr, r)
+	assert.Equal(t, http.StatusFound, rr.Code, rr.Body.String())
+	assert.Equal(t, webUsersPath, rr.Header().Get("Location"))
+	require.Len(t, oidcMgr.tokens, 1)
+	var tokenCookie string
+	for k := range oidcMgr.tokens {
+		tokenCookie = k
+	}
+	oidcToken, err := oidcMgr.getToken(tokenCookie)
+	assert.NoError(t, err)
+	assert.Equal(t, "oidc_user", oidcToken.Username)
+	assert.Equal(t, "sid789", oidcToken.SessionID)
+	assert.True(t, oidcToken.isAdmin())
+	// custom fields can be read from the user info response
+	if assert.NotNil(t, oidcToken.CustomFields) {
+		assert.Equal(t, "example@example.com", (*oidcToken.CustomFields)["email"])
+	}
+	oidcMgr.removeToken(tokenCookie)
+
+	// ID token claims take precedence over user info claims
+	authReq = newTestOIDCPendingAuth(tokenAudienceWebAdmin)
+	idToken = &oidc.IDToken{
+		Nonce:   authReq.Nonce,
+		Expiry:  time.Now().Add(5 * time.Minute),
+		Subject: "123",
+	}
+	setIDTokenClaims(idToken, []byte(`{"sub":"123","preferred_username":"admin","sftpgo_role":"admin"}`))
+	server.binding.OIDC.verifier = &mockOIDCVerifier{token: idToken}
+	rr = httptest.NewRecorder()
+	r, err = newOIDCRedirectRequest(authReq)
+	assert.NoError(t, err)
+	server.router.ServeHTTP(rr, r)
+	assert.Equal(t, http.StatusFound, rr.Code, rr.Body.String())
+	assert.Equal(t, webUsersPath, rr.Header().Get("Location"))
+	require.Len(t, oidcMgr.tokens, 1)
+	for k := range oidcMgr.tokens {
+		tokenCookie = k
+	}
+	oidcToken, err = oidcMgr.getToken(tokenCookie)
+	assert.NoError(t, err)
+	assert.Equal(t, "admin", oidcToken.Username)
+	oidcMgr.removeToken(tokenCookie)
+
+	// the role from the user info response cannot override the ID token role
+	authReq = newTestOIDCPendingAuth(tokenAudienceWebAdmin)
+	idToken = &oidc.IDToken{
+		Nonce:   authReq.Nonce,
+		Expiry:  time.Now().Add(5 * time.Minute),
+		Subject: "123",
+	}
+	setIDTokenClaims(idToken, []byte(`{"sub":"123","preferred_username":"oidc_user","sftpgo_role":"user"}`))
+	server.binding.OIDC.verifier = &mockOIDCVerifier{token: idToken}
+	rr = httptest.NewRecorder()
+	r, err = newOIDCRedirectRequest(authReq)
+	assert.NoError(t, err)
+	server.router.ServeHTTP(rr, r)
+	assert.Equal(t, http.StatusFound, rr.Code)
+	assert.Equal(t, webAdminLoginPath, rr.Header().Get("Location"))
+	require.Len(t, oidcMgr.tokens, 0)
+
+	// a user info subject not matching the ID token subject rejects the login
+	authReq = newTestOIDCPendingAuth(tokenAudienceWebAdmin)
+	idToken = &oidc.IDToken{
+		Nonce:   authReq.Nonce,
+		Expiry:  time.Now().Add(5 * time.Minute),
+		Subject: "456",
+	}
+	setIDTokenClaims(idToken, []byte(`{"sub":"456","preferred_username":"admin","sftpgo_role":"admin"}`))
+	server.binding.OIDC.verifier = &mockOIDCVerifier{token: idToken}
+	rr = httptest.NewRecorder()
+	r, err = newOIDCRedirectRequest(authReq)
+	assert.NoError(t, err)
+	server.router.ServeHTTP(rr, r)
+	assert.Equal(t, http.StatusFound, rr.Code)
+	assert.Equal(t, webAdminLoginPath, rr.Header().Get("Location"))
+	require.Len(t, oidcMgr.tokens, 0)
+
+	// a user info endpoint error rejects the login
+	token = (&oauth2.Token{
+		AccessToken: "500",
+		Expiry:      time.Now().Add(5 * time.Minute),
+	}).WithExtra(map[string]any{"id_token": "id_token_val"})
+	server.binding.OIDC.oauth2Config = &mockOAuth2Config{
+		tokenSource: &mockTokenSource{},
+		token:       token,
+	}
+	authReq = newTestOIDCPendingAuth(tokenAudienceWebAdmin)
+	idToken = &oidc.IDToken{
+		Nonce:   authReq.Nonce,
+		Expiry:  time.Now().Add(5 * time.Minute),
+		Subject: "123",
+	}
+	setIDTokenClaims(idToken, []byte(`{"sub":"123","preferred_username":"admin","sftpgo_role":"admin"}`))
+	server.binding.OIDC.verifier = &mockOIDCVerifier{token: idToken}
+	rr = httptest.NewRecorder()
+	r, err = newOIDCRedirectRequest(authReq)
+	assert.NoError(t, err)
+	server.router.ServeHTTP(rr, r)
+	assert.Equal(t, http.StatusFound, rr.Code)
+	assert.Equal(t, webAdminLoginPath, rr.Header().Get("Location"))
+	require.Len(t, oidcMgr.tokens, 0)
+}
+
+func TestValidateOIDCEmailVerified(t *testing.T) {
+	tests := []struct {
+		name     string
+		claims   map[string]any
+		required bool
+		wantErr  bool
+	}{
+		{
+			name:     "check disabled",
+			claims:   map[string]any{"sub": "user1"},
+			required: false,
+			wantErr:  false,
+		},
+		{
+			name:     "verified, boolean claim",
+			claims:   map[string]any{"email_verified": true},
+			required: true,
+			wantErr:  false,
+		},
+		{
+			name:     "not verified, boolean claim",
+			claims:   map[string]any{"email_verified": false},
+			required: true,
+			wantErr:  true,
+		},
+		{
+			name:     "invalid claim type, string",
+			claims:   map[string]any{"email_verified": "true"},
+			required: true,
+			wantErr:  true,
+		},
+		{
+			name:     "invalid claim type, number",
+			claims:   map[string]any{"email_verified": float64(1)},
+			required: true,
+			wantErr:  true,
+		},
+		{
+			name:     "missing claim",
+			claims:   map[string]any{"sub": "user1"},
+			required: true,
+			wantErr:  true,
+		},
+		{
+			name:     "null claim",
+			claims:   map[string]any{"email_verified": nil},
+			required: true,
+			wantErr:  true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateOIDCEmailVerified(tt.claims, tt.required)
+			if tt.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestOIDCRequireVerifiedEmail(t *testing.T) {
+	oidcMgr, ok := oidcMgr.(*memoryOIDCManager)
+	require.True(t, ok)
+	server := getTestOIDCServer()
+	server.binding.OIDC.RequireVerifiedEmail = true
+	err := server.binding.OIDC.initialize()
+	assert.NoError(t, err)
+	err = server.initializeRouter()
+	require.NoError(t, err)
+
+	admin := dataprovider.Admin{
+		Username:    "oidc_user",
+		Password:    "p",
+		Permissions: []string{dataprovider.PermAdminAny},
+		Status:      1,
+	}
+	err = dataprovider.AddAdmin(&admin, "", "", "")
+	assert.NoError(t, err)
+	defer func() {
+		err := dataprovider.DeleteAdmin(admin.Username, "", "", "")
+		assert.NoError(t, err)
+	}()
+
+	token := (&oauth2.Token{
+		AccessToken: "123",
+		Expiry:      time.Now().Add(5 * time.Minute),
+	}).WithExtra(map[string]any{"id_token": "id_token_val"})
+	server.binding.OIDC.oauth2Config = &mockOAuth2Config{
+		tokenSource: &mockTokenSource{},
+		token:       token,
+	}
+
+	doLogin := func(idTokenClaims string) *httptest.ResponseRecorder {
+		authReq := newTestOIDCPendingAuth(tokenAudienceWebAdmin)
+		idToken := &oidc.IDToken{
+			Nonce:   authReq.Nonce,
+			Expiry:  time.Now().Add(5 * time.Minute),
+			Subject: "123",
+		}
+		setIDTokenClaims(idToken, []byte(idTokenClaims))
+		server.binding.OIDC.verifier = &mockOIDCVerifier{token: idToken}
+		rr := httptest.NewRecorder()
+		r, err := newOIDCRedirectRequest(authReq)
+		assert.NoError(t, err)
+		server.router.ServeHTTP(rr, r)
+		return rr
+	}
+
+	// a missing email_verified claim rejects the login
+	rr := doLogin(`{"sub":"123","preferred_username":"oidc_user","sftpgo_role":"admin"}`)
+	assert.Equal(t, http.StatusFound, rr.Code)
+	assert.Equal(t, webAdminLoginPath, rr.Header().Get("Location"))
+	require.Len(t, oidcMgr.tokens, 0)
+
+	// an email_verified claim set to false rejects the login
+	rr = doLogin(`{"sub":"123","preferred_username":"oidc_user","sftpgo_role":"admin","email_verified":false}`)
+	assert.Equal(t, http.StatusFound, rr.Code)
+	assert.Equal(t, webAdminLoginPath, rr.Header().Get("Location"))
+	require.Len(t, oidcMgr.tokens, 0)
+
+	// an email_verified claim set to true allows the login
+	rr = doLogin(`{"sub":"123","preferred_username":"oidc_user","sftpgo_role":"admin","email_verified":true}`)
+	assert.Equal(t, http.StatusFound, rr.Code, rr.Body.String())
+	assert.Equal(t, webUsersPath, rr.Header().Get("Location"))
+	require.Len(t, oidcMgr.tokens, 1)
+	for k := range oidcMgr.tokens {
+		oidcMgr.removeToken(k)
+	}
+
+	// the claim can also be provided by the user info endpoint
+	server.binding.OIDC.QueryUserInfo = true
+	rr = doLogin(`{"sub":"123","preferred_username":"oidc_user","sftpgo_role":"admin"}`)
+	assert.Equal(t, http.StatusFound, rr.Code, rr.Body.String())
+	assert.Equal(t, webUsersPath, rr.Header().Get("Location"))
+	require.Len(t, oidcMgr.tokens, 1)
+	for k := range oidcMgr.tokens {
+		oidcMgr.removeToken(k)
+	}
+
+	// the ID token claim takes precedence over the user info one, which is set to true
+	rr = doLogin(`{"sub":"123","preferred_username":"oidc_user","sftpgo_role":"admin","email_verified":false}`)
+	assert.Equal(t, http.StatusFound, rr.Code)
+	assert.Equal(t, webAdminLoginPath, rr.Header().Get("Location"))
+	require.Len(t, oidcMgr.tokens, 0)
+
+	// the login is rejected if neither source provides the claim
+	server.binding.OIDC.oauth2Config = &mockOAuth2Config{
+		tokenSource: &mockTokenSource{},
+		token: (&oauth2.Token{
+			AccessToken: "789",
+			Expiry:      time.Now().Add(5 * time.Minute),
+		}).WithExtra(map[string]any{"id_token": "id_token_val"}),
+	}
+	rr = doLogin(`{"sub":"123","preferred_username":"oidc_user","sftpgo_role":"admin"}`)
+	assert.Equal(t, http.StatusFound, rr.Code)
+	assert.Equal(t, webAdminLoginPath, rr.Header().Get("Location"))
+	require.Len(t, oidcMgr.tokens, 0)
 }
 
 func TestOIDCAuthRequestBoundToBrowser(t *testing.T) {
@@ -281,16 +792,14 @@ func TestOIDCLoginLogout(t *testing.T) {
 		State:    util.GenerateOpaqueString(),
 		Nonce:    util.GenerateOpaqueString(),
 		Audience: tokenAudienceWebClient,
-		IssuedAt: util.GetTimeAsMsSinceEpoch(time.Now().Add(-10 * time.Minute)),
+		IssuedAt: util.GetTimeAsMsSinceEpoch(time.Now().Add(-15 * time.Minute)),
 	}
-	oidcMgr.addPendingAuth(expiredAuthReq)
 	rr = httptest.NewRecorder()
-	r, err = http.NewRequest(http.MethodGet, webOIDCRedirectPath+"?state="+expiredAuthReq.State, nil)
+	r, err = newOIDCRedirectRequest(expiredAuthReq)
 	assert.NoError(t, err)
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusBadRequest, rr.Code)
 	assert.Contains(t, rr.Body.String(), util.I18nInvalidAuth)
-	oidcMgr.removePendingAuth(expiredAuthReq.State)
 
 	server.binding.OIDC.oauth2Config = &mockOAuth2Config{
 		tokenSource: &mockTokenSource{},
@@ -307,20 +816,27 @@ func TestOIDCLoginLogout(t *testing.T) {
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webOIDCRedirectPath, rr.Header().Get("Location"))
+<<<<<<< HEAD
 	require.Len(t, oidcMgr.pendingAuths, 1)
 	var state string
 	for k := range oidcMgr.pendingAuths {
 		state = k
 	}
+=======
+	state := getOIDCPendingAuthFromResponse(t, rr).State
+>>>>>>> refs/upstream-tags/v2.8.0
 	loginRR := rr
 	rr = httptest.NewRecorder()
 	r, err = http.NewRequest(http.MethodGet, webOIDCRedirectPath+"?state="+state, nil)
 	assert.NoError(t, err)
+<<<<<<< HEAD
 	setOIDCBrowserCookie(r, loginRR)
+=======
+	addOIDCStateCookie(r, loginRR)
+>>>>>>> refs/upstream-tags/v2.8.0
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webAdminLoginPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	rr = httptest.NewRecorder()
 	r, err = http.NewRequest(http.MethodGet, webAdminLoginPath, nil)
 	assert.NoError(t, err)
@@ -333,19 +849,26 @@ func TestOIDCLoginLogout(t *testing.T) {
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webOIDCRedirectPath, rr.Header().Get("Location"))
+<<<<<<< HEAD
 	require.Len(t, oidcMgr.pendingAuths, 1)
 	for k := range oidcMgr.pendingAuths {
 		state = k
 	}
+=======
+	state = getOIDCPendingAuthFromResponse(t, rr).State
+>>>>>>> refs/upstream-tags/v2.8.0
 	loginRR = rr
 	rr = httptest.NewRecorder()
 	r, err = http.NewRequest(http.MethodGet, webOIDCRedirectPath+"?state="+state, nil)
 	assert.NoError(t, err)
+<<<<<<< HEAD
 	setOIDCBrowserCookie(r, loginRR)
+=======
+	addOIDCStateCookie(r, loginRR)
+>>>>>>> refs/upstream-tags/v2.8.0
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webClientLoginPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	rr = httptest.NewRecorder()
 	r, err = http.NewRequest(http.MethodGet, webClientLoginPath, nil)
 	assert.NoError(t, err)
@@ -362,14 +885,16 @@ func TestOIDCLoginLogout(t *testing.T) {
 		err: nil,
 	}
 	authReq := newTestOIDCPendingAuth(tokenAudienceWebClient)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	rr = httptest.NewRecorder()
 	r, err = newOIDCRedirectRequest(authReq)
 	assert.NoError(t, err)
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webClientLoginPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	// now fail to verify the id token
 	token := &oauth2.Token{
 		AccessToken: "123",
@@ -385,31 +910,38 @@ func TestOIDCLoginLogout(t *testing.T) {
 		err:         nil,
 	}
 	authReq = newTestOIDCPendingAuth(tokenAudienceWebClient)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	rr = httptest.NewRecorder()
 	r, err = newOIDCRedirectRequest(authReq)
 	assert.NoError(t, err)
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webClientLoginPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	// id token nonce does not match
 	server.binding.OIDC.verifier = &mockOIDCVerifier{
 		err:   nil,
 		token: &oidc.IDToken{},
 	}
 	authReq = newTestOIDCPendingAuth(tokenAudienceWebClient)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	rr = httptest.NewRecorder()
 	r, err = newOIDCRedirectRequest(authReq)
 	assert.NoError(t, err)
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webClientLoginPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	// null id token claims
 	authReq = newTestOIDCPendingAuth(tokenAudienceWebClient)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	server.binding.OIDC.verifier = &mockOIDCVerifier{
 		err: nil,
 		token: &oidc.IDToken{
@@ -422,10 +954,12 @@ func TestOIDCLoginLogout(t *testing.T) {
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webClientLoginPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	// invalid id token claims: no username
 	authReq = newTestOIDCPendingAuth(tokenAudienceWebClient)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	idToken := &oidc.IDToken{
 		Nonce:  authReq.Nonce,
 		Expiry: time.Now().Add(5 * time.Minute),
@@ -441,10 +975,12 @@ func TestOIDCLoginLogout(t *testing.T) {
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webClientLoginPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	// invalid id token clamims: username not a string
 	authReq = newTestOIDCPendingAuth(tokenAudienceWebClient)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	idToken = &oidc.IDToken{
 		Nonce:  authReq.Nonce,
 		Expiry: time.Now().Add(5 * time.Minute),
@@ -460,10 +996,12 @@ func TestOIDCLoginLogout(t *testing.T) {
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webClientLoginPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	// invalid audience
 	authReq = newTestOIDCPendingAuth(tokenAudienceWebClient)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	idToken = &oidc.IDToken{
 		Nonce:  authReq.Nonce,
 		Expiry: time.Now().Add(5 * time.Minute),
@@ -479,10 +1017,12 @@ func TestOIDCLoginLogout(t *testing.T) {
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webClientLoginPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	// invalid audience
 	authReq = newTestOIDCPendingAuth(tokenAudienceWebAdmin)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	idToken = &oidc.IDToken{
 		Nonce:  authReq.Nonce,
 		Expiry: time.Now().Add(5 * time.Minute),
@@ -498,10 +1038,12 @@ func TestOIDCLoginLogout(t *testing.T) {
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webAdminLoginPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	// mapped user not found
 	authReq = newTestOIDCPendingAuth(tokenAudienceWebAdmin)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	idToken = &oidc.IDToken{
 		Nonce:  authReq.Nonce,
 		Expiry: time.Now().Add(5 * time.Minute),
@@ -517,10 +1059,12 @@ func TestOIDCLoginLogout(t *testing.T) {
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webAdminLoginPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	// admin login ok
 	authReq = newTestOIDCPendingAuth(tokenAudienceWebAdmin)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	idToken = &oidc.IDToken{
 		Nonce:  authReq.Nonce,
 		Expiry: time.Now().Add(5 * time.Minute),
@@ -536,7 +1080,6 @@ func TestOIDCLoginLogout(t *testing.T) {
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webUsersPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	require.Len(t, oidcMgr.tokens, 1)
 	// admin profile is not available
 	var tokenCookie string
@@ -585,7 +1128,6 @@ func TestOIDCLoginLogout(t *testing.T) {
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webAdminLoginPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	require.Len(t, oidcMgr.tokens, 0)
 	// now login and logout a user
 	username := "test_oidc_user"
@@ -609,7 +1151,10 @@ func TestOIDCLoginLogout(t *testing.T) {
 	assert.NoError(t, err)
 
 	authReq = newTestOIDCPendingAuth(tokenAudienceWebClient)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	idToken = &oidc.IDToken{
 		Nonce:  authReq.Nonce,
 		Expiry: time.Now().Add(5 * time.Minute),
@@ -625,7 +1170,6 @@ func TestOIDCLoginLogout(t *testing.T) {
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webClientFilesPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	require.Len(t, oidcMgr.tokens, 1)
 	// user profile is not available
 	for k := range oidcMgr.tokens {
@@ -677,7 +1221,6 @@ func TestOIDCLoginLogout(t *testing.T) {
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webClientLoginPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	require.Len(t, oidcMgr.tokens, 0)
 
 	err = os.RemoveAll(user.GetHomeDir())
@@ -705,11 +1248,15 @@ func TestOIDCLoginNextRedirect(t *testing.T) {
 	assert.NoError(t, err)
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
+<<<<<<< HEAD
 	require.Len(t, oidcMgr.pendingAuths, 1)
 	for k := range oidcMgr.pendingAuths {
 		assert.Equal(t, safeNext, oidcMgr.pendingAuths[k].Next)
 		oidcMgr.removePendingAuth(k)
 	}
+=======
+	assert.Equal(t, safeNext, getOIDCPendingAuthFromResponse(t, rr).Next)
+>>>>>>> refs/upstream-tags/v2.8.0
 
 	// an unsafe next (external URL) is dropped
 	rr = httptest.NewRecorder()
@@ -717,6 +1264,7 @@ func TestOIDCLoginNextRedirect(t *testing.T) {
 	assert.NoError(t, err)
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
+<<<<<<< HEAD
 	require.Len(t, oidcMgr.pendingAuths, 1)
 	for k := range oidcMgr.pendingAuths {
 		assert.Empty(t, oidcMgr.pendingAuths[k].Next)
@@ -724,17 +1272,52 @@ func TestOIDCLoginNextRedirect(t *testing.T) {
 	}
 
 	// an over-long next is dropped to bound the memory held in the pending auth
+=======
+	assert.Empty(t, getOIDCPendingAuthFromResponse(t, rr).Next)
+
+	// an over-long next is dropped
+>>>>>>> refs/upstream-tags/v2.8.0
 	longNext := webClientFilesPath + "?path=" + strings.Repeat("a", maxWebClientNextLength)
 	rr = httptest.NewRecorder()
 	r, err = http.NewRequest(http.MethodGet, webClientOIDCLoginPath+"?next="+url.QueryEscape(longNext), nil)
 	assert.NoError(t, err)
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
+<<<<<<< HEAD
 	require.Len(t, oidcMgr.pendingAuths, 1)
 	for k := range oidcMgr.pendingAuths {
 		assert.Empty(t, oidcMgr.pendingAuths[k].Next)
 		oidcMgr.removePendingAuth(k)
 	}
+=======
+	assert.Empty(t, getOIDCPendingAuthFromResponse(t, rr).Next)
+
+	// a safe next that does not fit in the state cookie is dropped, the login
+	// proceeds without it and the cookie stays within the browser limits.
+	// The size is checked on the cookie: escaping can make a short next large
+	for _, next := range []string{
+		webClientFilesPath + "?path=" + strings.Repeat("a", 1500),
+		webClientFilesPath + "?" + strings.Repeat("&", 1000),
+		webClientFilesPath + "?path=" + strings.Repeat("<>", 500),
+	} {
+		rr = httptest.NewRecorder()
+		r, err = http.NewRequest(http.MethodGet, webClientOIDCLoginPath+"?next="+url.QueryEscape(next), nil)
+		assert.NoError(t, err)
+		server.router.ServeHTTP(rr, r)
+		assert.Equal(t, http.StatusFound, rr.Code)
+		assert.Empty(t, getOIDCPendingAuthFromResponse(t, rr).Next)
+		assert.LessOrEqual(t, len(getOIDCStateCookie(rr).Value), maxOIDCStateCookieLength)
+	}
+	// a next that fits is kept
+	keptNext := webClientFilesPath + "?path=" + strings.Repeat("a", 1000)
+	rr = httptest.NewRecorder()
+	r, err = http.NewRequest(http.MethodGet, webClientOIDCLoginPath+"?next="+url.QueryEscape(keptNext), nil)
+	assert.NoError(t, err)
+	server.router.ServeHTTP(rr, r)
+	assert.Equal(t, http.StatusFound, rr.Code)
+	assert.Equal(t, keptNext, getOIDCPendingAuthFromResponse(t, rr).Next)
+	assert.LessOrEqual(t, len(getOIDCStateCookie(rr).Value), maxOIDCStateCookieLength)
+>>>>>>> refs/upstream-tags/v2.8.0
 
 	// the web admin login flow ignores next
 	rr = httptest.NewRecorder()
@@ -742,11 +1325,15 @@ func TestOIDCLoginNextRedirect(t *testing.T) {
 	assert.NoError(t, err)
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
+<<<<<<< HEAD
 	require.Len(t, oidcMgr.pendingAuths, 1)
 	for k := range oidcMgr.pendingAuths {
 		assert.Empty(t, oidcMgr.pendingAuths[k].Next)
 		oidcMgr.removePendingAuth(k)
 	}
+=======
+	assert.Empty(t, getOIDCPendingAuthFromResponse(t, rr).Next)
+>>>>>>> refs/upstream-tags/v2.8.0
 
 	// the login page builds the OIDC button URL preserving a safe next
 	rr = httptest.NewRecorder()
@@ -789,7 +1376,10 @@ func TestOIDCLoginNextRedirect(t *testing.T) {
 	// the callback redirects to the stored safe next
 	authReq := newTestOIDCPendingAuth(tokenAudienceWebClient)
 	authReq.Next = safeNext
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	idToken := &oidc.IDToken{
 		Nonce:  authReq.Nonce,
 		Expiry: time.Now().Add(5 * time.Minute),
@@ -811,7 +1401,10 @@ func TestOIDCLoginNextRedirect(t *testing.T) {
 
 	// with no stored next the callback falls back to the files page
 	authReq = newTestOIDCPendingAuth(tokenAudienceWebClient)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	idToken = &oidc.IDToken{
 		Nonce:  authReq.Nonce,
 		Expiry: time.Now().Add(5 * time.Minute),
@@ -940,6 +1533,64 @@ func TestOIDCRefreshToken(t *testing.T) {
 	// user does not exist
 	err = token.refresh(context.Background(), &config, &verifier, r)
 	assert.Error(t, err)
+	require.Len(t, oidcMgr.tokens, 1)
+	oidcMgr.removeToken(token.Cookie)
+	require.Len(t, oidcMgr.tokens, 0)
+}
+
+func TestOIDCRefreshWithUserInfoClaims(t *testing.T) {
+	oidcMgr, ok := oidcMgr.(*memoryOIDCManager)
+	require.True(t, ok)
+	admin := dataprovider.Admin{
+		Username:    "oidc_userinfo_refresh",
+		Password:    "p",
+		Permissions: []string{dataprovider.PermAdminAny},
+		Status:      1,
+	}
+	err := dataprovider.AddAdmin(&admin, "", "", "")
+	assert.NoError(t, err)
+	defer func() {
+		err := dataprovider.DeleteAdmin(admin.Username, "", "", "")
+		assert.NoError(t, err)
+	}()
+
+	r, err := http.NewRequest(http.MethodGet, webUsersPath, nil)
+	assert.NoError(t, err)
+	// username and role as populated from the UserInfo claims at login
+	token := oidcToken{
+		Cookie:       util.GenerateOpaqueString(),
+		AccessToken:  xid.New().String(),
+		RefreshToken: xid.New().String(),
+		TokenType:    "Bearer",
+		ExpiresAt:    util.GetTimeAsMsSinceEpoch(time.Now().Add(-1 * time.Minute)),
+		Nonce:        xid.New().String(),
+		Username:     admin.Username,
+		Role:         adminRoleFieldValue,
+	}
+	newToken := (&oauth2.Token{
+		AccessToken:  xid.New().String(),
+		RefreshToken: xid.New().String(),
+		Expiry:       time.Now().Add(5 * time.Minute),
+	}).WithExtra(map[string]any{"id_token": "id_token_val"})
+	config := mockOAuth2Config{
+		tokenSource: &mockTokenSource{
+			token: newToken,
+		},
+	}
+	idToken := &oidc.IDToken{
+		Nonce: token.Nonce,
+	}
+	// the refreshed ID token has no username or role claim: the identity
+	// established at login must survive the refresh
+	setIDTokenClaims(idToken, []byte(`{"sid":"new_sid"}`))
+	verifier := mockOIDCVerifier{
+		token: idToken,
+	}
+	err = token.refresh(context.Background(), &config, &verifier, r)
+	assert.NoError(t, err)
+	assert.Equal(t, admin.Username, token.Username)
+	assert.True(t, token.isAdmin())
+	assert.Equal(t, "new_sid", token.SessionID)
 	require.Len(t, oidcMgr.tokens, 1)
 	oidcMgr.removeToken(token.Cookie)
 	require.Len(t, oidcMgr.tokens, 0)
@@ -1139,6 +1790,35 @@ func TestOIDCLogoutErrors(t *testing.T) {
 	server.doOIDCFromLogout("")
 }
 
+func TestOIDCLogoutFromProviderRequest(t *testing.T) {
+	type logoutRequest struct {
+		method      string
+		rawQuery    string
+		idTokenHint string
+	}
+	requests := make(chan logoutRequest, 1)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.NoError(t, r.ParseForm())
+		requests <- logoutRequest{
+			method:      r.Method,
+			rawQuery:    r.URL.RawQuery,
+			idTokenHint: r.PostForm.Get("id_token_hint"),
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	server := getTestOIDCServer()
+	server.binding.OIDC.providerLogoutURL = ts.URL + "/logout?p=1"
+	// the ID token is sent in the form body and never in the URL
+	server.doOIDCFromLogout("id_token_val")
+	require.Len(t, requests, 1)
+	req := <-requests
+	assert.Equal(t, http.MethodPost, req.method)
+	assert.Equal(t, "p=1", req.rawQuery)
+	assert.Equal(t, "id_token_val", req.idTokenHint)
+}
+
 func TestOIDCToken(t *testing.T) {
 	admin := dataprovider.Admin{
 		Username:    "test_oidc_admin",
@@ -1253,7 +1933,10 @@ func TestOIDCImplicitRoles(t *testing.T) {
 	require.NoError(t, err)
 
 	authReq := newTestOIDCPendingAuth(tokenAudienceWebAdmin)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	token := &oauth2.Token{
 		AccessToken: "1234",
 		Expiry:      time.Now().Add(5 * time.Minute),
@@ -1281,7 +1964,6 @@ func TestOIDCImplicitRoles(t *testing.T) {
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webUsersPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	require.Len(t, oidcMgr.tokens, 1)
 	var tokenCookie string
 	for k := range oidcMgr.tokens {
@@ -1303,7 +1985,6 @@ func TestOIDCImplicitRoles(t *testing.T) {
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webAdminLoginPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	require.Len(t, oidcMgr.tokens, 0)
 	// now login and logout a user
 	username := "test_oidc_implicit_user"
@@ -1327,7 +2008,10 @@ func TestOIDCImplicitRoles(t *testing.T) {
 	assert.NoError(t, err)
 
 	authReq = newTestOIDCPendingAuth(tokenAudienceWebClient)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	idToken = &oidc.IDToken{
 		Nonce:  authReq.Nonce,
 		Expiry: time.Now().Add(5 * time.Minute),
@@ -1343,7 +2027,6 @@ func TestOIDCImplicitRoles(t *testing.T) {
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webClientFilesPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	require.Len(t, oidcMgr.tokens, 1)
 	for k := range oidcMgr.tokens {
 		tokenCookie = k
@@ -1356,7 +2039,6 @@ func TestOIDCImplicitRoles(t *testing.T) {
 	server.router.ServeHTTP(rr, r)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webClientLoginPath, rr.Header().Get("Location"))
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	require.Len(t, oidcMgr.tokens, 0)
 
 	err = os.RemoveAll(user.GetHomeDir())
@@ -1365,9 +2047,252 @@ func TestOIDCImplicitRoles(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestOIDCRedirectWithoutWebClient(t *testing.T) {
+	server := getTestOIDCServer()
+	server.enableWebClient = false
+	err := server.binding.OIDC.initialize()
+	assert.NoError(t, err)
+	err = server.initializeRouter()
+	require.NoError(t, err)
+	savedClientTemplates := clientTemplates
+	clientTemplates = make(map[string]*template.Template)
+	defer func() {
+		clientTemplates = savedClientTemplates
+	}()
+
+	rr := httptest.NewRecorder()
+	r, err := http.NewRequest(http.MethodGet, webOIDCRedirectPath+"?state=abc", nil)
+	require.NoError(t, err)
+	server.router.ServeHTTP(rr, r)
+	assert.Equal(t, http.StatusBadRequest, rr.Code)
+	assert.Contains(t, rr.Body.String(), util.I18nInvalidAuth)
+}
+
+func TestOIDCRedirectLoginNotEnabled(t *testing.T) {
+	oidcMgr, ok := oidcMgr.(*memoryOIDCManager)
+	require.True(t, ok)
+	testCases := []struct {
+		name     string
+		audience tokenAudience
+		setup    func(s *httpdServer)
+	}{
+		{
+			name:     "WebAdmin disabled",
+			audience: tokenAudienceWebAdmin,
+			setup: func(s *httpdServer) {
+				s.enableWebAdmin = false
+				s.binding.EnableWebAdmin = false
+			},
+		},
+		{
+			name:     "WebAdmin OIDC login disabled",
+			audience: tokenAudienceWebAdmin,
+			setup: func(s *httpdServer) {
+				s.binding.DisabledLoginMethods = 1
+			},
+		},
+		{
+			name:     "no roles",
+			audience: tokenAudienceWebAdmin,
+			setup: func(s *httpdServer) {
+				s.binding.OIDC.ImplicitRoles = false
+				s.binding.OIDC.RoleField = ""
+			},
+		},
+		{
+			name:     "WebClient disabled",
+			audience: tokenAudienceWebClient,
+			setup: func(s *httpdServer) {
+				s.enableWebClient = false
+				s.binding.EnableWebClient = false
+			},
+		},
+		{
+			name:     "WebClient OIDC login disabled",
+			audience: tokenAudienceWebClient,
+			setup: func(s *httpdServer) {
+				s.binding.DisabledLoginMethods = 2
+			},
+		},
+		{
+			name:     "unexpected audience",
+			audience: tokenAudienceAPI,
+			setup:    func(_ *httpdServer) {},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := getTestOIDCServer()
+			server.binding.EnableWebAdmin = true
+			server.binding.EnableWebClient = true
+			server.binding.OIDC.ImplicitRoles = true
+			tc.setup(server)
+			err := server.binding.OIDC.initialize()
+			assert.NoError(t, err)
+			err = server.initializeRouter()
+			require.NoError(t, err)
+			assert.False(t, server.isOIDCLoginEnabled(tc.audience))
+
+			authReq := newTestOIDCPendingAuth(tc.audience)
+			token := &oauth2.Token{
+				AccessToken: "1234",
+				Expiry:      time.Now().Add(5 * time.Minute),
+			}
+			token = token.WithExtra(map[string]any{
+				"id_token": "id_token_val",
+			})
+			server.binding.OIDC.oauth2Config = &mockOAuth2Config{
+				tokenSource: &mockTokenSource{},
+				authCodeURL: webOIDCRedirectPath,
+				token:       token,
+			}
+			idToken := &oidc.IDToken{
+				Nonce:  authReq.Nonce,
+				Expiry: time.Now().Add(5 * time.Minute),
+			}
+			setIDTokenClaims(idToken, []byte(`{"preferred_username":"admin","sid":"sid456"}`))
+			server.binding.OIDC.verifier = &mockOIDCVerifier{
+				err:   nil,
+				token: idToken,
+			}
+			rr := httptest.NewRecorder()
+			r, err := newOIDCRedirectRequest(authReq)
+			assert.NoError(t, err)
+			server.router.ServeHTTP(rr, r)
+			assert.Equal(t, http.StatusBadRequest, rr.Code)
+			assert.False(t, isOIDCStateCookieRemoved(rr))
+			assert.Len(t, oidcMgr.tokens, 0)
+		})
+	}
+}
+
+func TestOIDCPendingAuthCookie(t *testing.T) {
+	server := getTestOIDCServer()
+	err := server.binding.OIDC.initialize()
+	assert.NoError(t, err)
+	err = server.initializeRouter()
+	require.NoError(t, err)
+
+	authReq := newTestOIDCPendingAuth(tokenAudienceWebAdmin)
+	r, err := newOIDCRedirectRequest(authReq)
+	require.NoError(t, err)
+	stored, err := getOIDCPendingAuth(r, authReq.State)
+	assert.NoError(t, err)
+	assert.Equal(t, authReq, stored)
+	_, err = getOIDCPendingAuth(r, authReq.State+"a")
+	assert.ErrorContains(t, err, "does not match")
+	_, err = getOIDCPendingAuth(r, "")
+	assert.ErrorContains(t, err, "does not match")
+
+	authReq.IssuedAt = util.GetTimeAsMsSinceEpoch(time.Now().Add(-900 * time.Second))
+	r, err = newOIDCRedirectRequest(authReq)
+	require.NoError(t, err)
+	_, err = getOIDCPendingAuth(r, authReq.State)
+	assert.ErrorContains(t, err, "too old")
+
+	r, err = http.NewRequest(http.MethodGet, webOIDCRedirectPath+"?state="+authReq.State, nil)
+	require.NoError(t, err)
+	_, err = getOIDCPendingAuth(r, authReq.State)
+	assert.ErrorContains(t, err, "no auth request")
+	r.AddCookie(&http.Cookie{Name: oidcStateCookieKey, Value: "invalid"})
+	_, err = getOIDCPendingAuth(r, authReq.State)
+	assert.ErrorContains(t, err, "invalid auth request")
+	// a valid ciphertext with an unexpected payload
+	header := make([]byte, 1+oidcStateSaltSize)
+	header[0] = oidcStateVersion
+	_, err = io.ReadFull(rand.Reader, header[1:])
+	require.NoError(t, err)
+	aead, err := newOIDCStateAEAD(oidcStateKey, header[1:])
+	require.NoError(t, err)
+	value := base64.RawURLEncoding.EncodeToString(append(header, aead.Seal(nil, nil, []byte("not json"), header)...))
+	_, err = decodeOIDCPendingAuth(value, oidcStateKey)
+	assert.Error(t, err)
+	r, err = http.NewRequest(http.MethodGet, webOIDCRedirectPath+"?state="+authReq.State, nil)
+	require.NoError(t, err)
+	r.AddCookie(&http.Cookie{Name: oidcStateCookieKey, Value: value})
+	_, err = getOIDCPendingAuth(r, authReq.State)
+	assert.ErrorContains(t, err, "invalid auth request")
+	// the same request is encrypted with a different salt each time
+	authReq = newTestOIDCPendingAuth(tokenAudienceWebAdmin)
+	value1, err := encodeOIDCPendingAuth(authReq, oidcStateKey)
+	require.NoError(t, err)
+	value2, err := encodeOIDCPendingAuth(authReq, oidcStateKey)
+	require.NoError(t, err)
+	assert.NotEqual(t, value1, value2)
+	data1, err := base64.RawURLEncoding.DecodeString(value1)
+	require.NoError(t, err)
+	data2, err := base64.RawURLEncoding.DecodeString(value2)
+	require.NoError(t, err)
+	assert.NotEqual(t, data1[1:1+oidcStateSaltSize], data2[1:1+oidcStateSaltSize])
+	for _, v := range []string{value1, value2} {
+		decoded, err := decodeOIDCPendingAuth(v, oidcStateKey)
+		assert.NoError(t, err)
+		assert.Equal(t, authReq, decoded)
+	}
+	// the salt and the version are authenticated
+	tampered := slices.Clone(data1)
+	tampered[1] ^= 0x01
+	_, err = decodeOIDCPendingAuth(base64.RawURLEncoding.EncodeToString(tampered), oidcStateKey)
+	assert.Error(t, err)
+	tampered = slices.Clone(data1)
+	tampered[0] = oidcStateVersion + 1
+	_, err = decodeOIDCPendingAuth(base64.RawURLEncoding.EncodeToString(tampered), oidcStateKey)
+	assert.ErrorContains(t, err, "unsupported state format")
+	// truncated values
+	for _, size := range []int{0, 1, oidcStateSaltSize, 1 + oidcStateSaltSize, 1 + oidcStateSaltSize + 27} {
+		_, err = decodeOIDCPendingAuth(base64.RawURLEncoding.EncodeToString(data1[:size]), oidcStateKey)
+		assert.Error(t, err, "size %d", size)
+	}
+	// a non canonical encoding of the same bytes is refused: the unused low bits
+	// of the last character are set
+	if len(data1)%3 != 0 {
+		last := strings.IndexByte(base64URLAlphabet, value1[len(value1)-1])
+		require.GreaterOrEqual(t, last, 0)
+		nonCanonical := value1[:len(value1)-1] + string(base64URLAlphabet[last|1])
+		decodedBytes, err := base64.RawURLEncoding.DecodeString(nonCanonical)
+		require.NoError(t, err)
+		require.Equal(t, data1, decodedBytes)
+		_, err = decodeOIDCPendingAuth(nonCanonical, oidcStateKey)
+		assert.Error(t, err)
+	}
+	// an uninitialized key
+	_, err = decodeOIDCPendingAuth(value1, nil)
+	assert.ErrorContains(t, err, "invalid state key")
+
+	// the key is derived deterministically, so the nodes of a cluster sharing the
+	// signing passphrase accept the state cookies of each other
+	signingKey := util.GenerateRandomBytes(32)
+	key1, err := deriveOIDCStateKey(signingKey)
+	require.NoError(t, err)
+	key2, err := deriveOIDCStateKey(signingKey)
+	require.NoError(t, err)
+	assert.Equal(t, key1, key2)
+	assert.Len(t, key1, 32)
+	assert.NotEqual(t, signingKey, key1)
+	key3, err := deriveOIDCStateKey(util.GenerateRandomBytes(32))
+	require.NoError(t, err)
+	assert.NotEqual(t, key1, key3)
+
+	// the state cookie cannot be encrypted with an invalid key: the login cannot start
+	oldKey := oidcStateKey
+	t.Cleanup(func() {
+		oidcStateKey = oldKey
+	})
+	oidcStateKey = []byte("short key")
+	for _, loginPath := range []string{webAdminOIDCLoginPath, webClientOIDCLoginPath} {
+		rr := httptest.NewRecorder()
+		r, err = http.NewRequest(http.MethodGet, loginPath, nil)
+		require.NoError(t, err)
+		server.router.ServeHTTP(rr, r)
+		assert.Equal(t, http.StatusInternalServerError, rr.Code)
+		assert.Nil(t, getOIDCStateCookie(rr))
+	}
+}
+
 func TestMemoryOIDCManager(t *testing.T) {
 	oidcMgr, ok := oidcMgr.(*memoryOIDCManager)
 	require.True(t, ok)
+<<<<<<< HEAD
 	require.Len(t, oidcMgr.pendingAuths, 0)
 	authReq := newTestOIDCPendingAuth(tokenAudienceWebAdmin)
 	oidcMgr.addPendingAuth(authReq)
@@ -1383,8 +2308,9 @@ func TestMemoryOIDCManager(t *testing.T) {
 	if assert.Error(t, err) {
 		assert.Contains(t, err.Error(), "too old")
 	}
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	oidcMgr.cleanup()
-	require.Len(t, oidcMgr.pendingAuths, 0)
 
 	token := oidcToken{
 		AccessToken: xid.New().String(),
@@ -1398,7 +2324,7 @@ func TestMemoryOIDCManager(t *testing.T) {
 	require.Len(t, oidcMgr.tokens, 0)
 	oidcMgr.addToken(token)
 	require.Len(t, oidcMgr.tokens, 1)
-	_, err = oidcMgr.getToken(xid.New().String())
+	_, err := oidcMgr.getToken(xid.New().String())
 	assert.Error(t, err)
 	storedToken, err := oidcMgr.getToken(token.Cookie)
 	assert.NoError(t, err)
@@ -1529,7 +2455,10 @@ func TestOIDCEvMgrIntegration(t *testing.T) {
 	_, err = dataprovider.UserExists(username, "")
 	assert.ErrorIs(t, err, util.ErrNotFound)
 	authReq := newTestOIDCPendingAuth(tokenAudienceWebClient)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	token := &oauth2.Token{
 		AccessToken: "1234",
 		Expiry:      time.Now().Add(5 * time.Minute),
@@ -1546,7 +2475,7 @@ func TestOIDCEvMgrIntegration(t *testing.T) {
 		Nonce:  authReq.Nonce,
 		Expiry: time.Now().Add(5 * time.Minute),
 	}
-	setIDTokenClaims(idToken, []byte(`{"preferred_username":"`+util.JSONEscape(username)+`","custom1":{"sub":"val1"},"custom2":"desc"}`)) //nolint:goconst
+	setIDTokenClaims(idToken, []byte(`{"preferred_username":"`+util.JSONEscape(username)+`","custom1":{"sub":"val1"},"custom2":"desc"}`))
 	server.binding.OIDC.verifier = &mockOIDCVerifier{
 		err:   nil,
 		token: idToken,
@@ -1570,7 +2499,10 @@ func TestOIDCEvMgrIntegration(t *testing.T) {
 	_, err = dataprovider.AdminExists(username)
 	assert.ErrorIs(t, err, util.ErrNotFound)
 	authReq = newTestOIDCPendingAuth(tokenAudienceWebAdmin)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	idToken = &oidc.IDToken{
 		Nonce:  authReq.Nonce,
 		Expiry: time.Now().Add(5 * time.Minute),
@@ -1599,7 +2531,10 @@ func TestOIDCEvMgrIntegration(t *testing.T) {
 
 	for _, audience := range []string{tokenAudienceWebAdmin, tokenAudienceWebClient} {
 		authReq = newTestOIDCPendingAuth(audience)
+<<<<<<< HEAD
 		oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 		idToken = &oidc.IDToken{
 			Nonce:  authReq.Nonce,
 			Expiry: time.Now().Add(5 * time.Minute),
@@ -1668,7 +2603,10 @@ func TestOIDCPreLoginHook(t *testing.T) {
 	assert.ErrorIs(t, err, util.ErrNotFound)
 	// now login with OIDC
 	authReq := newTestOIDCPendingAuth(tokenAudienceWebClient)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	token := &oauth2.Token{
 		AccessToken: "1234",
 		Expiry:      time.Now().Add(5 * time.Minute),
@@ -1708,7 +2646,10 @@ func TestOIDCPreLoginHook(t *testing.T) {
 	assert.NoError(t, err)
 
 	authReq = newTestOIDCPendingAuth(tokenAudienceWebClient)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	idToken = &oidc.IDToken{
 		Nonce:  authReq.Nonce,
 		Expiry: time.Now().Add(5 * time.Minute),
@@ -1731,7 +2672,6 @@ func TestOIDCPreLoginHook(t *testing.T) {
 			oidcMgr.removeToken(k)
 		}
 	}
-	require.Len(t, oidcMgr.pendingAuths, 0)
 	require.Len(t, oidcMgr.tokens, 0)
 
 	err = dataprovider.Close()
@@ -1842,7 +2782,10 @@ func TestOIDCWithLoginFormsDisabled(t *testing.T) {
 	require.NoError(t, err)
 	// login with an admin user
 	authReq := newTestOIDCPendingAuth(tokenAudienceWebAdmin)
+<<<<<<< HEAD
 	oidcMgr.addPendingAuth(authReq)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	token := &oauth2.Token{
 		AccessToken: "1234",
 		Expiry:      time.Now().Add(5 * time.Minute),
@@ -1874,10 +2817,23 @@ func TestOIDCWithLoginFormsDisabled(t *testing.T) {
 	for k := range oidcMgr.tokens {
 		tokenCookie = k
 	}
+	rr = httptest.NewRecorder()
+	r, err = http.NewRequest(http.MethodGet, webAdminPath, nil)
+	assert.NoError(t, err)
+	r.Header.Set("Cookie", fmt.Sprintf("%v=%v", oidcCookieKey, tokenCookie))
+	server.router.ServeHTTP(rr, r)
+	assert.Equal(t, http.StatusOK, rr.Code)
+	csrfToken, err := getCSRFTokenFromBody(rr.Body)
+	require.NoError(t, err)
+	csrfClaims, err := jwt.VerifyToken(server.csrfTokenAuth, csrfToken)
+	require.NoError(t, err)
+	assert.NotEmpty(t, csrfClaims.Ref)
+	assert.NotEqual(t, tokenCookie, csrfClaims.Ref)
+	assert.Equal(t, getOIDCTokenID(tokenCookie), csrfClaims.Ref)
 	// we should be able to create admins without setting a password
 	adminUsername := "testAdmin"
 	form := make(url.Values)
-	form.Set(csrfFormToken, createCSRFToken(rr, r, server.csrfTokenAuth, tokenCookie, webBaseAdminPath))
+	form.Set(csrfFormToken, csrfToken)
 	form.Set("username", adminUsername)
 	form.Set("password", "")
 	form.Set("status", "1")
@@ -1921,6 +2877,7 @@ func TestDbOIDCManager(t *testing.T) {
 		t.Skip("this test it is not available with this provider")
 	}
 	mgr := newOIDCManager(1)
+<<<<<<< HEAD
 	pendingAuth := newTestOIDCPendingAuth(tokenAudienceWebAdmin)
 	mgr.addPendingAuth(pendingAuth)
 	authReq, err := mgr.getPendingAuth(pendingAuth.State)
@@ -1948,6 +2905,8 @@ func TestDbOIDCManager(t *testing.T) {
 		assert.Contains(t, err.Error(), "unable to get the auth request for the specified state")
 	}
 
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	token := oidcToken{
 		Cookie:       util.GenerateOpaqueString(),
 		AccessToken:  xid.New().String(),
@@ -2020,8 +2979,6 @@ func TestDbOIDCManager(t *testing.T) {
 
 	dbMgr, ok := mgr.(*dbOIDCManager)
 	if assert.True(t, ok) {
-		_, err = dbMgr.decodePendingAuthData(2)
-		assert.Error(t, err)
 		_, err = dbMgr.decodeTokenData(true)
 		assert.Error(t, err)
 	}
@@ -2056,7 +3013,168 @@ func getPreLoginScriptContent(user dataprovider.User, nonJSONResponse bool) []by
 	}
 	if len(user.Username) > 0 {
 		u, _ := json.Marshal(user)
-		content = append(content, []byte(fmt.Sprintf("echo '%v'\n", string(u)))...)
+		content = append(content, fmt.Appendf(nil, "echo '%v'\n", string(u))...)
 	}
 	return content
+}
+
+func TestOIDCTokenExpiration(t *testing.T) {
+	expiry := time.Now().Add(10 * time.Minute)
+	assert.Equal(t, util.GetTimeAsMsSinceEpoch(expiry), getOIDCTokenExpiration(expiry))
+	// a token without expiration gets the cookie lifetime
+	expiresAt := getOIDCTokenExpiration(time.Time{})
+	assert.InDelta(t, util.GetTimeAsMsSinceEpoch(time.Now().Add(cookieTokenDuration)), expiresAt, 1000)
+	token := oidcToken{ExpiresAt: expiresAt}
+	assert.False(t, token.isExpired())
+	token.ExpiresAt = util.GetTimeAsMsSinceEpoch(time.Now().Add(-1 * time.Second))
+	assert.True(t, token.isExpired())
+}
+
+func TestOIDCTokenIP(t *testing.T) {
+	oidcMgr, ok := oidcMgr.(*memoryOIDCManager)
+	require.True(t, ok)
+	server := getTestOIDCServer()
+	err := server.binding.OIDC.initialize()
+	assert.NoError(t, err)
+	err = server.initializeRouter()
+	require.NoError(t, err)
+
+	validate := func(token oidcToken, remoteAddr string) (*httptest.ResponseRecorder, error) {
+		oidcMgr.addToken(token)
+		rr := httptest.NewRecorder()
+		r, err := http.NewRequest(http.MethodGet, webClientFilesPath, nil)
+		require.NoError(t, err)
+		r.RemoteAddr = remoteAddr
+		r.Header.Set("Cookie", fmt.Sprintf("%v=%v", oidcCookieKey, token.Cookie))
+		_, err = server.validateOIDCToken(rr, r, true)
+		return rr, err
+	}
+
+	token := oidcToken{
+		Cookie:      util.GenerateOpaqueString(),
+		AccessToken: xid.New().String(),
+		ExpiresAt:   util.GetTimeAsMsSinceEpoch(time.Now().Add(10 * time.Minute)),
+		Username:    "test_oidc_admin_ip",
+		Role:        adminRoleFieldValue,
+		IP:          "127.0.0.1",
+	}
+	_, err = validate(token, "127.0.0.1:1234")
+	assert.NoError(t, err)
+	// the token must be used from the IP address it was issued for
+	rr, err := validate(token, "127.0.0.2:1234")
+	assert.ErrorIs(t, err, errInvalidToken)
+	assert.Equal(t, http.StatusFound, rr.Code)
+	_, err = oidcMgr.getToken(token.Cookie)
+	assert.NoError(t, err)
+	// tokens issued without an IP address are not accepted
+	token.IP = ""
+	_, err = validate(token, "127.0.0.2:1234")
+	assert.ErrorIs(t, err, errInvalidToken)
+	// the IP check can be disabled
+	token.IP = "127.0.0.1"
+	tokenValidationMode = tokenValidationModeNoIPMatch
+	defer func() {
+		tokenValidationMode = tokenValidationModeDefault
+	}()
+	_, err = validate(token, "127.0.0.2:1234")
+	assert.NoError(t, err)
+	oidcMgr.removeToken(token.Cookie)
+}
+
+func TestOIDCTokenSignature(t *testing.T) {
+	oidcMgr, ok := oidcMgr.(*memoryOIDCManager)
+	require.True(t, ok)
+	server := getTestOIDCServer()
+	err := server.binding.OIDC.initialize()
+	assert.NoError(t, err)
+	err = server.initializeRouter()
+	require.NoError(t, err)
+
+	tokenValidationMode = 2
+	defer func() {
+		tokenValidationMode = 0
+	}()
+
+	validate := func(token oidcToken, isAdmin bool) error {
+		oidcMgr.addToken(token)
+		rr := httptest.NewRecorder()
+		r, err := http.NewRequest(http.MethodGet, webClientFilesPath, nil)
+		require.NoError(t, err)
+		r.Header.Set("Cookie", fmt.Sprintf("%v=%v", oidcCookieKey, token.Cookie))
+		_, err = server.validateOIDCToken(rr, r, isAdmin)
+		return err
+	}
+
+	admin := dataprovider.Admin{
+		Username:    "test_oidc_admin_signature",
+		Password:    "p",
+		Permissions: []string{dataprovider.PermAdminAny},
+		Status:      1,
+	}
+	err = dataprovider.AddAdmin(&admin, "", "", "")
+	require.NoError(t, err)
+	admin, err = dataprovider.AdminExists(admin.Username)
+	require.NoError(t, err)
+	token := oidcToken{
+		Cookie:      util.GenerateOpaqueString(),
+		AccessToken: xid.New().String(),
+		ExpiresAt:   util.GetTimeAsMsSinceEpoch(time.Now().Add(10 * time.Minute)),
+		Username:    admin.Username,
+		Role:        adminRoleFieldValue,
+		Signature:   admin.GetSignature(),
+	}
+	assert.NoError(t, validate(token, true))
+	_, err = oidcMgr.getToken(token.Cookie)
+	assert.NoError(t, err)
+	// any change to the account ends the session
+	time.Sleep(10 * time.Millisecond)
+	admin.Description = "updated"
+	err = dataprovider.UpdateAdmin(&admin, "", "", "")
+	require.NoError(t, err)
+	assert.ErrorIs(t, validate(token, true), errInvalidToken)
+	_, err = oidcMgr.getToken(token.Cookie)
+	assert.Error(t, err)
+	// a session without signature ends too
+	token.Signature = ""
+	assert.ErrorIs(t, validate(token, true), errInvalidToken)
+	// without signature validation the session is accepted
+	tokenValidationMode = 0
+	assert.NoError(t, validate(token, true))
+	oidcMgr.removeToken(token.Cookie)
+	tokenValidationMode = 2
+
+	err = dataprovider.DeleteAdmin(admin.Username, "", "", "")
+	require.NoError(t, err)
+
+	username := "test_oidc_user_signature"
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username: username,
+			Password: "p",
+			HomeDir:  filepath.Join(os.TempDir(), username),
+			Status:   1,
+			Permissions: map[string][]string{
+				"/": {dataprovider.PermAny},
+			},
+		},
+	}
+	err = dataprovider.AddUser(&user, "", "", "")
+	require.NoError(t, err)
+	user, err = dataprovider.UserExists(username, "")
+	require.NoError(t, err)
+	token = oidcToken{
+		Cookie:      util.GenerateOpaqueString(),
+		AccessToken: xid.New().String(),
+		ExpiresAt:   util.GetTimeAsMsSinceEpoch(time.Now().Add(10 * time.Minute)),
+		Username:    username,
+		Signature:   user.GetSignature(),
+	}
+	assert.NoError(t, validate(token, false))
+	oidcMgr.removeToken(token.Cookie)
+	// a deleted account ends the session
+	err = dataprovider.DeleteUser(username, "", "", "")
+	require.NoError(t, err)
+	assert.ErrorIs(t, validate(token, false), errInvalidToken)
+	_, err = oidcMgr.getToken(token.Cookie)
+	assert.Error(t, err)
 }

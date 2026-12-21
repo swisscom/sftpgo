@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -56,7 +57,6 @@ const (
 	renameLogSender        = "Rename"
 	rmdirLogSender         = "Rmdir"
 	mkdirLogSender         = "Mkdir"
-	symlinkLogSender       = "Symlink"
 	removeLogSender        = "Remove"
 	chownLogSender         = "Chown"
 	chmodLogSender         = "Chmod"
@@ -81,6 +81,8 @@ const (
 	OperationSSHCmd              = "ssh_cmd"
 	chtimesFormat                = "2006-01-02T15:04:05" // YYYY-MM-DDTHH:MM:SS
 	idleTimeoutCheckInterval     = 3 * time.Minute
+	defaultIdleTimeout           = 15
+	accountsCheckInterval        = 5 * time.Minute
 	periodicTimeoutCheckInterval = 1 * time.Minute
 )
 
@@ -135,6 +137,12 @@ func init() {
 		clients: make(map[string]int),
 	}
 	Connections.transfers = clientsMap{
+		clients: make(map[string]int),
+	}
+	Connections.transfersPerIP = clientsMap{
+		clients: make(map[string]int),
+	}
+	Connections.openDirsPerIP = clientsMap{
 		clients: make(map[string]int),
 	}
 	Connections.perUserConns = make(map[string]int)
@@ -195,6 +203,15 @@ func Initialize(c Configuration, isShared int) error {
 	Config.Actions.ExecuteOn = util.RemoveDuplicates(Config.Actions.ExecuteOn, true)
 	Config.Actions.ExecuteSync = util.RemoveDuplicates(Config.Actions.ExecuteSync, true)
 	Config.ProxyAllowed = util.RemoveDuplicates(Config.ProxyAllowed, true)
+	if Config.SymlinkMode != 0 {
+		logger.Warn(logSender, "", "symlink_mode %d is ignored: creating symbolic links is not supported", Config.SymlinkMode)
+		logger.WarnToConsole("symlink_mode %d is ignored: creating symbolic links is not supported", Config.SymlinkMode)
+	}
+	if Config.IdleTimeout < 1 {
+		logger.Warn(logSender, "", "invalid idle_timeout %d, set to %d", Config.IdleTimeout, defaultIdleTimeout)
+		logger.WarnToConsole("invalid idle_timeout %d, set to %d", Config.IdleTimeout, defaultIdleTimeout)
+		Config.IdleTimeout = defaultIdleTimeout
+	}
 	Config.idleLoginTimeout = 2 * time.Minute
 	Config.idleTimeoutAsDuration = time.Duration(Config.IdleTimeout) * time.Minute
 	startPeriodicChecks(periodicTimeoutCheckInterval, isShared)
@@ -252,8 +269,6 @@ func Initialize(c Configuration, isShared int) error {
 	if err := c.EventManager.validate(); err != nil {
 		return err
 	}
-	vfs.SetTempPath(c.TempPath)
-	dataprovider.SetTempPath(c.TempPath)
 	vfs.SetAllowSelfConnections(c.AllowSelfConnections)
 	vfs.SetRenameMode(c.RenameMode)
 	vfs.SetReadMetadataMode(c.Metadata.Read)
@@ -275,9 +290,11 @@ func CheckClosing() error {
 }
 
 // WaitForTransfers waits, for the specified grace time, for currently ongoing
-// client-initiated transfer sessions to completes.
-// A zero graceTime means no wait
+// client-initiated transfer sessions to completes, then stores the pending
+// delayed quota updates. A zero graceTime means no wait
 func WaitForTransfers(graceTime int) {
+	defer dataprovider.StorePendingQuotaUpdates()
+
 	if graceTime == 0 {
 		return
 	}
@@ -463,6 +480,9 @@ func startPeriodicChecks(duration time.Duration, isShared int) {
 		util.PanicOnError(err)
 		logger.Info(logSender, "", "scheduled idle connections check, schedule %q", spec)
 	}
+	_, err = eventScheduler.AddFunc(fmt.Sprintf("@every %s", accountsCheckInterval), Connections.checkAccounts)
+	util.PanicOnError(err)
+	logger.Info(logSender, "", "scheduled accounts check, interval %s", accountsCheckInterval)
 }
 
 // ActiveTransfer defines the interface for the current active transfers
@@ -502,6 +522,7 @@ type ActiveConnection interface {
 	SignalTransferClose(transferID int64, err error)
 	CloseFS() error
 	isAccessAllowed() bool
+	getUserCreatedAt() int64
 }
 
 // StatAttributes defines the attributes for set stat commands
@@ -554,7 +575,7 @@ type MetadataConfig struct {
 // Configuration defines configuration parameters common to all supported protocols
 type Configuration struct {
 	// Maximum idle timeout as minutes. If a client is idle for a time that exceeds this setting it will be disconnected.
-	// 0 means disabled
+	// The minimum is 1
 	IdleTimeout int `json:"idle_timeout" mapstructure:"idle_timeout"`
 	// UploadMode 0 means standard, the files are uploaded directly to the requested path.
 	// 1 means atomic: the files are uploaded to a temporary path and renamed to the requested path
@@ -582,10 +603,15 @@ type Configuration struct {
 	// renames for these providers, they may be slow, there is no atomic rename API like for local
 	// filesystem, so SFTPGo will recursively list the directory contents and do a rename for each entry
 	RenameMode int `json:"rename_mode" mapstructure:"rename_mode"`
+<<<<<<< HEAD
 	// SymlinkMode is a bit mask that selects the backends on which clients holding the
 	// create_symlinks permission may create symbolic links. 0 (default) disables creation
 	// on every backend; add 1 to allow it on the local filesystem (including its encrypted
 	// variant), 2 to allow it on the SFTP backend, 3 for both.
+=======
+	// SymlinkMode is read for compatibility and has no effect: clients cannot create
+	// symbolic links. A value other than 0 logs a warning at startup.
+>>>>>>> refs/upstream-tags/v2.8.0
 	SymlinkMode int `json:"symlink_mode" mapstructure:"symlink_mode"`
 	// ResumeMaxSize defines the maximum size allowed, in bytes, to resume uploads on storage backends
 	// with immutable objects. By default, resuming uploads is not allowed for cloud storage providers
@@ -593,12 +619,15 @@ type Configuration struct {
 	// Set to a value greater than 0 to allow resuming uploads of files smaller than or equal to the
 	// defined size.
 	ResumeMaxSize int64 `json:"resume_max_size" mapstructure:"resume_max_size"`
+<<<<<<< HEAD
 	// TempPath defines the path for temporary files such as those used for atomic uploads or file pipes.
 	// If you set this option you must make sure that the defined path exists, is accessible for writing
 	// by the user running SFTPGo, and is on the same filesystem as the users home directories otherwise
 	// the renaming for atomic uploads will become a copy and therefore may take a long time.
 	// The temporary files are not namespaced. The default is generally fine. Leave empty for the default.
 	TempPath string `json:"temp_path" mapstructure:"temp_path"`
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	// SecretMinEntropy defines the minimum entropy required for plain-text
 	// data-encryption secrets: the CryptFs passphrase and the S3 SSE-C key. These
 	// secrets must be random key material rather than a memorable password. The
@@ -930,18 +959,30 @@ func getProxyPolicy(allowed, skipped []func(net.IP) bool, def proxyproto.Policy)
 // SSHConnection defines an ssh connection.
 // Each SSH connection can open several channels for SFTP or SSH commands
 type SSHConnection struct {
-	id           string
-	conn         io.Closer
-	lastActivity atomic.Int64
+	id             string
+	conn           io.Closer
+	lastActivity   atomic.Int64
+	connectionTime time.Time
+	username       string
+	role           string
+	userCreatedAt  int64
+	clientVersion  string
+	remoteAddr     string
 }
 
-// NewSSHConnection returns a new SSHConnection
-func NewSSHConnection(id string, conn io.Closer) *SSHConnection {
+// NewSSHConnection returns a new SSHConnection for the given authenticated user
+func NewSSHConnection(id string, conn io.Closer, user *dataprovider.User, clientVersion, remoteAddr string) *SSHConnection {
 	c := &SSHConnection{
-		id:   id,
-		conn: conn,
+		id:             id,
+		conn:           conn,
+		connectionTime: time.Now(),
+		username:       user.Username,
+		role:           user.Role,
+		userCreatedAt:  user.CreatedAt,
+		clientVersion:  clientVersion,
+		remoteAddr:     remoteAddr,
 	}
-	c.lastActivity.Store(time.Now().UnixNano())
+	c.lastActivity.Store(c.connectionTime.UnixNano())
 	return c
 }
 
@@ -971,7 +1012,10 @@ type ActiveConnections struct {
 	// for authentication
 	clients clientsMap
 	// transfers contains active transfers, total and per-user
-	transfers            clientsMap
+	transfers clientsMap
+	// transfersPerIP contains active transfers per client IP, used to enforce MaxPerHostConnections
+	transfersPerIP       clientsMap
+	openDirsPerIP        clientsMap
 	transfersCheckStatus atomic.Bool
 	sync.RWMutex
 	connections    []ActiveConnection
@@ -1021,9 +1065,6 @@ func (conns *ActiveConnections) Add(c ActiveConnection) error {
 		if maxSessions := c.GetMaxSessions(); maxSessions > 0 {
 			if val := conns.perUserConns[username]; val >= maxSessions {
 				return fmt.Errorf("too many open sessions: %d/%d", val, maxSessions)
-			}
-			if val := conns.transfers.getTotalFrom(username); val >= maxSessions {
-				return fmt.Errorf("too many open transfers: %d/%d", val, maxSessions)
 			}
 		}
 		conns.addUserConnection(username)
@@ -1105,7 +1146,9 @@ func (conns *ActiveConnections) Remove(connectionID string) {
 	logger.Debug(logSender, "", "connection id %q to remove not found!", connectionID)
 }
 
-// Close closes an active connection.
+// Close closes an active connection and, for SFTP, SCP and SSH commands, the
+// SSH connection that carries it. The ID can also be an SSH connection ID or
+// the ID of a channel already closed, then the SSH connection is closed.
 // It returns true on success
 func (conns *ActiveConnections) Close(connectionID, role string) bool {
 	conns.RLock()
@@ -1116,16 +1159,80 @@ func (conns *ActiveConnections) Close(connectionID, role string) bool {
 		c := conns.connections[idx]
 
 		if role == "" || c.GetRole() == role {
-			defer func(conn ActiveConnection) {
-				err := conn.Disconnect()
+			defer func(conn ActiveConnection, sshConn *SSHConnection) {
+				err := disconnectSession(conn, sshConn)
 				logger.Debug(conn.GetProtocol(), conn.GetID(), "close connection requested, close err: %v", err)
-			}(c)
+			}(c, conns.getSSHConnection(c))
 			result = true
 		}
+	} else if sshConn := conns.getSSHConnectionByID(connectionID); sshConn != nil && (role == "" || sshConn.role == role) {
+		defer func(c *SSHConnection) {
+			err := c.Close()
+			logger.Debug(logSender, c.GetID(), "close SSH connection requested, close err: %v", err)
+		}(sshConn)
+		result = true
 	}
 
 	conns.RUnlock()
 	return result
+}
+
+// getSSHConnectionByID returns the SSH connection with the given ID or the
+// one that carried the channel with the given ID
+func (conns *ActiveConnections) getSSHConnectionByID(connectionID string) *SSHConnection {
+	idx, ok := conns.sshMapping[connectionID]
+	if !ok {
+		idx, ok = conns.sshMapping[parseSSHConnectionID(connectionID)]
+	}
+	if ok {
+		return conns.sshConnections[idx]
+	}
+	return nil
+}
+
+func getSSHConnectionID(c ActiveConnection) string {
+	switch c.GetProtocol() {
+	case ProtocolSFTP, ProtocolSCP, ProtocolSSH:
+	default:
+		return ""
+	}
+	return parseSSHConnectionID(c.GetID())
+}
+
+func parseSSHConnectionID(id string) string {
+	end := strings.LastIndexByte(id, '_')
+	if end < 0 {
+		return ""
+	}
+	return id[strings.LastIndexByte(id[:end], '_')+1 : end]
+}
+
+func (conns *ActiveConnections) getSSHConnection(c ActiveConnection) *SSHConnection {
+	if idx, ok := conns.sshMapping[getSSHConnectionID(c)]; ok {
+		return conns.sshConnections[idx]
+	}
+	return nil
+}
+
+func (conns *ActiveConnections) getChannelsActivity() map[string]time.Time {
+	result := make(map[string]time.Time, len(conns.sshConnections))
+	for _, c := range conns.connections {
+		if id := getSSHConnectionID(c); id != "" {
+			if lastActivity := c.GetLastActivity(); lastActivity.After(result[id]) {
+				result[id] = lastActivity
+			}
+		}
+	}
+	return result
+}
+
+func disconnectSession(c ActiveConnection, sshConn *SSHConnection) error {
+	if sshConn == nil {
+		return c.Disconnect()
+	}
+	err := sshConn.Close()
+	_ = c.Disconnect()
+	return err
 }
 
 // AddSSHConnection adds a new ssh connection to the active ones
@@ -1158,29 +1265,99 @@ func (conns *ActiveConnections) RemoveSSHConnection(connectionID string) {
 	logger.Warn(logSender, "", "ssh connection to remove with id %q not found!", connectionID)
 }
 
+func (conns *ActiveConnections) checkAccounts() {
+	type connectionAccount struct {
+		conn      ActiveConnection
+		sshConn   *SSHConnection
+		createdAt int64
+	}
+	var connections []connectionAccount
+	var sshConns []*SSHConnection
+	usernames := make(map[string]bool)
+
+	conns.RLock()
+	for _, c := range conns.connections {
+		if username := c.GetUsername(); username != "" {
+			connections = append(connections, connectionAccount{
+				conn:      c,
+				sshConn:   conns.getSSHConnection(c),
+				createdAt: c.getUserCreatedAt(),
+			})
+			usernames[username] = true
+		}
+	}
+	for _, c := range conns.sshConnections {
+		if c.username != "" {
+			sshConns = append(sshConns, c)
+			usernames[c.username] = true
+		}
+	}
+	conns.RUnlock()
+
+	if len(usernames) == 0 {
+		return
+	}
+	users, err := dataprovider.GetUsersAccountState(slices.Collect(maps.Keys(usernames)))
+	if err != nil {
+		logger.Warn(logSender, "", "unable to check the accounts of the connected users: %v", err)
+		return
+	}
+	byName := make(map[string]*dataprovider.User, len(users))
+	for idx := range users {
+		byName[users[idx].Username] = &users[idx]
+	}
+	closedSSHConns := make(map[*SSHConnection]bool)
+	for _, c := range connections {
+		accountErr := checkAccountState(byName[c.conn.GetUsername()], c.conn.GetUsername(), c.createdAt)
+		if accountErr == nil {
+			continue
+		}
+		sshConn := c.sshConn
+		if closedSSHConns[sshConn] {
+			sshConn = nil
+		} else if sshConn != nil {
+			closedSSHConns[sshConn] = true
+		}
+		err := disconnectSession(c.conn, sshConn)
+		logger.Info(c.conn.GetProtocol(), c.conn.GetID(), "connection closed: %v, close err: %v", accountErr, err)
+	}
+	for _, c := range sshConns {
+		if closedSSHConns[c] {
+			continue
+		}
+		accountErr := checkAccountState(byName[c.username], c.username, c.userCreatedAt)
+		if accountErr == nil {
+			continue
+		}
+		err := c.Close()
+		logger.Info(logSender, c.GetID(), "SSH connection closed: %v, close err: %v", accountErr, err)
+	}
+}
+
+func checkAccountState(user *dataprovider.User, username string, createdAt int64) error {
+	if user == nil {
+		return fmt.Errorf("user %q no longer exists", username)
+	}
+	if user.CreatedAt != createdAt {
+		return fmt.Errorf("user %q was deleted and created again", username)
+	}
+	return user.CheckAccountValidity()
+}
+
 func (conns *ActiveConnections) checkIdles() {
 	conns.RLock()
 
+	var channelsActivity map[string]time.Time
+	var idleSSHConns []*SSHConnection
 	for _, sshConn := range conns.sshConnections {
 		idleTime := time.Since(sshConn.GetLastActivity())
 		if idleTime > Config.idleTimeoutAsDuration {
-			// we close an SSH connection if it has no active connections associated
-			idToMatch := fmt.Sprintf("_%s_", sshConn.GetID())
-			toClose := true
-			for _, conn := range conns.connections {
-				if strings.Contains(conn.GetID(), idToMatch) {
-					if time.Since(conn.GetLastActivity()) <= Config.idleTimeoutAsDuration {
-						toClose = false
-						break
-					}
-				}
+			// an idle SSH connection is closed when all its channels are idle too
+			if channelsActivity == nil {
+				channelsActivity = conns.getChannelsActivity()
 			}
-			if toClose {
-				defer func(c *SSHConnection) {
-					err := c.Close()
-					logger.Debug(logSender, c.GetID(), "close idle SSH connection, idle time: %v, close err: %v",
-						time.Since(c.GetLastActivity()), err)
-				}(sshConn)
+			if time.Since(channelsActivity[sshConn.GetID()]) > Config.idleTimeoutAsDuration {
+				idleSSHConns = append(idleSSHConns, sshConn)
 			}
 		}
 	}
@@ -1195,16 +1372,28 @@ func (conns *ActiveConnections) checkIdles() {
 				logger.Debug(conn.GetProtocol(), conn.GetID(), "close idle connection, idle time: %s, username: %q close err: %v",
 					time.Since(conn.GetLastActivity()), conn.GetUsername(), err)
 			}(c)
+<<<<<<< HEAD
 		} else if !c.isAccessAllowed() {
 			defer func(conn ActiveConnection) {
 				err := conn.Disconnect()
+=======
+		} else if !isUnauthenticatedFTPUser && !c.isAccessAllowed() {
+			defer func(conn ActiveConnection, sshConn *SSHConnection) {
+				err := disconnectSession(conn, sshConn)
+>>>>>>> refs/upstream-tags/v2.8.0
 				logger.Info(conn.GetProtocol(), conn.GetID(), "access conditions not met for user: %q close connection err: %v",
 					conn.GetUsername(), err)
-			}(c)
+			}(c, conns.getSSHConnection(c))
 		}
 	}
 
 	conns.RUnlock()
+
+	for _, c := range idleSSHConns {
+		err := c.Close()
+		logger.Debug(logSender, c.GetID(), "close idle SSH connection, idle time: %v, close err: %v",
+			time.Since(c.GetLastActivity()), err)
+	}
 }
 
 func (conns *ActiveConnections) checkTransfers() {
@@ -1216,10 +1405,13 @@ func (conns *ActiveConnections) checkTransfers() {
 
 	conns.RLock()
 
+<<<<<<< HEAD
 	if !dataprovider.IsSharedMode() && len(conns.connections) < 2 {
 		conns.RUnlock()
 		return
 	}
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	var wg sync.WaitGroup
 	hasSizeLimitedTransfer := false
 	logger.Debug(logSender, "", "start concurrent transfers check")
@@ -1297,27 +1489,45 @@ func (conns *ActiveConnections) GetTotalTransfers() int32 {
 }
 
 // IsNewTransferAllowed returns an error if the maximum number of concurrent allowed
-// transfers is exceeded
-func (conns *ActiveConnections) IsNewTransferAllowed(username string) error {
+// transfers is exceeded for the client connection, its IP address or the user
+func (conns *ActiveConnections) IsNewTransferAllowed(c *BaseConnection) error {
 	if isShuttingDown.Load() {
 		return ErrShuttingDown
 	}
-	if Config.MaxTotalConnections == 0 && Config.MaxPerHostConnections == 0 {
+	username := c.GetUsername()
+	maxSessions := c.GetMaxSessions()
+	if Config.MaxTotalConnections == 0 && Config.MaxPerHostConnections == 0 && (maxSessions == 0 || username == "") {
 		return nil
 	}
-	if Config.MaxPerHostConnections > 0 {
-		if transfers := conns.transfers.getTotalFrom(username); transfers >= Config.MaxPerHostConnections {
-			logger.Info(logSender, "", "active transfers from user %q: %d/%d", username, transfers, Config.MaxPerHostConnections)
+	if maxSessions > 0 && username != "" {
+		if transfers := conns.transfers.getTotalFrom(username); transfers >= maxSessions {
+			logger.Info(logSender, "", "denying new transfer, active transfers from user %q: %d/%d", username, transfers, maxSessions)
 			return ErrConnectionDenied
+		}
+	}
+	if Config.MaxPerHostConnections > 0 {
+		if ipAddr := c.GetRemoteIP(); ipAddr != "" {
+			if transfers := conns.transfersPerIP.getTotalFrom(ipAddr); transfers >= Config.MaxPerHostConnections {
+				logger.Info(logSender, "", "denying new transfer, active transfers from IP %q: %d/%d", ipAddr, transfers, Config.MaxPerHostConnections)
+				return ErrConnectionDenied
+			}
 		}
 	}
 	if Config.MaxTotalConnections > 0 {
 		if transfers := conns.transfers.getTotal(); transfers >= int32(Config.MaxTotalConnections) {
-			logger.Info(logSender, "", "active transfers %d/%d", transfers, Config.MaxTotalConnections)
+			logger.Info(logSender, "", "denying new transfer, active transfers %d/%d", transfers, Config.MaxTotalConnections)
 			return ErrConnectionDenied
 		}
 	}
 	return nil
+}
+
+func (conns *ActiveConnections) TryAddOpenDir(ipAddr string) bool {
+	return conns.openDirsPerIP.tryAdd(ipAddr, Config.MaxPerHostConnections)
+}
+
+func (conns *ActiveConnections) RemoveOpenDir(ipAddr string) {
+	conns.openDirsPerIP.remove(ipAddr)
 }
 
 // IsNewConnectionAllowed returns an error if the maximum number of concurrent allowed
@@ -1385,7 +1595,11 @@ func (conns *ActiveConnections) GetStats(role string) []ConnectionStatus {
 
 	stats := make([]ConnectionStatus, 0, len(conns.connections))
 	node := dataprovider.GetNodeName()
+	hasChannels := make([]bool, len(conns.sshConnections))
 	for _, c := range conns.connections {
+		if idx, ok := conns.sshMapping[getSSHConnectionID(c)]; ok {
+			hasChannels[idx] = true
+		}
 		if role == "" || c.GetRole() == role {
 			stat := ConnectionStatus{
 				Username:       c.GetUsername(),
@@ -1402,6 +1616,22 @@ func (conns *ActiveConnections) GetStats(role string) []ConnectionStatus {
 			}
 			stats = append(stats, stat)
 		}
+	}
+	for idx, c := range conns.sshConnections {
+		if hasChannels[idx] || c.username == "" || (role != "" && c.role != role) {
+			continue
+		}
+		stats = append(stats, ConnectionStatus{
+			Username:       c.username,
+			ConnectionID:   c.GetID(),
+			ClientVersion:  c.clientVersion,
+			RemoteAddress:  c.remoteAddr,
+			ConnectionTime: util.GetTimeAsMsSinceEpoch(c.connectionTime),
+			LastActivity:   util.GetTimeAsMsSinceEpoch(c.GetLastActivity()),
+			CurrentTime:    util.GetTimeAsMsSinceEpoch(time.Now()),
+			Protocol:       ProtocolSSH,
+			Node:           node,
+		})
 	}
 	return stats
 }

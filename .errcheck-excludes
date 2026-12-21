@@ -8,7 +8,10 @@
 (hash.Hash).Write
 (strings.Builder).Write
 (strings.Builder).WriteByte
+<<<<<<< HEAD
 (strings.Builder).WriteRune
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 (strings.Builder).WriteString
 fmt.Fprintf
 fmt.Printf
@@ -24,10 +27,17 @@ fmt.Println
 (*github.com/drakkan/sftpgo/v2/internal/common.DirListerAt).Close
 (*github.com/drakkan/sftpgo/v2/internal/dataprovider.User).CloseFs
 (*github.com/drakkan/sftpgo/v2/internal/httpd.Connection).CloseFS
+<<<<<<< HEAD
 (*github.com/drakkan/sftpgo/v2/internal/sftpd.Connection).CloseFS
 (*github.com/drakkan/sftpgo/v2/internal/sftpd.transfer).Close
 (*github.com/drakkan/sftpgo/v2/internal/vfs.SFTPFs).Close
 (*github.com/drakkan/sftpgo/v2/internal/vfs.sftpConnection).Close
+=======
+(*github.com/drakkan/sftpgo/v2/internal/httpd.httpdFile).Close
+(*github.com/drakkan/sftpgo/v2/internal/sftpd.Connection).CloseFS
+(*github.com/drakkan/sftpgo/v2/internal/sftpd.transfer).Close
+(*github.com/drakkan/sftpgo/v2/internal/vfs.SFTPFs).Close
+>>>>>>> refs/upstream-tags/v2.8.0
 (*github.com/pkg/sftp.File).Close
 (*github.com/pkg/sftp.RequestServer).Close
 (*gocloud.dev/secrets.Keeper).Close
@@ -39,6 +49,10 @@ fmt.Println
 (*mime/multipart.Form).RemoveAll
 (*mime/multipart.Writer).Close
 (*os.File).Close
+<<<<<<< HEAD
+=======
+(*os.Root).Close
+>>>>>>> refs/upstream-tags/v2.8.0
 (github.com/drakkan/sftpgo/v2/internal/dataprovider.User).CloseFs
 (github.com/drakkan/sftpgo/v2/internal/vfs.DirLister).Close
 (github.com/drakkan/sftpgo/v2/internal/vfs.Fs).Close
@@ -47,6 +61,10 @@ fmt.Println
 (github.com/drakkan/sftpgo/v2/internal/vfs.pipeReaderAt).CloseWithError
 (github.com/drakkan/sftpgo/v2/internal/vfs.pipeWriterAt).Close
 (github.com/drakkan/sftpgo/v2/internal/vfs.pipeWriterAt).CloseWithError
+<<<<<<< HEAD
+=======
+(io.Closer).Close
+>>>>>>> refs/upstream-tags/v2.8.0
 (io.ReadCloser).Close
 (io.ReadWriteCloser).Close
 (io.WriteCloser).Close
@@ -54,6 +72,13 @@ fmt.Println
 (net.Conn).Close
 (net.Listener).Close
 (net/http.File).Close
+<<<<<<< HEAD
 
 # Close promoted from an embedded type: errcheck names the declaring type
+=======
+golang.org/x/sys/windows.CloseHandle
+
+# Close promoted from an embedded type: errcheck names the declaring type
+(*github.com/pkg/sftp.clientConn).Close
+>>>>>>> refs/upstream-tags/v2.8.0
 (golang.org/x/crypto/ssh.Conn).Close
