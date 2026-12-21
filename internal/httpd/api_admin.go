@@ -79,6 +79,10 @@ func addAdmin(w http.ResponseWriter, r *http.Request) {
 		sendAPIResponse(w, r, err, "", http.StatusBadRequest)
 		return
 	}
+	admin.Filters.RecoveryCodes = nil
+	admin.Filters.TOTPConfig = dataprovider.AdminTOTPConfig{
+		Enabled: false,
+	}
 	err = dataprovider.AddAdmin(&admin, claims.Username, util.GetIPFromRemoteAddress(r.RemoteAddr), claims.Role)
 	if err != nil {
 		sendAPIResponse(w, r, err, "", getRespStatus(err))
@@ -148,7 +152,11 @@ func updateAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	executor := claims.Username
+<<<<<<< HEAD
 	if username == claims.Username {
+=======
+	if admin.Username == claims.Username {
+>>>>>>> refs/upstream-tags/v2.8.0
 		executor = dataprovider.ActionExecutorSelf
 		updatedAdmin.UpdatedAt = admin.UpdatedAt
 		if claims.APIKeyID != "" {
@@ -194,12 +202,17 @@ func deleteAdmin(w http.ResponseWriter, r *http.Request) {
 		sendAPIResponse(w, r, err, "Invalid token claims", http.StatusBadRequest)
 		return
 	}
-	if username == claims.Username {
+	admin, err := dataprovider.AdminExists(username)
+	if err != nil {
+		sendAPIResponse(w, r, err, "", getRespStatus(err))
+		return
+	}
+	if admin.Username == claims.Username {
 		sendAPIResponse(w, r, errors.New("you cannot delete yourself"), "", http.StatusBadRequest)
 		return
 	}
 
-	err = dataprovider.DeleteAdmin(username, claims.Username, util.GetIPFromRemoteAddress(r.RemoteAddr), claims.Role)
+	err = dataprovider.DeleteAdmin(admin.Username, claims.Username, util.GetIPFromRemoteAddress(r.RemoteAddr), claims.Role)
 	if err != nil {
 		sendAPIResponse(w, r, err, "", getRespStatus(err))
 		return
@@ -337,7 +350,7 @@ func doChangeAdminPassword(r *http.Request, currentPassword, newPassword, confir
 		return util.NewI18nError(util.NewValidationError("current password does not match"), util.I18nErrorChangePwdCurrentNoMatch)
 	}
 
-	admin.Password = newPassword
+	admin.SetPlainPassword(newPassword)
 	admin.Filters.RequirePasswordChange = false
 
 	return dataprovider.UpdateAdmin(&admin, dataprovider.ActionExecutorSelf, util.GetIPFromRemoteAddress(r.RemoteAddr), claims.Role)

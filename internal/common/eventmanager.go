@@ -17,12 +17,15 @@ package common
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/csv"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"html"
 	"io"
+	"maps"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -39,7 +42,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/bmatcuk/doublestar/v4"
 	"github.com/klauspost/compress/zip"
 	"github.com/robfig/cron/v3"
 	"github.com/rs/xid"
@@ -70,9 +72,10 @@ const (
 
 var (
 	// eventManager handle the supported event rules actions
-	eventManager          eventRulesContainer
-	multipartQuoteEscaper = strings.NewReplacer("\\", "\\\\", `"`, "\\\"")
-	fsEventsWithSize      = []string{operationPreDelete, OperationPreUpload, operationDelete,
+	eventManager           eventRulesContainer
+	multipartHeaderEscaper = strings.NewReplacer("\r", "%0D", "\n", "%0A")
+	multipartQuoteEscaper  = strings.NewReplacer("\\", "\\\\", `"`, "\\\"", "\r", "%0D", "\n", "%0A")
+	fsEventsWithSize       = []string{operationPreDelete, OperationPreUpload, operationDelete,
 		operationCopy, operationDownload, operationFirstUpload, operationFirstDownload,
 		operationUpload}
 )
@@ -346,7 +349,7 @@ func (*eventRulesContainer) checkFsEventMatch(conditions *dataprovider.EventCond
 	if !checkEventGroupConditionPatterns(params.Groups, conditions.Options.GroupNames) {
 		return false
 	}
-	if !checkEventConditionPatterns(params.VirtualPath, conditions.Options.FsPaths) {
+	if !checkFsPathConditionPatterns(params.VirtualPath, conditions.Options.FsPaths, params.foldNames) {
 		return false
 	}
 	if len(conditions.Options.Protocols) > 0 && !slices.Contains(conditions.Options.Protocols, params.Protocol) {
@@ -423,12 +426,29 @@ func (r *eventRulesContainer) handleFsEvent(params EventParams) (bool, error) {
 func (r *eventRulesContainer) handleIDPLoginEvent(params EventParams, customFields *map[string]any) (*dataprovider.User,
 	*dataprovider.Admin, error,
 ) {
+	objectType := "admin"
+	if params.Event == IDPLoginUser {
+		if params.Name == dataprovider.ActionExecutorSystem {
+			return nil, nil, fmt.Errorf("%q is a reserved username", params.Name)
+		}
+		objectType = "user"
+		// user specific actions are executed for the user logging in
+		params.sender = params.Name
+	}
+
 	r.RLock()
 
 	var rulesWithSyncActions, rulesAsync []dataprovider.EventRule
 	for _, rule := range r.IPDLoginEvents {
 		if r.checkIPDLoginEventMatch(&rule.Conditions, &params) {
-			if err := rule.CheckActionsConsistency(""); err != nil {
+			if removed := rule.RemoveUnsupportedIDPLoginActions(objectType); len(removed) > 0 {
+				eventManagerLog(logger.LevelWarn, "rule %q, actions %v skipped for event %q",
+					rule.Name, removed, params.Event)
+				if len(rule.Actions) == 0 {
+					continue
+				}
+			}
+			if err := rule.CheckActionsConsistency(objectType); err != nil {
 				eventManagerLog(logger.LevelWarn, "rule %q skipped: %v, event %q",
 					rule.Name, err, params.Event)
 				continue
@@ -464,14 +484,17 @@ func (r *eventRulesContainer) handleIDPLoginEvent(params EventParams, customFiel
 	}
 
 	params.addUID()
+	var user *dataprovider.User
+	var admin *dataprovider.Admin
+	var err error
+	// the account check runs first, the async actions can then find the account
+	if len(rulesWithSyncActions) > 0 {
+		user, admin, err = executeIDPAccountCheckRule(rulesWithSyncActions[0], params)
+	}
 	if len(rulesAsync) > 0 {
 		go executeAsyncRulesActions(rulesAsync, params)
 	}
-
-	if len(rulesWithSyncActions) > 0 {
-		return executeIDPAccountCheckRule(rulesWithSyncActions[0], params)
-	}
-	return nil, nil, nil
+	return user, admin, err
 }
 
 // username is populated for user objects
@@ -575,6 +598,9 @@ type EventParams struct {
 	updateStatusFromError bool
 	errors                []string
 	retentionChecks       []executedRetentionCheck
+	// foldNames is set for files on Windows and macOS local storage: path conditions
+	// are matched in lowercase ASCII
+	foldNames bool
 }
 
 func (p *EventParams) getACopy() *EventParams {
@@ -594,16 +620,12 @@ func (p *EventParams) getACopy() *EventParams {
 	params.retentionChecks = retentionChecks
 	if p.IDPCustomFields != nil {
 		fields := make(map[string]string)
-		for k, v := range *p.IDPCustomFields {
-			fields[k] = v
-		}
+		maps.Copy(fields, *p.IDPCustomFields)
 		params.IDPCustomFields = &fields
 	}
 	if len(params.Metadata) > 0 {
 		metadata := make(map[string]string)
-		for k, v := range p.Metadata {
-			metadata[k] = v
-		}
+		maps.Copy(metadata, p.Metadata)
 		params.Metadata = metadata
 	}
 
@@ -782,9 +804,53 @@ func (*EventParams) getStringReplacement(val string, escapeMode int) string {
 		return util.JSONEscape(val)
 	case 2:
 		return html.EscapeString(val)
+	case 3:
+		return url.QueryEscape(val)
+	case 4:
+		var b strings.Builder
+		if err := xml.EscapeText(&b, util.StringToBytes(val)); err != nil {
+			return ""
+		}
+		return b.String()
 	default:
 		return val
 	}
+}
+
+func (p *EventParams) getJSONReplacements(data string, escapeMode int) (string, string) {
+	jsonData := p.getStringReplacement(data, 0)
+	jsonString := p.getStringReplacement(data, 1)
+	if escapeMode > 1 {
+		jsonData = p.getStringReplacement(jsonData, escapeMode)
+		jsonString = p.getStringReplacement(jsonString, escapeMode)
+	}
+	return jsonData, jsonString
+}
+
+func getBodyEscapeMode(contentType string) int {
+	mediaType, _, _ := strings.Cut(strings.ToLower(contentType), ";")
+	mediaType = strings.TrimSpace(mediaType)
+	switch {
+	case strings.Contains(mediaType, "json"):
+		// JSON based media types, including the line delimited ones
+		return 1
+	case mediaType == "text/html":
+		return 2
+	case mediaType == "application/x-www-form-urlencoded":
+		return 3
+	case mediaType == "application/xml", mediaType == "text/xml", strings.HasSuffix(mediaType, "+xml"):
+		return 4
+	default:
+		return 0
+	}
+}
+
+func (p *EventParams) getObjectBaseName() string {
+	baseName := strings.TrimSuffix(p.ObjectName, p.Extension)
+	if strings.Trim(baseName, ".") == "" {
+		return p.ObjectName
+	}
+	return baseName
 }
 
 func (p *EventParams) getStringReplacements(addObjectData bool, escapeMode int) []string {
@@ -800,17 +866,23 @@ func (p *EventParams) getStringReplacements(addObjectData bool, escapeMode int) 
 	hour := dateTimeString[11:13]
 	minute := dateTimeString[14:16]
 
+	escapedVirtualPath := url.QueryEscape(p.VirtualPath)
+	if escapeMode != 3 {
+		escapedVirtualPath = p.getStringReplacement(escapedVirtualPath, escapeMode)
+	}
 	replacements := []string{
 		"{{.Name}}", p.getStringReplacement(p.Name, escapeMode),
 		"{{.Event}}", p.Event,
 		"{{.Status}}", fmt.Sprintf("%d", p.Status),
 		"{{.VirtualPath}}", p.getStringReplacement(p.VirtualPath, escapeMode),
-		"{{.EscapedVirtualPath}}", p.getStringReplacement(url.QueryEscape(p.VirtualPath), escapeMode),
+		"{{.EscapedVirtualPath}}", escapedVirtualPath,
+		"{{.VirtualPathBase64}}", p.getStringReplacement(base64.StdEncoding.EncodeToString([]byte(p.VirtualPath)), escapeMode),
 		"{{.FsPath}}", p.getStringReplacement(p.FsPath, escapeMode),
 		"{{.VirtualTargetPath}}", p.getStringReplacement(p.VirtualTargetPath, escapeMode),
+		"{{.VirtualTargetPathBase64}}", p.getStringReplacement(base64.StdEncoding.EncodeToString([]byte(p.VirtualTargetPath)), escapeMode),
 		"{{.FsTargetPath}}", p.getStringReplacement(p.FsTargetPath, escapeMode),
 		"{{.ObjectName}}", p.getStringReplacement(p.ObjectName, escapeMode),
-		"{{.ObjectBaseName}}", p.getStringReplacement(strings.TrimSuffix(p.ObjectName, p.Extension), escapeMode),
+		"{{.ObjectBaseName}}", p.getStringReplacement(p.getObjectBaseName(), escapeMode),
 		"{{.ObjectType}}", p.ObjectType,
 		"{{.FileSize}}", strconv.FormatInt(p.FileSize, 10),
 		"{{.Elapsed}}", strconv.FormatInt(p.Elapsed, 10),
@@ -846,9 +918,8 @@ func (p *EventParams) getStringReplacements(addObjectData bool, escapeMode int) 
 	if addObjectData {
 		data, err := p.Object.RenderAsJSON(p.Event != operationDelete)
 		if err == nil {
-			dataString := util.BytesToString(data)
-			replacements[len(replacements)-3] = p.getStringReplacement(dataString, 0)
-			replacements[len(replacements)-1] = p.getStringReplacement(dataString, 1)
+			replacements[len(replacements)-3], replacements[len(replacements)-1] =
+				p.getJSONReplacements(util.BytesToString(data), escapeMode)
 		}
 	}
 	if p.IDPCustomFields != nil {
@@ -861,9 +932,8 @@ func (p *EventParams) getStringReplacements(addObjectData bool, escapeMode int) 
 	if len(p.Metadata) > 0 {
 		data, err := json.Marshal(p.Metadata)
 		if err == nil {
-			dataString := util.BytesToString(data)
-			replacements[len(replacements)-3] = p.getStringReplacement(dataString, 0)
-			replacements[len(replacements)-1] = p.getStringReplacement(dataString, 1)
+			replacements[len(replacements)-3], replacements[len(replacements)-1] =
+				p.getJSONReplacements(util.BytesToString(data), escapeMode)
 		}
 	}
 	return replacements
@@ -892,13 +962,39 @@ func getCSVRetentionReport(results []folderRetentionCheckResult) ([]byte, error)
 	return b.Bytes(), err
 }
 
-func closeWriterAndUpdateQuota(w io.WriteCloser, conn *BaseConnection, virtualSourcePath, virtualTargetPath string,
+type fileWriter struct {
+	io.WriteCloser
+	fs      vfs.Fs
+	isPipe  bool
+	written int64
+}
+
+func (w *fileWriter) Write(p []byte) (int, error) {
+	n, err := w.WriteCloser.Write(p)
+	w.written += int64(n)
+	return n, err
+}
+
+func (w *fileWriter) ReadFrom(r io.Reader) (int64, error) {
+	var n int64
+	var err error
+	if rf, ok := w.WriteCloser.(io.ReaderFrom); ok {
+		n, err = rf.ReadFrom(r)
+	} else {
+		n, err = io.Copy(w.WriteCloser, r)
+	}
+	w.written += n
+	return n, err
+}
+
+func closeWriterAndUpdateQuota(w *fileWriter, conn *BaseConnection, virtualSourcePath, virtualTargetPath string,
 	numFiles int, truncatedSize int64, errTransfer error, operation string, startTime time.Time,
 ) error {
 	var fsDstPath string
 	var errDstFs error
 	errWrite := w.Close()
 	targetPath := virtualSourcePath
+	removed := false
 	if virtualTargetPath != "" {
 		targetPath = virtualTargetPath
 		var fsDst vfs.Fs
@@ -906,9 +1002,11 @@ func closeWriterAndUpdateQuota(w io.WriteCloser, conn *BaseConnection, virtualSo
 		if errTransfer != nil && errDstFs == nil {
 			// try to remove a partial file on error. If this fails, we can't do anything
 			errRemove := fsDst.Remove(fsDstPath, false)
+			removed = errRemove == nil
 			conn.Log(logger.LevelDebug, "removing partial file %q after write error, result: %v", virtualTargetPath, errRemove)
 		}
 	}
+<<<<<<< HEAD
 	info, err := conn.doStatInternal(targetPath, 0, false, false)
 	if err == nil {
 		updateUserQuotaAfterFileWrite(conn, targetPath, numFiles, info.Size()-truncatedSize)
@@ -931,11 +1029,32 @@ func closeWriterAndUpdateQuota(w io.WriteCloser, conn *BaseConnection, virtualSo
 		}
 	} else {
 		eventManagerLog(logger.LevelWarn, "unable to update quota after writing %q: %v", targetPath, err)
+=======
+	if errTransfer == nil {
+		errTransfer = errWrite
+>>>>>>> refs/upstream-tags/v2.8.0
 	}
-	if errTransfer != nil {
+	// with implicit atomic uploads nothing is stored if the upload fails
+	if removed || (errWrite != nil && w.isPipe && vfs.HasImplicitAtomicUploads(w.fs)) {
 		return errTransfer
 	}
-	return errWrite
+	size := vfs.GetStoredSize(w.fs, w.written)
+	updateUserQuotaAfterFileWrite(conn, targetPath, numFiles, size-truncatedSize)
+	var fsSrcPath string
+	var errSrcFs error
+	if virtualSourcePath != "" {
+		_, fsSrcPath, errSrcFs = conn.GetFsAndResolvedPath(virtualSourcePath)
+	}
+	if errSrcFs == nil && errDstFs == nil {
+		elapsed := time.Since(startTime).Nanoseconds() / 1000000
+		if operation == operationCopy {
+			logger.CommandLog(copyLogSender, fsSrcPath, fsDstPath, virtualSourcePath, virtualTargetPath,
+				conn.User.Username, "", conn.ID, conn.protocol, -1, -1, "", "", "", size,
+				conn.localAddr, conn.remoteAddr, elapsed)
+		}
+		_ = ExecuteActionNotification(conn, operation, fsSrcPath, virtualSourcePath, fsDstPath, virtualTargetPath, "", size, errTransfer, elapsed, nil)
+	}
+	return errTransfer
 }
 
 func updateUserQuotaAfterFileWrite(conn *BaseConnection, virtualPath string, numFiles int, fileSize int64) {
@@ -973,7 +1092,7 @@ func checkWriterPermsAndQuota(conn *BaseConnection, virtualPath string, numFiles
 	return nil
 }
 
-func getFileWriter(conn *BaseConnection, virtualPath string, expectedSize int64) (io.WriteCloser, int, int64, func(), error) {
+func getFileWriter(conn *BaseConnection, virtualPath string, expectedSize int64) (*fileWriter, int, int64, func(), error) {
 	fs, fsPath, err := conn.GetFsAndResolvedPath(virtualPath)
 	if err != nil {
 		return nil, 0, 0, nil, err
@@ -1016,9 +1135,9 @@ func getFileWriter(conn *BaseConnection, virtualPath string, expectedSize int64)
 		cancelFn = func() {}
 	}
 	if f != nil {
-		return f, numFiles, truncatedSize, cancelFn, nil
+		return &fileWriter{WriteCloser: f, fs: fs}, numFiles, truncatedSize, cancelFn, nil
 	}
-	return w, numFiles, truncatedSize, cancelFn, nil
+	return &fileWriter{WriteCloser: w, fs: fs, isPipe: true}, numFiles, truncatedSize, cancelFn, nil
 }
 
 func addZipEntry(wr *zipWriterWrapper, conn *BaseConnection, entryPath, baseDir string, info os.FileInfo, recursion int) error {
@@ -1090,11 +1209,26 @@ func addZipEntry(wr *zipWriterWrapper, conn *BaseConnection, entryPath, baseDir 
 		eventManagerLog(logger.LevelInfo, "skipping zip entry for non regular file %q", entryPath)
 		return nil
 	}
+	// the archive itself under another name, such as a hard link
+	isArchive, err := conn.isSameVirtualFile(entryPath, wr.Name)
+	if err != nil {
+		eventManagerLog(logger.LevelError, "unable to add zip entry %q: %v", entryPath, err)
+		return fmt.Errorf("unable to add zip entry %q: %w", entryPath, err)
+	}
+	if isArchive {
+		eventManagerLog(logger.LevelDebug, "skipping zip entry %q, it is the archive %q", entryPath, wr.Name)
+		return nil
+	}
 
-	return addFileToZip(wr, conn, entryPath, entryName, info.ModTime())
+	return addFileToZip(wr, conn, entryPath, entryName, info.ModTime(), info.Size())
 }
 
-func addFileToZip(wr *zipWriterWrapper, conn *BaseConnection, entryPath, entryName string, modTime time.Time) error {
+func addFileToZip(wr *zipWriterWrapper, conn *BaseConnection, entryPath, entryName string, modTime time.Time, size int64) error {
+	if size > wr.MaxSize-wr.ReadSize {
+		eventManagerLog(logger.LevelError, "unable to add zip entry %q, size %d, the files to compress exceed %d bytes",
+			entryPath, size, wr.MaxSize)
+		return fmt.Errorf("unable to add zip entry %q: the files to compress exceed %d bytes", entryPath, wr.MaxSize)
+	}
 	reader, cancelFn, err := getFileReader(conn, entryPath)
 	if err != nil {
 		eventManagerLog(logger.LevelError, "unable to add zip entry %q, cannot open file: %v", entryPath, err)
@@ -1112,7 +1246,8 @@ func addFileToZip(wr *zipWriterWrapper, conn *BaseConnection, entryPath, entryNa
 		eventManagerLog(logger.LevelError, "unable to create zip entry %q: %v", entryPath, err)
 		return fmt.Errorf("unable to create zip entry %q: %w", entryPath, err)
 	}
-	_, err = io.Copy(f, reader)
+	n, err := io.Copy(f, io.LimitReader(reader, size))
+	wr.ReadSize += n
 	return err
 }
 
@@ -1206,13 +1341,11 @@ func replaceWithReplacer(input string, replacer *strings.Replacer) string {
 }
 
 func checkEventConditionPattern(p dataprovider.ConditionPattern, name string) bool {
-	var matched bool
-	var err error
-	if strings.Contains(p.Pattern, "**") {
-		matched, err = doublestar.Match(p.Pattern, name)
-	} else {
-		matched, err = path.Match(p.Pattern, name)
-	}
+	return checkConditionPattern(p, name, false)
+}
+
+func checkConditionPattern(p dataprovider.ConditionPattern, name string, foldNames bool) bool {
+	matched, err := dataprovider.MatchConditionPattern(p.Pattern, name, foldNames)
 	if err != nil {
 		eventManagerLog(logger.LevelError, "pattern matching error %q, err: %v", p.Pattern, err)
 		return false
@@ -1238,47 +1371,57 @@ func checkUserConditionOptions(user *dataprovider.User, conditions *dataprovider
 
 // checkEventConditionPatterns returns false if patterns are defined and no match is found
 func checkEventConditionPatterns(name string, patterns []dataprovider.ConditionPattern) bool {
+	return checkConditionPatterns(name, patterns, false)
+}
+
+func checkFsPathConditionPatterns(virtualPath string, patterns []dataprovider.ConditionPattern, foldNames bool) bool {
+	return checkConditionPatterns(virtualPath, patterns, foldNames)
+}
+
+func checkConditionPatterns(name string, patterns []dataprovider.ConditionPattern, foldNames bool) bool {
 	if len(patterns) == 0 {
 		return true
 	}
+	hasRegularPatterns := false
 	matches := false
 	for _, p := range patterns {
-		// assume, that multiple InverseMatches are set
 		if p.InverseMatch {
-			if checkEventConditionPattern(p, name) {
-				matches = true
-			} else {
+			if !checkConditionPattern(p, name, foldNames) {
 				return false
 			}
-		} else if checkEventConditionPattern(p, name) {
-			return true
+			continue
+		}
+		hasRegularPatterns = true
+		if !matches {
+			matches = checkConditionPattern(p, name, foldNames)
 		}
 	}
-	return matches
+	return matches || !hasRegularPatterns
 }
 
 func checkEventGroupConditionPatterns(groups []sdk.GroupMapping, patterns []dataprovider.ConditionPattern) bool {
 	if len(patterns) == 0 {
 		return true
 	}
+	hasRegularPatterns := false
 	matches := false
-	for _, group := range groups {
-		for _, p := range patterns {
-			// assume, that multiple InverseMatches are set
-			if p.InverseMatch {
-				if checkEventConditionPattern(p, group.Name) {
-					matches = true
-				} else {
+	for _, p := range patterns {
+		if p.InverseMatch {
+			for _, group := range groups {
+				if !checkEventConditionPattern(p, group.Name) {
 					return false
 				}
-			} else {
-				if checkEventConditionPattern(p, group.Name) {
-					return true
-				}
 			}
+			continue
+		}
+		hasRegularPatterns = true
+		if !matches {
+			matches = slices.ContainsFunc(groups, func(group sdk.GroupMapping) bool {
+				return checkEventConditionPattern(p, group.Name)
+			})
 		}
 	}
-	return matches
+	return matches || !hasRegularPatterns
 }
 
 func getHTTPRuleActionEndpoint(c *dataprovider.EventActionHTTPConfig, replacer *strings.Replacer) (string, error) {
@@ -1318,11 +1461,10 @@ func writeHTTPPart(m *multipart.Writer, part dataprovider.HTTPPart, h textproto.
 		return err
 	}
 	if part.Body != "" {
-		cType := h.Get("Content-Type")
-		if strings.Contains(strings.ToLower(cType), "application/json") {
-			replacements := params.getStringReplacements(addObjectData, 1)
-			jsonReplacer := strings.NewReplacer(replacements...)
-			_, err = partWriter.Write(util.StringToBytes(replaceWithReplacer(part.Body, jsonReplacer)))
+		if escapeMode := getBodyEscapeMode(h.Get("Content-Type")); escapeMode != 0 {
+			replacements := params.getStringReplacements(addObjectData, escapeMode)
+			bodyReplacer := strings.NewReplacer(replacements...)
+			_, err = partWriter.Write(util.StringToBytes(replaceWithReplacer(part.Body, bodyReplacer)))
 		} else {
 			_, err = partWriter.Write(util.StringToBytes(replaceWithReplacer(part.Body, replacer)))
 		}
@@ -1367,10 +1509,10 @@ func getHTTPRuleActionBody(c *dataprovider.EventActionHTTPConfig, replacer *stri
 			}
 			return bytes.NewBuffer(data), "", nil
 		}
-		if c.HasJSONBody() {
-			replacements := params.getStringReplacements(addObjectData, 1)
-			jsonReplacer := strings.NewReplacer(replacements...)
-			return bytes.NewBufferString(replaceWithReplacer(c.Body, jsonReplacer)), "", nil
+		if escapeMode := getBodyEscapeMode(c.GetContentType()); escapeMode != 0 {
+			replacements := params.getStringReplacements(addObjectData, escapeMode)
+			bodyReplacer := strings.NewReplacer(replacements...)
+			return bytes.NewBufferString(replaceWithReplacer(c.Body, bodyReplacer)), "", nil
 		}
 		return bytes.NewBufferString(replaceWithReplacer(c.Body, replacer)), "", nil
 	}
@@ -1417,7 +1559,7 @@ func getHTTPRuleActionBody(c *dataprovider.EventActionHTTPConfig, replacer *stri
 					h.Set("Content-Type", contentType)
 				}
 				for _, keyVal := range part.Headers {
-					h.Set(keyVal.Key, replaceWithReplacer(keyVal.Value, replacer))
+					h.Set(keyVal.Key, multipartHeaderEscaper.Replace(replaceWithReplacer(keyVal.Value, replacer)))
 				}
 				if err := writeHTTPPart(m, part, h, conn, replacer, params, addObjectData); err != nil {
 					cancel()
@@ -1972,8 +2114,13 @@ func getArchiveBaseDir(paths []string) string {
 	return baseDir
 }
 
-func getSizeForPath(conn *BaseConnection, p string, info os.FileInfo) (int64, error) {
+func getSizeForPath(conn *BaseConnection, p string, info os.FileInfo, recursion int) (int64, error) {
 	if info.IsDir() {
+		if recursion >= util.MaxRecursion {
+			eventManagerLog(logger.LevelError, "unable to get size for %q, recursion too deep: %v", p, recursion)
+			return 0, util.ErrRecursionTooDeep
+		}
+		recursion++
 		var dirSize int64
 		lister, err := conn.ListDir(p)
 		if err != nil {
@@ -1987,7 +2134,7 @@ func getSizeForPath(conn *BaseConnection, p string, info os.FileInfo) (int64, er
 				return 0, err
 			}
 			for _, entry := range entries {
-				size, err := getSizeForPath(conn, path.Join(p, entry.Name()), entry)
+				size, err := getSizeForPath(conn, path.Join(p, entry.Name()), entry, recursion)
 				if err != nil {
 					return 0, err
 				}
@@ -2004,26 +2151,30 @@ func getSizeForPath(conn *BaseConnection, p string, info os.FileInfo) (int64, er
 	return 0, nil
 }
 
-func estimateZipSize(conn *BaseConnection, zipPath string, paths []string) (int64, error) {
+func getZipSourcesSize(conn *BaseConnection, zipPath string, paths []string) (int64, error) {
+	var size int64
+	for _, item := range paths {
+		info, err := conn.DoStat(item, 1, false)
+		if err != nil {
+			return size, err
+		}
+		itemSize, err := getSizeForPath(conn, item, info, 0)
+		if err != nil {
+			return size, err
+		}
+		size += itemSize
+	}
+	eventManagerLog(logger.LevelDebug, "archive paths %v, archive name %q, size: %d", paths, zipPath, size)
+	return size, nil
+}
+
+func estimateZipSize(conn *BaseConnection, zipPath string, sourcesSize int64) int64 {
 	q, _ := conn.HasSpace(false, false, zipPath)
 	if q.HasSpace && q.GetRemainingSize() > 0 {
-		var size int64
-		for _, item := range paths {
-			info, err := conn.DoStat(item, 1, false)
-			if err != nil {
-				return size, err
-			}
-			itemSize, err := getSizeForPath(conn, item, info)
-			if err != nil {
-				return size, err
-			}
-			size += itemSize
-		}
-		eventManagerLog(logger.LevelDebug, "archive paths %v, archive name %q, size: %d", paths, zipPath, size)
 		// we assume the zip size will be half of the real size
-		return size / 2, nil
+		return sourcesSize / 2
 	}
-	return -1, nil
+	return -1
 }
 
 func executeCompressFsActionForUser(c dataprovider.EventActionFsCompress, replacer *strings.Replacer,
@@ -2042,22 +2193,28 @@ func executeCompressFsActionForUser(c dataprovider.EventActionFsCompress, replac
 	defer conn.CloseFS()
 
 	name := util.CleanPath(replaceWithReplacer(c.Name, replacer))
+<<<<<<< HEAD
 	_ = conn.CheckParentDirs(path.Dir(name))
+=======
+	if err := conn.CheckParentDirs(path.Dir(name)); conn.IsNotExistError(err) {
+		return fmt.Errorf("unable to check parent dirs for %q, user %q: %w", name, user.Username, err)
+	}
+>>>>>>> refs/upstream-tags/v2.8.0
 	paths := make([]string, 0, len(c.Paths))
 	for idx := range c.Paths {
 		p := util.CleanPath(replaceWithReplacer(c.Paths[idx], replacer))
-		if p == name {
-			return fmt.Errorf("cannot compress the archive to create: %q", name)
+		if err := conn.checkSamePath(p, name); err != nil {
+			return fmt.Errorf("cannot compress the archive to create %q: %w", name, err)
 		}
 		paths = append(paths, p)
 	}
 	paths = util.RemoveDuplicates(paths, false)
-	estimatedSize, err := estimateZipSize(conn, name, paths)
+	sourcesSize, err := getZipSourcesSize(conn, name, paths)
 	if err != nil {
 		eventManagerLog(logger.LevelError, "unable to estimate size for archive %q: %v", name, err)
 		return fmt.Errorf("unable to estimate archive size: %w", err)
 	}
-	writer, numFiles, truncatedSize, cancelFn, err := getFileWriter(conn, name, estimatedSize)
+	writer, numFiles, truncatedSize, cancelFn, err := getFileWriter(conn, name, estimateZipSize(conn, name, sourcesSize))
 	if err != nil {
 		eventManagerLog(logger.LevelError, "unable to create archive %q: %v", name, err)
 		return fmt.Errorf("unable to create archive: %w", err)
@@ -2071,6 +2228,7 @@ func executeCompressFsActionForUser(c dataprovider.EventActionFsCompress, replac
 		Name:    name,
 		Writer:  zip.NewWriter(writer),
 		Entries: make(map[string]bool),
+		MaxSize: sourcesSize + max(sourcesSize/10, 1024*1024),
 	}
 	startTime := time.Now()
 	for _, item := range paths {
@@ -2328,8 +2486,13 @@ func executeDataRetentionCheckForUser(user dataprovider.User, folders []dataprov
 			user.Username, err)
 		return err
 	}
+	previousResults := 0
+	for _, executed := range params.retentionChecks {
+		previousResults += len(executed.Results)
+	}
 	check := RetentionCheck{
-		Folders: folders,
+		Folders:         folders,
+		previousResults: previousResults,
 	}
 	c := RetentionChecks.Add(check, &user)
 	if c == nil {
@@ -2490,8 +2653,8 @@ func executePwdExpirationCheckForUser(user *dataprovider.User, config dataprovid
 			return nil
 		}
 	}
-	if user.Filters.PasswordExpiration == 0 {
-		eventManagerLog(logger.LevelDebug, "password expiration not set for user %q skipping check", user.Username)
+	if user.Filters.PasswordExpiration == 0 || user.HasExternalPasswordAuth() {
+		eventManagerLog(logger.LevelDebug, "password expiration not set or not applicable for user %q skipping check", user.Username)
 		return nil
 	}
 	days := user.PasswordExpiresIn()
@@ -2581,6 +2744,10 @@ func executeAdminCheckAction(c *dataprovider.EventActionIDPAccountCheck, params 
 		eventManagerLog(logger.LevelDebug, "creating admin %q after IDP login", params.Name)
 		if newAdmin.Password == "" {
 			newAdmin.Password = util.GenerateUniqueID()
+		}
+		newAdmin.Filters.RecoveryCodes = nil
+		newAdmin.Filters.TOTPConfig = dataprovider.AdminTOTPConfig{
+			Enabled: false,
 		}
 		err = dataprovider.AddAdmin(&newAdmin, dataprovider.ActionExecutorSystem, "", "")
 	}
@@ -2734,7 +2901,10 @@ func executeIDPAccountCheckRule(rule dataprovider.EventRule, params EventParams)
 					action.Name, rule.Name, time.Since(startTime))
 			}
 			// execute async actions if any, including failure actions
-			go executeRuleAsyncActions(rule, paramsCopy, failedActions)
+			skipActions := err != nil && action.Options.StopOnFailure
+			if hasRuleAsyncActions(&rule, failedActions, skipActions) {
+				go executeRuleAsyncActionsTask(rule, paramsCopy, failedActions, skipActions)
+			}
 			return user, admin, err
 		}
 	}
@@ -2747,6 +2917,7 @@ func executeSyncRulesActions(rules []dataprovider.EventRule, params EventParams)
 
 	for _, rule := range rules {
 		var failedActions []string
+		var stopped bool
 		paramsCopy := params.getACopy()
 		for _, action := range rule.Actions {
 			if !action.Options.IsFailureAction && action.Options.ExecuteSync {
@@ -2758,6 +2929,7 @@ func executeSyncRulesActions(rules []dataprovider.EventRule, params EventParams)
 					// we return the last error, it is ok for now
 					errRes = err
 					if action.Options.StopOnFailure {
+						stopped = true
 						break
 					}
 				} else {
@@ -2767,7 +2939,9 @@ func executeSyncRulesActions(rules []dataprovider.EventRule, params EventParams)
 			}
 		}
 		// execute async actions if any, including failure actions
-		go executeRuleAsyncActions(rule, paramsCopy, failedActions)
+		if hasRuleAsyncActions(&rule, failedActions, stopped) {
+			go executeRuleAsyncActionsTask(rule, paramsCopy, failedActions, stopped)
+		}
 	}
 
 	return errRes
@@ -2779,13 +2953,37 @@ func executeAsyncRulesActions(rules []dataprovider.EventRule, params EventParams
 
 	params.addUID()
 	for _, rule := range rules {
-		executeRuleAsyncActions(rule, params.getACopy(), nil)
+		executeRuleAsyncActions(rule, params.getACopy(), nil, false)
 	}
 }
 
-func executeRuleAsyncActions(rule dataprovider.EventRule, params *EventParams, failedActions []string) {
+func hasRuleAsyncActions(rule *dataprovider.EventRule, failedActions []string, skipActions bool) bool {
 	for _, action := range rule.Actions {
-		if !action.Options.IsFailureAction && !action.Options.ExecuteSync {
+		if action.Options.IsFailureAction {
+			if len(failedActions) > 0 {
+				return true
+			}
+		} else if !skipActions && !action.Options.ExecuteSync {
+			return true
+		}
+	}
+	return false
+}
+
+func executeRuleAsyncActionsTask(rule dataprovider.EventRule, params *EventParams, failedActions []string,
+	skipActions bool,
+) {
+	eventManager.addAsyncTask()
+	defer eventManager.removeAsyncTask()
+
+	executeRuleAsyncActions(rule, params, failedActions, skipActions)
+}
+
+func executeRuleAsyncActions(rule dataprovider.EventRule, params *EventParams, failedActions []string,
+	skipActions bool,
+) {
+	for _, action := range rule.Actions {
+		if !skipActions && !action.Options.IsFailureAction && !action.Options.ExecuteSync {
 			startTime := time.Now()
 			if err := executeRuleAction(action.BaseEventAction, params, rule.Conditions.Options); err != nil {
 				eventManagerLog(logger.LevelError, "unable to execute action %q for rule %q, elapsed %s, err: %v",
@@ -2939,14 +3137,23 @@ func RunOnDemandRule(name string) error {
 		return util.NewValidationError(fmt.Sprintf("rule %q has incosistent actions", name))
 	}
 	eventManagerLog(logger.LevelDebug, "on-demand rule %q started", name)
-	go executeAsyncRulesActions([]dataprovider.EventRule{rule}, EventParams{Status: 1, updateStatusFromError: true})
+	params := EventParams{
+		Event:                 "On demand",
+		Name:                  rule.Name,
+		Status:                1,
+		Timestamp:             time.Now(),
+		updateStatusFromError: true,
+	}
+	go executeAsyncRulesActions([]dataprovider.EventRule{rule}, params)
 	return nil
 }
 
 type zipWriterWrapper struct {
-	Name    string
-	Entries map[string]bool
-	Writer  *zip.Writer
+	Name     string
+	Entries  map[string]bool
+	Writer   *zip.Writer
+	MaxSize  int64
+	ReadSize int64
 }
 
 func eventManagerLog(level logger.LogLevel, format string, v ...any) {

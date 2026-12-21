@@ -66,7 +66,7 @@ const (
 
 var (
 	s3DirMimeTypes    = []string{s3DirMimeType, "httpd/unix-directory"}
-	s3DefaultPageSize = int32(5000)
+	s3DefaultPageSize = int32(1000)
 )
 
 // S3Fs is a Fs implementation for AWS S3 compatible object storages
@@ -81,6 +81,7 @@ type S3Fs struct {
 	sseCustomerKey    string
 	sseCustomerKeyMD5 string
 	sseCustomerAlgo   string
+	conditionalWrites bool
 }
 
 func init() {
@@ -160,6 +161,7 @@ func NewS3Fs(connectionID, localTempDir, mountPath string, s3Config S3FsConfig) 
 			o.BaseEndpoint = aws.String(fs.config.Endpoint)
 		}
 	})
+	fs.conditionalWrites = isAWSEndpoint(util.GetStringFromPointer(fs.svc.Options().BaseEndpoint))
 	return fs, nil
 }
 
@@ -175,7 +177,6 @@ func (fs *S3Fs) ConnectionID() string {
 
 // Stat returns a FileInfo describing the named file
 func (fs *S3Fs) Stat(name string) (os.FileInfo, error) {
-	var result *FileInfo
 	if name == "" || name == "/" || name == "." {
 		return NewFileInfo(name, true, 0, time.Unix(0, 0), false), nil
 	}
@@ -184,18 +185,12 @@ func (fs *S3Fs) Stat(name string) (os.FileInfo, error) {
 	}
 	obj, err := fs.headObject(name)
 	if err == nil {
-		// Some S3 providers (like SeaweedFS) remove the trailing '/' from object keys.
-		// So we check some common content types to detect if this is a "directory".
-		isDir := slices.Contains(s3DirMimeTypes, util.GetStringFromPointer(obj.ContentType))
-		if util.GetIntFromPointer(obj.ContentLength) == 0 && !isDir {
-			_, err = fs.headObject(name + "/")
-			isDir = err == nil
-		}
-		info := NewFileInfo(name, isDir, util.GetIntFromPointer(obj.ContentLength), util.GetTimeFromPointer(obj.LastModified), false)
+		info := NewFileInfo(name, isS3DirObject(obj), util.GetIntFromPointer(obj.ContentLength), util.GetTimeFromPointer(obj.LastModified), false)
+		info.setETag(obj.ETag)
 		return info, nil
 	}
 	if !fs.IsNotExist(err) {
-		return result, err
+		return nil, err
 	}
 	// now check if this is a prefix (virtual directory)
 	hasContents, err := fs.hasContents(name)
@@ -212,12 +207,44 @@ func (fs *S3Fs) Stat(name string) (os.FileInfo, error) {
 }
 
 func (fs *S3Fs) getStatForDir(name string) (os.FileInfo, error) {
-	var result *FileInfo
 	obj, err := fs.headObject(name + "/")
 	if err != nil {
-		return result, err
+		return nil, err
 	}
 	return NewFileInfo(name, true, util.GetIntFromPointer(obj.ContentLength), util.GetTimeFromPointer(obj.LastModified), false), nil
+}
+
+// isS3DirObject reports a directory marker returned without the trailing slash.
+func isS3DirObject(obj *s3.HeadObjectOutput) bool {
+	return slices.Contains(s3DirMimeTypes, util.GetStringFromPointer(obj.ContentType))
+}
+
+func (fs *S3Fs) classifyPath(name string) (pathKind, error) {
+	if name == "" || name == "/" || name == "." || fs.config.KeyPrefix == name+"/" {
+		return pathDir, nil
+	}
+	if _, err := fs.headObject(name + "/"); err == nil {
+		return pathDir, nil
+	} else if !fs.IsNotExist(err) {
+		return pathMissing, err
+	}
+	if obj, err := fs.headObject(name); err == nil {
+		if isS3DirObject(obj) {
+			return pathDir, nil
+		}
+		return pathFile, nil
+	} else if !fs.IsNotExist(err) {
+		return pathMissing, err
+	}
+	// hasContents ignores the marker, checked above
+	hasContents, err := fs.hasContents(name)
+	if err != nil {
+		return pathMissing, err
+	}
+	if hasContents {
+		return pathDir, nil
+	}
+	return pathMissing, nil
 }
 
 // Lstat returns a FileInfo describing the named file
@@ -263,6 +290,7 @@ func (fs *S3Fs) Open(name string, offset int64) (File, PipeReader, func(), error
 	go func() {
 		defer cancelFn()
 
+<<<<<<< HEAD
 		//lint:ignore SA1019 the transfer manager provides the concurrency and part sizing this download needs
 		n, err := downloader.Download(ctx, w, &s3.GetObjectInput{
 			Bucket:               aws.String(fs.config.Bucket),
@@ -275,6 +303,12 @@ func (fs *S3Fs) Open(name string, offset int64) (File, PipeReader, func(), error
 		w.CloseWithError(err)
 		fsLog(fs, logger.LevelDebug, "download completed, path: %q size: %v, err: %+v", name, n, err)
 		metric.S3TransferCompleted(n, 1, err)
+=======
+		err := fs.handleDownload(ctx, name, offset, w, attrs)
+		w.CloseWithError(err)
+		fsLog(fs, logger.LevelDebug, "download completed, path: %q size: %d, err: %+v", name, w.GetWrittenBytes(), err)
+		metric.S3TransferCompleted(w.GetWrittenBytes(), 1, err)
+>>>>>>> refs/upstream-tags/v2.8.0
 	}()
 	return nil, p, cancelFn, nil
 }
@@ -282,8 +316,7 @@ func (fs *S3Fs) Open(name string, offset int64) (File, PipeReader, func(), error
 // Create creates or opens the named file for writing
 func (fs *S3Fs) Create(name string, flag, checks int) (File, PipeWriter, func(), error) {
 	if checks&CheckParentDir != 0 {
-		_, err := fs.Stat(path.Dir(name))
-		if err != nil {
+		if err := statParentDir(fs, name); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -297,6 +330,10 @@ func (fs *S3Fs) Create(name string, flag, checks int) (File, PipeWriter, func(),
 	} else {
 		p = NewPipeWriter(w)
 	}
+	var conditions s3WriteConditions
+	if flag != -1 && fs.supportsConditionalWrites() {
+		conditions = fs.getWriteConditions(name)
+	}
 	ctx, cancelFn := context.WithCancel(context.Background())
 
 	go func() {
@@ -308,7 +345,11 @@ func (fs *S3Fs) Create(name string, flag, checks int) (File, PipeWriter, func(),
 		} else {
 			contentType = mime.TypeByExtension(path.Ext(name))
 		}
+<<<<<<< HEAD
 		err := fs.handleUpload(ctx, r, name, contentType)
+=======
+		err := fs.handleUpload(ctx, r, name, contentType, conditions)
+>>>>>>> refs/upstream-tags/v2.8.0
 		r.CloseWithError(err)
 		p.Done(err)
 		fsLog(fs, logger.LevelDebug, "upload completed, path: %q, acl: %q, readed bytes: %d, err: %+v",
@@ -344,12 +385,25 @@ func (fs *S3Fs) Create(name string, flag, checks int) (File, PipeWriter, func(),
 
 // Rename renames (moves) source to target.
 func (fs *S3Fs) Rename(source, target string, checks int) (int, int64, error) {
+	return fs.renameChecked(source, target, checks, nil)
+}
+
+// CanCheckRenamedEntries implements the FsCheckedRenamer interface
+func (*S3Fs) CanCheckRenamedEntries() bool {
+	return true
+}
+
+// RenameChecked implements the FsCheckedRenamer interface
+func (fs *S3Fs) RenameChecked(source, target string, checks int, onEntry EntryCheckFn) (int, int64, error) {
+	return fs.renameChecked(source, target, checks, onEntry)
+}
+
+func (fs *S3Fs) renameChecked(source, target string, checks int, onEntry EntryCheckFn) (int, int64, error) {
 	if source == target {
 		return -1, -1, nil
 	}
 	if checks&CheckParentDir != 0 {
-		_, err := fs.Stat(path.Dir(target))
-		if err != nil {
+		if err := statParentDir(fs, target); err != nil {
 			return -1, -1, err
 		}
 	}
@@ -357,7 +411,7 @@ func (fs *S3Fs) Rename(source, target string, checks int) (int, int64, error) {
 	if err != nil {
 		return -1, -1, err
 	}
-	return fs.renameInternal(source, target, fi, 0, checks&CheckUpdateModTime != 0)
+	return fs.renameInternal(source, target, fi, onEntry, 0, checks&CheckUpdateModTime != 0)
 }
 
 // Remove removes the named file or (empty) directory.
@@ -387,16 +441,10 @@ func (fs *S3Fs) Remove(name string, isDir bool) error {
 
 // Mkdir creates a new directory with the specified name and default permissions
 func (fs *S3Fs) Mkdir(name string) error {
-	_, err := fs.Stat(name)
-	if !fs.IsNotExist(err) {
+	if exists, err := checkMkdirTarget(fs, name); exists {
 		return err
 	}
 	return fs.mkdirInternal(name)
-}
-
-// Symlink creates source as a symbolic link to target.
-func (*S3Fs) Symlink(_, _ string) error {
-	return ErrVfsUnsupported
 }
 
 // Readlink returns the destination of the named symbolic link
@@ -472,13 +520,12 @@ func (*S3Fs) IsNotExist(err error) bool {
 		return false
 	}
 
-	var re *awshttp.ResponseError
-	if errors.As(err, &re) {
+	if re, ok := errors.AsType[*awshttp.ResponseError](err); ok {
 		if re.Response != nil {
 			return re.Response.StatusCode == http.StatusNotFound
 		}
 	}
-	return false
+	return errors.Is(err, os.ErrNotExist)
 }
 
 // IsPermission returns a boolean indicating whether the error is known to
@@ -488,8 +535,7 @@ func (*S3Fs) IsPermission(err error) bool {
 		return false
 	}
 
-	var re *awshttp.ResponseError
-	if errors.As(err, &re) {
+	if re, ok := errors.AsType[*awshttp.ResponseError](err); ok {
 		if re.Response != nil {
 			return re.Response.StatusCode == http.StatusForbidden ||
 				re.Response.StatusCode == http.StatusUnauthorized
@@ -510,6 +556,8 @@ func (*S3Fs) IsNotSupported(err error) bool {
 func (fs *S3Fs) CheckRootPath(username string, uid int, gid int) bool {
 	// we need a local directory for temporary files
 	osFs := NewOsFs(fs.ConnectionID(), fs.localTempDir, "", nil)
+	defer osFs.Close()
+
 	return osFs.CheckRootPath(username, uid, gid)
 }
 
@@ -613,7 +661,7 @@ func (fs *S3Fs) Walk(root string, walkFn filepath.WalkFunc) error {
 			}
 			err := walkFn(util.GetStringFromPointer(fileObject.Key),
 				NewFileInfo(name, isDir, util.GetIntFromPointer(fileObject.Size),
-					util.GetTimeFromPointer(fileObject.LastModified), false), nil)
+					s3ListedModTime(fileObject.LastModified), false), nil)
 			if err != nil {
 				return err
 			}
@@ -650,16 +698,21 @@ func (fs *S3Fs) ResolvePath(virtualPath string) (string, error) {
 func (fs *S3Fs) CopyFile(source, target string, srcInfo os.FileInfo) (int, int64, error) {
 	numFiles := 1
 	sizeDiff := srcInfo.Size()
+	conditions := s3WriteConditions{ifNoneMatch: aws.String("*")}
 	attrs, err := fs.headObject(target)
 	if err == nil {
 		sizeDiff -= util.GetIntFromPointer(attrs.ContentLength)
 		numFiles = 0
+		conditions = s3WriteConditions{ifMatch: attrs.ETag}
 	} else {
 		if !fs.IsNotExist(err) {
 			return 0, 0, err
 		}
 	}
-	if err := fs.copyFileInternal(source, target, srcInfo); err != nil {
+	if !fs.supportsConditionalWrites() {
+		conditions = s3WriteConditions{}
+	}
+	if err := fs.copyFileInternal(source, target, srcInfo, conditions); err != nil {
 		return 0, 0, err
 	}
 	return numFiles, sizeDiff, nil
@@ -697,18 +750,22 @@ func (fs *S3Fs) setConfigDefaults() {
 	}
 }
 
-func (fs *S3Fs) copyFileInternal(source, target string, srcInfo os.FileInfo) error {
+func (fs *S3Fs) copyFileInternal(source, target string, srcInfo os.FileInfo, conditions s3WriteConditions) error {
 	contentType := mime.TypeByExtension(path.Ext(source))
 	copySource := pathEscape(fs.Join(fs.config.Bucket, source))
+	var srcETag *string
+	if fs.supportsConditionalWrites() {
+		srcETag = util.NilIfEmpty(getETag(srcInfo))
+	}
 
 	if srcInfo.Size() > s3CopyObjectThreshold {
 		fsLog(fs, logger.LevelDebug, "renaming file %q with size %d using multipart copy",
 			source, srcInfo.Size())
-		err := fs.doMultipartCopy(copySource, target, contentType, srcInfo.Size())
+		err := fs.doMultipartCopy(copySource, target, contentType, srcInfo.Size(), conditions, srcETag)
 		metric.S3CopyObjectCompleted(err)
 		return err
 	}
-	ctx, cancelFn := context.WithDeadline(context.Background(), time.Now().Add(fs.ctxTimeout))
+	ctx, cancelFn := context.WithDeadline(context.Background(), time.Now().Add(2*fs.ctxTimeout))
 	defer cancelFn()
 
 	copyObject := &s3.CopyObjectInput{
@@ -724,6 +781,9 @@ func (fs *S3Fs) copyFileInternal(source, target string, srcInfo os.FileInfo) err
 		SSECustomerKey:                 util.NilIfEmpty(fs.sseCustomerKey),
 		SSECustomerAlgorithm:           util.NilIfEmpty(fs.sseCustomerAlgo),
 		SSECustomerKeyMD5:              util.NilIfEmpty(fs.sseCustomerKeyMD5),
+		CopySourceIfMatch:              srcETag,
+		IfMatch:                        conditions.ifMatch,
+		IfNoneMatch:                    conditions.ifNoneMatch,
 	}
 
 	_, err := fs.svc.CopyObject(ctx, copyObject)
@@ -732,8 +792,8 @@ func (fs *S3Fs) copyFileInternal(source, target string, srcInfo os.FileInfo) err
 	return err
 }
 
-func (fs *S3Fs) renameInternal(source, target string, srcInfo os.FileInfo, recursion int,
-	updateModTime bool,
+func (fs *S3Fs) renameInternal(source, target string, srcInfo os.FileInfo,
+	onEntry EntryCheckFn, recursion int, updateModTime bool,
 ) (int, int64, error) {
 	var numFiles int
 	var filesSize int64
@@ -752,7 +812,7 @@ func (fs *S3Fs) renameInternal(source, target string, srcInfo os.FileInfo, recur
 			return numFiles, filesSize, err
 		}
 		if renameMode == 1 {
-			files, size, err := doRecursiveRename(fs, source, target, fs.renameInternal, recursion, updateModTime)
+			files, size, err := doRecursiveRename(fs, source, target, fs.renameInternal, onEntry, recursion, updateModTime)
 			numFiles += files
 			filesSize += size
 			if err != nil {
@@ -760,7 +820,11 @@ func (fs *S3Fs) renameInternal(source, target string, srcInfo os.FileInfo, recur
 			}
 		}
 	} else {
-		if err := fs.copyFileInternal(source, target, srcInfo); err != nil {
+		var conditions s3WriteConditions
+		if recursion == 0 && fs.supportsConditionalWrites() {
+			conditions = fs.getWriteConditions(target)
+		}
+		if err := fs.copyFileInternal(source, target, srcInfo, conditions); err != nil {
 			return numFiles, filesSize, err
 		}
 		numFiles++
@@ -769,6 +833,10 @@ func (fs *S3Fs) renameInternal(source, target string, srcInfo os.FileInfo, recur
 	err := fs.Remove(source, srcInfo.IsDir())
 	if fs.IsNotExist(err) {
 		err = nil
+	}
+	if err != nil && !srcInfo.IsDir() {
+		numFiles--
+		filesSize -= srcInfo.Size()
 	}
 	return numFiles, filesSize, err
 }
@@ -812,8 +880,6 @@ func (fs *S3Fs) hasContents(name string) (bool, error) {
 		}
 		return false, nil
 	}
-
-	metric.S3ListObjectsCompleted(nil)
 	return false, nil
 }
 
@@ -865,7 +931,9 @@ func (fs *S3Fs) uploadPart(ctx context.Context, name, uploadID string, partNumbe
 	return resp.ETag, nil
 }
 
-func (fs *S3Fs) completeMultipartUpload(ctx context.Context, name, uploadID string, completedParts []types.CompletedPart) error {
+func (fs *S3Fs) completeMultipartUpload(ctx context.Context, name, uploadID string, completedParts []types.CompletedPart,
+	conditions s3WriteConditions,
+) error {
 	ctx, cancelFn := context.WithDeadline(ctx, time.Now().Add(fs.ctxTimeout))
 	defer cancelFn()
 
@@ -876,6 +944,8 @@ func (fs *S3Fs) completeMultipartUpload(ctx context.Context, name, uploadID stri
 		MultipartUpload: &types.CompletedMultipartUpload{
 			Parts: completedParts,
 		},
+		IfMatch:     conditions.ifMatch,
+		IfNoneMatch: conditions.ifNoneMatch,
 	})
 	return err
 }
@@ -892,7 +962,9 @@ func (fs *S3Fs) abortMultipartUpload(name, uploadID string) error {
 	return err
 }
 
-func (fs *S3Fs) singlePartUpload(ctx context.Context, name, contentType string, data []byte) error {
+func (fs *S3Fs) singlePartUpload(ctx context.Context, name, contentType string, data []byte,
+	conditions s3WriteConditions,
+) error {
 	timeout := time.Duration(fs.config.UploadPartSize/(1024*1024)) * time.Minute
 	if fs.config.UploadPartMaxTime > 0 {
 		timeout = time.Duration(fs.config.UploadPartMaxTime) * time.Second
@@ -912,18 +984,22 @@ func (fs *S3Fs) singlePartUpload(ctx context.Context, name, contentType string, 
 		SSECustomerAlgorithm: util.NilIfEmpty(fs.sseCustomerAlgo),
 		SSECustomerKeyMD5:    util.NilIfEmpty(fs.sseCustomerKeyMD5),
 		StorageClass:         types.StorageClass(fs.config.StorageClass),
+		IfMatch:              conditions.ifMatch,
+		IfNoneMatch:          conditions.ifNoneMatch,
 	})
 	return err
 }
 
-func (fs *S3Fs) handleUpload(ctx context.Context, reader io.Reader, name, contentType string) error {
+func (fs *S3Fs) handleUpload(ctx context.Context, reader io.Reader, name, contentType string,
+	conditions s3WriteConditions,
+) error {
 	pool := newBufferAllocator(int(fs.config.UploadPartSize))
 	defer pool.free()
 
 	firstBuf := pool.getBuffer()
 	firstReadSize, err := readFill(reader, firstBuf)
 	if err == io.EOF {
-		return fs.singlePartUpload(ctx, name, contentType, firstBuf[:firstReadSize])
+		return fs.singlePartUpload(ctx, name, contentType, firstBuf[:firstReadSize], conditions)
 	}
 	if err != nil {
 		return err
@@ -1030,10 +1106,18 @@ func (fs *S3Fs) handleUpload(ctx context.Context, reader io.Reader, name, conten
 		return getPartNumber(completedParts[i].PartNumber) < getPartNumber(completedParts[j].PartNumber)
 	})
 
-	return fs.completeMultipartUpload(ctx, name, uploadID, completedParts)
+	err = fs.completeMultipartUpload(ctx, name, uploadID, completedParts, conditions)
+	if err != nil {
+		if errAbort := fs.abortMultipartUpload(name, uploadID); errAbort != nil {
+			fsLog(fs, logger.LevelError, "unable to abort multipart upload after complete failure, name %q, error: %v", name, errAbort)
+		}
+	}
+	return err
 }
 
-func (fs *S3Fs) doMultipartCopy(source, target, contentType string, fileSize int64) error {
+func (fs *S3Fs) doMultipartCopy(source, target, contentType string, fileSize int64, conditions s3WriteConditions,
+	srcETag *string,
+) error {
 	ctx, cancelFn := context.WithDeadline(context.Background(), time.Now().Add(fs.ctxTimeout))
 	defer cancelFn()
 
@@ -1106,6 +1190,7 @@ func (fs *S3Fs) doMultipartCopy(source, target, contentType string, fileSize int
 				PartNumber:                     &partNum,
 				UploadId:                       aws.String(uploadID),
 				CopySourceRange:                aws.String(fmt.Sprintf("bytes=%d-%d", partStart, partEnd-1)),
+				CopySourceIfMatch:              srcETag,
 				CopySourceSSECustomerKey:       util.NilIfEmpty(fs.sseCustomerKey),
 				CopySourceSSECustomerAlgorithm: util.NilIfEmpty(fs.sseCustomerAlgo),
 				CopySourceSSECustomerKeyMD5:    util.NilIfEmpty(fs.sseCustomerKeyMD5),
@@ -1113,6 +1198,9 @@ func (fs *S3Fs) doMultipartCopy(source, target, contentType string, fileSize int
 				SSECustomerAlgorithm:           util.NilIfEmpty(fs.sseCustomerAlgo),
 				SSECustomerKeyMD5:              util.NilIfEmpty(fs.sseCustomerKeyMD5),
 			})
+			if err == nil && partResp.CopyPartResult == nil {
+				err = errors.New("unable to get the copy part result")
+			}
 			if err != nil {
 				errOnce.Do(func() {
 					fsLog(fs, logger.LevelError, "unable to copy part number %d: %+v", partNum, err)
@@ -1163,11 +1251,49 @@ func (fs *S3Fs) doMultipartCopy(source, target, contentType string, fileSize int
 		MultipartUpload: &types.CompletedMultipartUpload{
 			Parts: completedParts,
 		},
+		IfMatch:     conditions.ifMatch,
+		IfNoneMatch: conditions.ifNoneMatch,
 	})
 	if err != nil {
+		if errAbort := fs.abortMultipartUpload(target, uploadID); errAbort != nil {
+			fsLog(fs, logger.LevelError, "unable to abort multipart copy after complete failure, target %q, error: %v", target, errAbort)
+		}
 		return fmt.Errorf("unable to complete multipart upload: %w", err)
 	}
 	return nil
+}
+
+// S3 compatible providers may ignore or mishandle the conditional headers
+func (fs *S3Fs) supportsConditionalWrites() bool {
+	return fs.conditionalWrites
+}
+
+func isAWSEndpoint(endpoint string) bool {
+	if endpoint == "" {
+		return true
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return false
+	}
+	return strings.HasSuffix(u.Hostname(), ".amazonaws.com")
+}
+
+func (fs *S3Fs) getWriteConditions(name string) s3WriteConditions {
+	obj, err := fs.headObject(name)
+	if err == nil {
+		return s3WriteConditions{ifMatch: obj.ETag}
+	}
+	if fs.IsNotExist(err) {
+		return s3WriteConditions{ifNoneMatch: aws.String("*")}
+	}
+	fsLog(fs, logger.LevelWarn, "unable to set precondition for %q, stat err: %v", name, err)
+	return s3WriteConditions{}
+}
+
+type s3WriteConditions struct {
+	ifMatch     *string
+	ifNoneMatch *string
 }
 
 func (fs *S3Fs) getPrefix(name string) string {
@@ -1194,6 +1320,10 @@ func (fs *S3Fs) headObject(name string) (*s3.HeadObjectOutput, error) {
 	})
 	metric.S3HeadObjectCompleted(err)
 	return obj, err
+}
+
+func s3ListedModTime(t *time.Time) time.Time {
+	return util.GetTimeFromPointer(t).Truncate(time.Second)
 }
 
 // GetMimeType returns the content type
@@ -1289,7 +1419,7 @@ func (l *s3DirLister) Next(limit int) ([]os.FileInfo, error) {
 	for _, p := range page.CommonPrefixes {
 		// prefixes have a trailing slash
 		name, _ := l.resolve(p.Prefix)
-		if name == "" {
+		if !addressesEntry(name) {
 			continue
 		}
 		if _, ok := l.prefixes[name]; ok {
@@ -1299,10 +1429,10 @@ func (l *s3DirLister) Next(limit int) ([]os.FileInfo, error) {
 		l.prefixes[name] = true
 	}
 	for _, fileObject := range page.Contents {
-		objectModTime := util.GetTimeFromPointer(fileObject.LastModified)
+		objectModTime := s3ListedModTime(fileObject.LastModified)
 		objectSize := util.GetIntFromPointer(fileObject.Size)
 		name, isDir := l.resolve(fileObject.Key)
-		if name == "" || name == "/" {
+		if !addressesEntry(name) {
 			continue
 		}
 		if isDir {
@@ -1312,7 +1442,9 @@ func (l *s3DirLister) Next(limit int) ([]os.FileInfo, error) {
 			l.prefixes[name] = true
 		}
 
-		l.cache = append(l.cache, NewFileInfo(name, (isDir && objectSize == 0), objectSize, objectModTime, false))
+		info := NewFileInfo(name, (isDir && objectSize == 0), objectSize, objectModTime, false)
+		info.setETag(fileObject.ETag)
+		l.cache = append(l.cache, info)
 	}
 	return l.returnFromCache(limit), nil
 }

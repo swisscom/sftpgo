@@ -49,19 +49,15 @@ func newHTTPDFile(baseTransfer *common.BaseTransfer, pipeWriter vfs.PipeWriter, 
 
 // Read reads the contents to downloads.
 func (f *httpdFile) Read(p []byte) (n int, err error) {
-	if f.AbortTransfer.Load() {
-		err := f.GetAbortError()
-		f.TransferError(err)
-		return 0, err
-	}
-
 	f.Connection.UpdateLastActivity()
 
 	n, err = f.reader.Read(p)
 	f.BytesSent.Add(int64(n))
 
-	if err == nil {
-		err = f.CheckRead()
+	if err == nil || err == io.EOF {
+		if errCheck := f.CheckRead(); errCheck != nil {
+			err = errCheck
+		}
 	}
 	if err != nil && err != io.EOF {
 		f.TransferError(err)
@@ -74,16 +70,10 @@ func (f *httpdFile) Read(p []byte) (n int, err error) {
 
 // Write writes the contents to upload
 func (f *httpdFile) Write(p []byte) (n int, err error) {
-	if f.AbortTransfer.Load() {
-		err := f.GetAbortError()
-		f.TransferError(err)
-		return 0, err
-	}
-
 	f.Connection.UpdateLastActivity()
 
 	n, err = f.writer.Write(p)
-	f.BytesReceived.Add(int64(n))
+	f.TrackWrite(f.BytesReceived.Add(int64(n))-int64(n), n)
 
 	if err == nil {
 		err = f.CheckWrite()
@@ -141,4 +131,10 @@ func (f *httpdFile) setFinished() error {
 	}
 	f.isFinished = true
 	return nil
+}
+
+func markTransferError(writer io.WriteCloser, err error) {
+	if te, ok := writer.(interface{ TransferError(err error) }); ok {
+		te.TransferError(err)
+	}
 }

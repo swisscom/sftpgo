@@ -93,7 +93,10 @@
         "reset_submit": "Passwort aktualisieren und anmelden",
         "confirm_code": "Bestätigungscode",
         "reset_pwd_forbidden": "Sie sind nicht berechtigt, Ihr Passwort zurückzusetzen",
+<<<<<<< HEAD
         "reset_pwd_send_email_err": "Bestätigungscode konnte nicht per E-Mail gesendet werden",
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
         "reset_pwd_err_generic": "Unerwarteter Fehler beim Zurücksetzen des Passworts",
         "reset_ok_login_error": "Das Passwort wurde erfolgreich zurückgesetzt, aber beim Anmelden trat ein unerwarteter Fehler auf",
         "ip_not_allowed": "Login ist von dieser IP-Adresse nicht erlaubt",
@@ -187,6 +190,9 @@
         "ip_forbidden": "Anmeldung von dieser IP-Adresse nicht erlaubt!",
         "email_invalid": "Die E-Mail-Adresse ist ungültig!",
         "err_password_complexity": "Das angegebene Passwort entspricht nicht den Passwort-Anforderungen!",
+        "err_password_hash": "Nur Administratoren mit allen Berechtigungen können einen Passwort-Hash festlegen",
+        "err_password_too_long": "Das Passwort darf nicht länger als 255 Zeichen sein",
+        "err_secret_too_long": "Das Verschlüsselungsgeheimnis darf nicht länger als 255 Zeichen sein",
         "no_oidc_feature": "Diese Funktion ist nicht verfügbar, wenn Sie mit OpenID angemeldet sind!",
         "connection_forbidden": "Sie sind nicht berechtigt, sich zu verbinden!",
         "no_permissions": "Sie sind nicht berechtigt, Änderungen durchzuführen!",
@@ -506,7 +512,6 @@
         "pub_key_invalid": "Ungültiger öffentlicher Schlüssel",
         "priv_key_invalid": "Ungültiger privater Schlüssel",
         "key_invalid_size": "Ungültiger öffentlicher RSA Schlüssel: Die Mindestlänge beträgt 2048",
-        "key_insecure": "Unsicheres Format des öffentlichen Schlüssels ist nicht erlaubt",
         "err_primary_group": "Nur eine Primärgruppe ist erlaubt",
         "err_duplicate_group": "Doppelte Gruppen erkannt",
         "no_permissions": "Verzeichnisberechtigungen sind obligatorisch",
@@ -517,6 +522,7 @@
         "folder_path_required": "Der Pfad zum Mounten des virtuellen Ordners ist erforderlich",
         "folder_duplicated": "Doppelte virtuelle Ordner erkannt",
         "folder_overlapped": "Überlappende virtuelle Ordner erkannt",
+        "folder_quota_mismatch": "Kontingentgrenzen gelten für den gesamten virtuellen Ordner, alle Einbindungen desselben Ordners müssen dieselben Werte verwenden",
         "folder_quota_size_invalid": "Das Kontingentgröße der virtuellen Ordner muss größer oder gleich -1 sein",
         "folder_quota_file_invalid": "Das Kontingent als Dateien virtueller Ordner muss größer oder gleich -1 sein",
         "folder_quota_invalid": "Quoten als Größe und als Anzahl der Dateien in virtuellen Ordnern müssen sowohl -1 als auch größer oder gleich 0 sein",
@@ -573,7 +579,9 @@
         "template_name_placeholder": "mit dem Namen des angegebenen virtuellen Ordners ersetzt",
         "template_help": "Die generierten virtuellen Ordner können gespeichert oder exportiert werden. Exportierte Ordner können aus dem Abschnitt „Wartung“ dieser oder einer anderen SFTPGo-Instanz importiert werden.",
         "name": "Name des virtuellen Ordners",
-        "template_no_folder": "Kein gültiger virtueller Ordner definiert, kann die angeforderte Aktion nicht abschließen"
+        "template_no_folder": "Kein gültiger virtueller Ordner definiert, kann die angeforderte Aktion nicht abschließen",
+        "subpath": "Unterpfad, z. B. /subdir",
+        "subpath_help": "Der Ordner wird mit diesem Unterpfad als Wurzel eingebunden"
     },
     "storage": {
         "title": "Dateisystem",
@@ -649,7 +657,7 @@
         "fs_error": "Fehler bei der Dateisystemkonfiguration",
         "bucket_required": "$t(storage.fs_error): Bucket ist erforderlich",
         "region_required": "$t(storage.fs_error): Region ist erforderlich",
-        "key_prefix_invalid": "$t(storage.fs_error): ungültiges Schlüsselpräfix, darf nicht mit \"/\" beginnen",
+        "key_prefix_invalid": "$t(storage.fs_error): ungültiges Schlüsselpräfix, es darf nicht auf das Storage-Stammverzeichnis verweisen",
         "ul_part_size_invalid": "$t(storage.fs_error): ungültige Upload-Teilgröße",
         "ul_concurrency_invalid": "$t(storage.fs_error): ungültige Upload-Parallelität",
         "dl_part_size_invalid": "$t(storage.fs_error): ungültige Downloadteilgröße",
@@ -673,7 +681,8 @@
         "token_invalid": "Ungültiges OpenID-Token",
         "role_admin_err": "Falsche OpenID-Rolle: Der angemeldete Benutzer ist kein Administrator",
         "role_user_err": "Falsche OpenID-Rolle: Der angemeldete Benutzer ist ein Administrator",
-        "get_user_err": "Fehler beim Abrufen des mit dem OpenID-Token verknüpften Benutzers"
+        "get_user_err": "Fehler beim Abrufen des mit dem OpenID-Token verknüpften Benutzers",
+        "email_not_verified": "Die E-Mail-Adresse ist vom Identitätsanbieter nicht verifiziert"
     },
     "oauth2": {
         "auth_verify_error": "OAuth2-Code kann nicht überprüft werden!",
@@ -1046,6 +1055,7 @@
             "error_string": "Fehlerdetails. Wird durch eine leere Zeichenfolge ersetzt, wenn keine Fehler auftreten",
             "virtual_path": "Für SFTPGo-Benutzer sichtbarer Pfad, beispielsweise \"/adir/afile.txt\"",
             "escaped_virtual_path": "Als HTTP-Abfragezeichenfolge codierter Pfad, beispielsweise \"%2Fadir%2Fafile.txt\".",
+            "virtual_path_base64": "Base64-kodierter Pfad, erhält Namen, die kein gültiges UTF-8 sind",
             "virtual_dir_path": "Übergeordnetes Verzeichnis für \"Virtueller Pfad\", z. B. wenn \"Virtueller Pfad\" \"/adir/afile.txt\" ist, ist \"Virtueller Verzeichnispfad\" \"/adir\"",
             "fs_path": "Vollständiger Dateisystempfad, zum Beispiel \"/user/homedir/adir/afile.txt\" oder \"C:/data/user/homedir/adir/afile.txt\" unter Windows",
             "ext": "Dateierweiterung, zum Beispiel \".txt\", wenn der Dateiname \"afile.txt\" lautet",
@@ -1053,6 +1063,7 @@
             "object_basename": "Dateiname ohne Erweiterung, zum Beispiel \"Datei\", wenn der Dateiname \"Datei.txt\" ist.",
             "object_type": "Objekttyp für Provider-Ereignisse: \"Benutzer\", \"Gruppe\", \"Administrator\" usw.",
             "virtual_target_path": "Virtueller Zielpfad für Umbenennungs- und Kopiervorgänge",
+            "virtual_target_path_base64": "Base64-kodierter virtueller Zielpfad",
             "virtual_target_dir_path": "Übergeordnetes Verzeichnis für \"Virtuellen Zielpfad\"",
             "target_name": "Zielobjektname für Umbenennungs- und Kopiervorgänge",
             "fs_target_path": "Vollständiger Zielpfad des Dateisystems für Umbenennungs- und Kopiervorgänge",

@@ -15,11 +15,16 @@
 package sftpd
 
 import (
+	"errors"
 	"io"
 	"net"
 	"os"
 	"path"
+<<<<<<< HEAD
 	"strings"
+=======
+	"sync"
+>>>>>>> refs/upstream-tags/v2.8.0
 	"time"
 
 	"github.com/pkg/sftp"
@@ -42,6 +47,31 @@ type Connection struct {
 	LocalAddr  net.Addr
 	channel    io.ReadWriteCloser
 	command    string
+}
+
+var errTooManyOpenDirs = errors.New("too many open directories")
+
+func (c *Connection) reserveOpenDir() (func(), error) {
+	ipAddr := c.GetRemoteIP()
+	if !common.Connections.TryAddOpenDir(ipAddr) {
+		c.Log(logger.LevelInfo, "open directory denied, IP %q holds the maximum of %d open directories",
+			ipAddr, common.Config.MaxPerHostConnections)
+		return nil, errTooManyOpenDirs
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() { common.Connections.RemoveOpenDir(ipAddr) })
+	}, nil
+}
+
+type openDirLister struct {
+	*common.DirListerAt
+	release func()
+}
+
+func (l *openDirLister) Close() error {
+	l.release()
+	return l.DirListerAt.Close()
 }
 
 // GetClientVersion returns the connected client's version
@@ -78,7 +108,7 @@ func (c *Connection) Fileread(request *sftp.Request) (io.ReaderAt, error) {
 	if !c.User.HasPerm(dataprovider.PermDownload, path.Dir(request.Filepath)) {
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
-	if err := common.Connections.IsNewTransferAllowed(c.User.Username); err != nil {
+	if err := common.Connections.IsNewTransferAllowed(c.BaseConnection); err != nil {
 		c.Log(logger.LevelInfo, "denying file read due to transfer count limits")
 		return nil, c.GetPermissionDeniedError()
 	}
@@ -130,7 +160,7 @@ func (c *Connection) handleFilewrite(request *sftp.Request) (sftp.WriterAtReader
 	c.UpdateLastActivity()
 	updateRequestPaths(request)
 
-	if err := common.Connections.IsNewTransferAllowed(c.User.Username); err != nil {
+	if err := common.Connections.IsNewTransferAllowed(c.BaseConnection); err != nil {
 		c.Log(logger.LevelInfo, "denying file write due to transfer count limits")
 		return nil, c.GetPermissionDeniedError()
 	}
@@ -208,10 +238,6 @@ func (c *Connection) Filecmd(request *sftp.Request) error {
 		if err != nil {
 			return err
 		}
-	case "Symlink":
-		if err := c.CreateSymlink(request.Filepath, request.Target); err != nil {
-			return err
-		}
 	case "Remove":
 		return c.handleSFTPRemove(request)
 	default:
@@ -229,8 +255,13 @@ func (c *Connection) Filelist(request *sftp.Request) (sftp.ListerAt, error) {
 
 	switch request.Method {
 	case "List":
+		release, err := c.reserveOpenDir()
+		if err != nil {
+			return nil, err
+		}
 		lister, err := c.ListDir(request.Filepath)
 		if err != nil {
+			release()
 			return nil, err
 		}
 		modTime := time.Unix(0, 0)
@@ -238,7 +269,7 @@ func (c *Connection) Filelist(request *sftp.Request) (sftp.ListerAt, error) {
 			lister.Prepend(vfs.NewFileInfo("..", true, 0, modTime, false))
 		}
 		lister.Prepend(vfs.NewFileInfo(".", true, 0, modTime, false))
-		return lister, nil
+		return &openDirLister{DirListerAt: lister, release: release}, nil
 	case "Stat":
 		if !c.User.HasPerm(dataprovider.PermListItems, path.Dir(request.Filepath)) {
 			return nil, sftp.ErrSSHFxPermissionDenied
@@ -437,7 +468,7 @@ func (c *Connection) handleSFTPUploadToNewFile(fs vfs.Fs, pflags sftp.FileOpenFl
 
 	baseTransfer := common.NewBaseTransfer(file, c.BaseConnection, cancelFn, resolvedPath, filePath, requestPath,
 		common.TransferUpload, 0, 0, maxWriteSize, 0, true, fs, transferQuota)
-	t := newTransfer(baseTransfer, w, nil, errForRead)
+	t := c.newUploadTransfer(baseTransfer, w, pflags, transferQuota, errForRead, resolvedPath, requestPath)
 
 	return t, nil
 }
@@ -452,6 +483,10 @@ func (c *Connection) handleSFTPUploadToExistingFile(fs vfs.Fs, pflags sftp.FileO
 	}
 
 	osFlags := getOSOpenFlags(pflags)
+	if osFlags&os.O_EXCL != 0 && (vfs.IsLocalOrCryptoFs(fs) || vfs.IsSFTPFs(fs)) {
+		c.Log(logger.LevelInfo, "exclusive open denied, the file %q exists", requestPath)
+		return nil, os.ErrExist
+	}
 	minWriteOffset := int64(0)
 	isTruncate := osFlags&os.O_TRUNC != 0
 	// for upload resumes OpenSSH sets the APPEND flag while WinSCP does not set it,
@@ -472,7 +507,7 @@ func (c *Connection) handleSFTPUploadToExistingFile(fs vfs.Fs, pflags sftp.FileO
 		return nil, c.GetPermissionDeniedError()
 	}
 
-	if common.Config.IsAtomicUploadEnabled() && fs.IsAtomicUploadSupported() {
+	if isResume && common.Config.IsAtomicUploadEnabled() && fs.IsAtomicUploadSupported() {
 		_, _, err = fs.Rename(resolvedPath, filePath, 0)
 		if err != nil {
 			c.Log(logger.LevelError, "error renaming existing file for atomic upload, source: %q, dest: %q, err: %+v",
@@ -481,7 +516,11 @@ func (c *Connection) handleSFTPUploadToExistingFile(fs vfs.Fs, pflags sftp.FileO
 		}
 	}
 
-	file, w, cancelFn, err := fs.Create(filePath, osFlags, c.GetCreateChecks(requestPath, false, isResume))
+	createFlags := osFlags
+	if !isResume && filePath != resolvedPath {
+		createFlags |= os.O_CREATE
+	}
+	file, w, cancelFn, err := fs.Create(filePath, createFlags, c.GetCreateChecks(requestPath, false, isResume))
 	if err != nil {
 		c.Log(logger.LevelError, "error opening existing file, os flags %v, pflags: %+v, source: %q, err: %+v",
 			osFlags, pflags, filePath, err)
@@ -499,22 +538,47 @@ func (c *Connection) handleSFTPUploadToExistingFile(fs vfs.Fs, pflags sftp.FileO
 			minWriteOffset = fileSize
 		}
 		initialSize = fileSize
-	} else {
+	} else if filePath == resolvedPath {
 		if isTruncate && vfs.HasTruncateSupport(fs) {
 			c.updateQuotaAfterTruncate(requestPath, fileSize)
 		} else {
 			initialSize = fileSize
 			truncatedSize = fileSize
 		}
+	} else {
+		truncatedSize = fileSize
 	}
 
 	vfs.SetPathPermissions(fs, filePath, c.User.GetUID(), c.User.GetGID())
 
 	baseTransfer := common.NewBaseTransfer(file, c.BaseConnection, cancelFn, resolvedPath, filePath, requestPath,
 		common.TransferUpload, minWriteOffset, initialSize, maxWriteSize, truncatedSize, false, fs, transferQuota)
-	t := newTransfer(baseTransfer, w, nil, errForRead)
+	if !isResume && filePath != resolvedPath {
+		baseTransfer.SetFreshTemp()
+	}
+	t := c.newUploadTransfer(baseTransfer, w, pflags, transferQuota, errForRead, resolvedPath, requestPath)
 
 	return t, nil
+}
+
+func (c *Connection) newUploadTransfer(baseTransfer *common.BaseTransfer, w vfs.PipeWriter, pflags sftp.FileOpenFlags,
+	transferQuota dataprovider.TransferQuota, errForRead error, resolvedPath, requestPath string,
+) *transfer {
+	if errForRead == nil && pflags.Read && !transferQuota.HasDownloadSpace() {
+		c.Log(logger.LevelInfo, "denying file read due to quota limits")
+		errForRead = common.ErrReadQuotaExceeded
+	}
+	t := newTransfer(baseTransfer, w, nil, errForRead)
+	if errForRead == nil && pflags.Read {
+		t.checkFirstRead = func() error {
+			if _, err := common.ExecutePreAction(c.BaseConnection, common.OperationPreDownload, resolvedPath, requestPath, 0, 0); err != nil {
+				c.Log(logger.LevelDebug, "download for file %q denied by pre action: %v", requestPath, err)
+				return os.ErrPermission
+			}
+			return nil
+		}
+	}
+	return t
 }
 
 // Disconnect disconnects the client by closing the channel
@@ -522,6 +586,9 @@ func (c *Connection) Disconnect() error {
 	if c.channel == nil {
 		c.Log(logger.LevelWarn, "cannot disconnect a nil channel")
 		return nil
+	}
+	if c.BaseConnection != nil {
+		_ = c.BaseConnection.SignalTransfersAbort()
 	}
 	return c.channel.Close()
 }
@@ -538,6 +605,8 @@ func (c *Connection) getStatVFSFromQuotaResult(fs vfs.Fs, name string, quotaResu
 	} else if err != vfs.ErrStorageSizeUnavailable {
 		return nil, err
 	}
+	quotaResult.UsedSize = max(quotaResult.UsedSize, 0)
+	quotaResult.UsedFiles = max(quotaResult.UsedFiles, 0)
 	// if we are unable to get quota size or quota files we add some arbitrary values
 	if quotaResult.QuotaSize == 0 {
 		quotaResult.QuotaSize = quotaResult.UsedSize + 8*1024*1024*1024*1024 // 8TB
@@ -547,13 +616,13 @@ func (c *Connection) getStatVFSFromQuotaResult(fs vfs.Fs, name string, quotaResu
 	}
 
 	bsize := uint64(4096)
-	for bsize > uint64(quotaResult.QuotaSize) {
+	for bsize > 1 && bsize > uint64(quotaResult.QuotaSize) {
 		bsize /= 4
 	}
 	blocks := uint64(quotaResult.QuotaSize) / bsize
-	bfree := uint64(quotaResult.QuotaSize-quotaResult.UsedSize) / bsize
+	bfree := uint64(max(quotaResult.QuotaSize-quotaResult.UsedSize, 0)) / bsize
 	files := uint64(quotaResult.QuotaFiles)
-	ffree := uint64(quotaResult.QuotaFiles - quotaResult.UsedFiles)
+	ffree := uint64(max(quotaResult.QuotaFiles-quotaResult.UsedFiles, 0))
 	if !quotaResult.HasSpace {
 		bfree = 0
 		ffree = 0
@@ -582,11 +651,11 @@ func (c *Connection) updateQuotaAfterTruncate(requestPath string, fileSize int64
 }
 
 func getOSOpenFlags(requestFlags sftp.FileOpenFlags) (flags int) {
-	var osFlags int
-	if requestFlags.Read && requestFlags.Write {
-		osFlags |= os.O_RDWR
-	} else if requestFlags.Write {
-		osFlags |= os.O_WRONLY
+	// pkg/sftp calls the write handlers only if at least one of the Write,
+	// Append, Creat and Trunc flags is set
+	osFlags := os.O_WRONLY
+	if requestFlags.Read {
+		osFlags = os.O_RDWR
 	}
 	// we ignore Append flag since pkg/sftp use WriteAt that cannot work with os.O_APPEND
 	/*if requestFlags.Append {
@@ -605,11 +674,15 @@ func getOSOpenFlags(requestFlags sftp.FileOpenFlags) (flags int) {
 }
 
 func updateRequestPaths(request *sftp.Request) {
+<<<<<<< HEAD
 	if request.Method == "Symlink" {
 		request.Filepath = path.Clean(strings.ReplaceAll(request.Filepath, "\\", "/"))
 	} else {
 		request.Filepath = util.CleanPath(request.Filepath)
 	}
+=======
+	request.Filepath = util.CleanPath(request.Filepath)
+>>>>>>> refs/upstream-tags/v2.8.0
 
 	if request.Target != "" {
 		request.Target = util.CleanPath(request.Target)

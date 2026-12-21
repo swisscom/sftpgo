@@ -33,9 +33,14 @@ import (
 	"github.com/drakkan/sftpgo/v2/internal/vfs"
 )
 
+const (
+	maxDirListEntries        = 100000
+	maxWildcardListEntries   = 3000
+	maxWildcardPatternLength = 255
+)
+
 var (
-	errNotImplemented   = errors.New("not implemented")
-	errCOMBNotSupported = errors.New("COMB is not supported for this filesystem")
+	errNotImplemented = errors.New("not implemented")
 )
 
 // Connection details for an FTP connection.
@@ -82,6 +87,9 @@ func (c *Connection) GetRemoteAddress() string {
 
 // Disconnect disconnects the client
 func (c *Connection) Disconnect() error {
+	if c.BaseConnection != nil {
+		_ = c.BaseConnection.SignalTransfersAbort()
+	}
 	return c.clientContext.Close()
 }
 
@@ -293,6 +301,7 @@ func (c *Connection) RemoveDir(name string) error {
 	return c.BaseConnection.RemoveDir(name)
 }
 
+<<<<<<< HEAD
 // Symlink implements ClientDriverExtensionSymlink
 func (c *Connection) Symlink(oldname, newname string) error {
 	c.UpdateLastActivity()
@@ -302,6 +311,8 @@ func (c *Connection) Symlink(oldname, newname string) error {
 	return c.CreateSymlink(oldname, newname)
 }
 
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 // ReadDir implements ClientDriverExtensionFilelist
 func (c *Connection) ReadDir(name string) ([]os.FileInfo, error) {
 	c.UpdateLastActivity()
@@ -320,20 +331,28 @@ func (c *Connection) ReadDir(name string) ([]os.FileInfo, error) {
 			return nil, err
 		}
 		patternLister := &patternDirLister{
+<<<<<<< HEAD
 			DirLister:      lister,
 			pattern:        baseName,
 			lastCommand:    c.clientContext.GetLastCommand(),
 			dirName:        name,
 			connectionPath: util.CleanPath(c.clientContext.Path()),
+=======
+			DirLister: lister,
+			pattern:   baseName,
+>>>>>>> refs/upstream-tags/v2.8.0
 		}
-		return consumeDirLister(patternLister)
+		if c.clientContext.GetLastCommand() != "NLST" {
+			patternLister.relativeBase = getPathRelativeTo(util.CleanPath(c.clientContext.Path()), name)
+		}
+		return c.consumeDirLister(patternLister, name, maxWildcardListEntries)
 	}
 
 	lister, err := c.ListDir(name)
 	if err != nil {
 		return nil, err
 	}
-	return consumeDirLister(lister)
+	return c.consumeDirLister(lister, name, maxDirListEntries)
 }
 
 // GetHandle implements ClientDriverExtentionFileTransfer
@@ -346,17 +365,13 @@ func (c *Connection) GetHandle(name string, flags int, offset int64) (ftpserver.
 		return nil, err
 	}
 
-	if c.GetCommand() == "COMB" && !vfs.IsLocalOsFs(fs) {
-		return nil, errCOMBNotSupported
-	}
-
-	if err := common.Connections.IsNewTransferAllowed(c.User.Username); err != nil {
+	if err := common.Connections.IsNewTransferAllowed(c.BaseConnection); err != nil {
 		c.Log(logger.LevelInfo, "denying transfer due to count limits")
 		return nil, c.GetPermissionDeniedError()
 	}
 
 	if flags&os.O_WRONLY != 0 {
-		return c.uploadFile(fs, p, name, flags)
+		return c.uploadFile(fs, p, name, flags, offset)
 	}
 	return c.downloadFile(fs, p, name, offset)
 }
@@ -395,7 +410,7 @@ func (c *Connection) downloadFile(fs vfs.Fs, fsPath, ftpPath string, offset int6
 	return t, nil
 }
 
-func (c *Connection) uploadFile(fs vfs.Fs, fsPath, ftpPath string, flags int) (ftpserver.FileTransfer, error) {
+func (c *Connection) uploadFile(fs vfs.Fs, fsPath, ftpPath string, flags int, offset int64) (ftpserver.FileTransfer, error) {
 	if ok, _ := c.User.IsFileAllowed(ftpPath); !ok {
 		c.Log(logger.LevelWarn, "writing file %q is not allowed", ftpPath)
 		return nil, ftpserver.ErrFileNameNotAllowed
@@ -410,6 +425,9 @@ func (c *Connection) uploadFile(fs vfs.Fs, fsPath, ftpPath string, flags int) (f
 	if (statErr == nil && stat.Mode()&os.ModeSymlink != 0) || fs.IsNotExist(statErr) {
 		if !c.User.HasPerm(dataprovider.PermUpload, path.Dir(ftpPath)) {
 			return nil, fmt.Errorf("%w, no upload permission", ftpserver.ErrFileNameNotAllowed)
+		}
+		if err := c.checkRestartOffset(ftpPath, offset, 0); err != nil {
+			return nil, err
 		}
 		return c.handleFTPUploadToNewFile(fs, flags, fsPath, filePath, ftpPath)
 	}
@@ -428,8 +446,19 @@ func (c *Connection) uploadFile(fs vfs.Fs, fsPath, ftpPath string, flags int) (f
 	if !c.User.HasPerm(dataprovider.PermOverwrite, path.Dir(ftpPath)) {
 		return nil, fmt.Errorf("%w, no overwrite permission", ftpserver.ErrFileNameNotAllowed)
 	}
+	if err := c.checkRestartOffset(ftpPath, offset, stat.Size()); err != nil {
+		return nil, err
+	}
 
 	return c.handleFTPUploadToExistingFile(fs, flags, fsPath, filePath, stat.Size(), ftpPath)
+}
+
+func (c *Connection) checkRestartOffset(ftpPath string, offset, size int64) error {
+	if offset < 0 || offset > size {
+		c.Log(logger.LevelInfo, "denying upload of %q, restart offset %d, file size %d", ftpPath, offset, size)
+		return c.GetOpUnsupportedError()
+	}
+	return nil
 }
 
 func (c *Connection) handleFTPUploadToNewFile(fs vfs.Fs, flags int, resolvedPath, filePath, requestPath string) (ftpserver.FileTransfer, error) {
@@ -471,7 +500,7 @@ func (c *Connection) handleFTPUploadToExistingFile(fs vfs.Fs, flags int, resolve
 	}
 	minWriteOffset := int64(0)
 	// ftpserverlib sets:
-	// - os.O_WRONLY | os.O_APPEND for APPE and COMB
+	// - os.O_WRONLY | os.O_APPEND for APPE
 	// - os.O_WRONLY | os.O_CREATE for REST.
 	// - os.O_WRONLY | os.O_CREATE | os.O_TRUNC if the command is not APPE and REST = 0
 	// so if we don't have O_TRUNC is a resume.
@@ -488,7 +517,7 @@ func (c *Connection) handleFTPUploadToExistingFile(fs vfs.Fs, flags int, resolve
 		return nil, ftpserver.ErrFileNameNotAllowed
 	}
 
-	if common.Config.IsAtomicUploadEnabled() && fs.IsAtomicUploadSupported() {
+	if isResume && common.Config.IsAtomicUploadEnabled() && fs.IsAtomicUploadSupported() {
 		_, _, err = fs.Rename(resolvedPath, filePath, 0)
 		if err != nil {
 			c.Log(logger.LevelError, "error renaming existing file for atomic upload, source: %q, dest: %q, err: %+v",
@@ -513,7 +542,7 @@ func (c *Connection) handleFTPUploadToExistingFile(fs vfs.Fs, flags int, resolve
 			// we need this since we don't allow resume with wrong offset, we should fix this in pkg/sftp
 			_, _ = file.Seek(initialSize, io.SeekStart) // for sftp seek simply set the offset
 		}
-	} else {
+	} else if filePath == resolvedPath {
 		if vfs.HasTruncateSupport(fs) {
 			vfolder, err := c.User.GetVirtualFolderForPath(path.Dir(requestPath))
 			if err == nil {
@@ -525,6 +554,8 @@ func (c *Connection) handleFTPUploadToExistingFile(fs vfs.Fs, flags int, resolve
 			initialSize = fileSize
 			truncatedSize = fileSize
 		}
+	} else {
+		truncatedSize = fileSize
 	}
 
 	vfs.SetPathPermissions(fs, filePath, c.User.GetUID(), c.User.GetGID())
@@ -532,12 +563,18 @@ func (c *Connection) handleFTPUploadToExistingFile(fs vfs.Fs, flags int, resolve
 	baseTransfer := common.NewBaseTransfer(file, c.BaseConnection, cancelFn, resolvedPath, filePath, requestPath,
 		common.TransferUpload, minWriteOffset, initialSize, maxWriteSize, truncatedSize, false, fs, transferQuota)
 	baseTransfer.SetFtpMode(c.getFTPMode())
+	if !isResume && filePath != resolvedPath {
+		baseTransfer.SetFreshTemp()
+	}
 	t := newTransfer(baseTransfer, w, nil, minWriteOffset)
 
 	return t, nil
 }
 
 func (c *Connection) isListDirWithWildcards(name string) bool {
+	if len(name) > maxWildcardPatternLength {
+		return false
+	}
 	if strings.ContainsAny(name, "*?[]^") {
 		lastCommand := c.clientContext.GetLastCommand()
 		return lastCommand == "LIST" || lastCommand == "NLST"
@@ -554,8 +591,8 @@ func getPathRelativeTo(base, target string) string {
 		if !strings.HasSuffix(base, "/") {
 			base += "/"
 		}
-		if strings.HasPrefix(target, base) {
-			sb.WriteString(strings.TrimPrefix(target, base))
+		if after, ok := strings.CutPrefix(target, base); ok {
+			sb.WriteString(after)
 			return sb.String()
 		}
 		if base == "/" || base == "./" {
@@ -566,12 +603,19 @@ func getPathRelativeTo(base, target string) string {
 	}
 }
 
+type patternFileInfo struct {
+	os.FileInfo
+	relativeBase string
+}
+
+func (fi *patternFileInfo) Name() string {
+	return path.Join(fi.relativeBase, fi.FileInfo.Name())
+}
+
 type patternDirLister struct {
 	vfs.DirLister
-	pattern        string
-	lastCommand    string
-	dirName        string
-	connectionPath string
+	pattern      string
+	relativeBase string
 }
 
 func (l *patternDirLister) Next(limit int) ([]os.FileInfo, error) {
@@ -581,18 +625,16 @@ func (l *patternDirLister) Next(limit int) ([]os.FileInfo, error) {
 			return files, err
 		}
 		validIdx := 0
-		var relativeBase string
-		if l.lastCommand != "NLST" {
-			relativeBase = getPathRelativeTo(l.connectionPath, l.dirName)
-		}
 		for _, fi := range files {
 			match, errMatch := path.Match(l.pattern, fi.Name())
 			if errMatch != nil {
 				return nil, errMatch
 			}
 			if match {
-				files[validIdx] = vfs.NewFileInfo(path.Join(relativeBase, fi.Name()), fi.IsDir(), fi.Size(),
-					fi.ModTime(), true)
+				files[validIdx] = &patternFileInfo{
+					FileInfo:     vfs.NewFileInfo(fi.Name(), fi.IsDir(), fi.Size(), fi.ModTime(), true),
+					relativeBase: l.relativeBase,
+				}
 				validIdx++
 			}
 		}
@@ -603,7 +645,7 @@ func (l *patternDirLister) Next(limit int) ([]os.FileInfo, error) {
 	}
 }
 
-func consumeDirLister(lister vfs.DirLister) ([]os.FileInfo, error) {
+func (c *Connection) consumeDirLister(lister vfs.DirLister, name string, maxEntries int) ([]os.FileInfo, error) {
 	defer lister.Close()
 
 	var results []os.FileInfo
@@ -611,12 +653,15 @@ func consumeDirLister(lister vfs.DirLister) ([]os.FileInfo, error) {
 	for {
 		files, err := lister.Next(vfs.ListerBatchSize)
 		finished := errors.Is(err, io.EOF)
+		if len(results)+len(files) > maxEntries {
+			c.Log(logger.LevelWarn, "unable to list directory %q: more than %d entries", name, maxEntries)
+			return nil, fmt.Errorf("too many directory entries, the maximum allowed is %d", maxEntries)
+		}
 		results = append(results, files...)
 		if err != nil && !finished {
 			return results, err
 		}
 		if finished {
-			lister.Close()
 			break
 		}
 	}

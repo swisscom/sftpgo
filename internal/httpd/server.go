@@ -149,11 +149,15 @@ func (s *httpdServer) verifyTLSConnection(state tls.ConnectionState) error {
 			return errors.New("TLS connection cannot be verified: unable to get verification chain")
 		}
 		for _, verifiedChain := range state.VerifiedChains {
+<<<<<<< HEAD
 			var caCrt *x509.Certificate
 			if len(verifiedChain) > 0 {
 				caCrt = verifiedChain[len(verifiedChain)-1]
 			}
 			if mgr.IsRevoked(clientCrt, caCrt) {
+=======
+			if mgr.IsChainRevoked(verifiedChain) {
+>>>>>>> refs/upstream-tags/v2.8.0
 				logger.Debug(logSender, "", "tls handshake error, client certificate %q has been revoked", clientCrtName)
 				return common.ErrCrtRevoked
 			}
@@ -230,7 +234,12 @@ func (s *httpdServer) handleWebClientChangePwdPost(w http.ResponseWriter, r *htt
 
 func (s *httpdServer) handleClientWebLogin(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBodySize)
-	if !dataprovider.HasAdmin() {
+	hasAdmin, err := dataprovider.HasAdmin()
+	if err != nil {
+		s.renderClientInternalServerErrorPage(w, r, err)
+		return
+	}
+	if !hasAdmin {
 		http.Redirect(w, r, webAdminSetupPath, http.StatusFound)
 		return
 	}
@@ -310,14 +319,26 @@ func (s *httpdServer) handleWebClientPasswordResetPost(w http.ResponseWriter, r 
 	}
 	newPassword := strings.TrimSpace(r.Form.Get("password"))
 	confirmPassword := strings.TrimSpace(r.Form.Get("confirm_password"))
-	_, user, err := handleResetPassword(r, strings.TrimSpace(r.Form.Get("code")),
+	_, resetUser, err := handleResetPassword(r, strings.TrimSpace(r.Form.Get("code")),
 		newPassword, confirmPassword, false)
 	if err != nil {
 		s.renderClientResetPwdPage(w, r, util.NewI18nError(err, util.I18nErrorChangePwdGeneric))
 		return
 	}
+	if err := common.Config.ExecutePostConnectHook(ipAddr, common.ProtocolHTTP); err != nil {
+		updateLoginMetrics(resetUser, dataprovider.LoginMethodPassword, ipAddr, err, r)
+		s.renderClientResetPwdPage(w, r, util.NewI18nError(err, util.I18nErrorLoginAfterReset))
+		return
+	}
+	user, err := dataprovider.CheckUserAndPass(resetUser.Username, newPassword, ipAddr, common.ProtocolHTTP)
+	if err != nil {
+		updateLoginMetrics(&user, dataprovider.LoginMethodPassword, ipAddr, err, r)
+		s.renderClientResetPwdPage(w, r,
+			util.NewI18nError(dataprovider.ErrInvalidCredentials, util.I18nErrorLoginAfterReset))
+		return
+	}
 	connectionID := fmt.Sprintf("%v_%v", getProtocolFromRequest(r), xid.New().String())
-	if err := checkHTTPClientUser(user, r, connectionID, true, false); err != nil {
+	if err := checkHTTPClientUser(&user, r, connectionID, true, false); err != nil {
 		s.renderClientResetPwdPage(w, r, util.NewI18nError(err, util.I18nErrorLoginAfterReset))
 		return
 	}
@@ -329,7 +350,7 @@ func (s *httpdServer) handleWebClientPasswordResetPost(w http.ResponseWriter, r 
 		s.renderClientResetPwdPage(w, r, util.NewI18nError(err, util.I18nErrorLoginAfterReset))
 		return
 	}
-	s.loginUser(w, r, user, connectionID, ipAddr, false, s.renderClientResetPwdPage)
+	s.loginUser(w, r, &user, connectionID, ipAddr, false, s.renderClientResetPwdPage)
 }
 
 func (s *httpdServer) handleWebClientTwoFactorRecoveryPost(w http.ResponseWriter, r *http.Request) {
@@ -364,7 +385,7 @@ func (s *httpdServer) handleWebClientTwoFactorRecoveryPost(w http.ResponseWriter
 			util.NewI18nError(dataprovider.ErrInvalidCredentials, util.I18nErrorInvalidCredentials))
 		return
 	}
-	if !userMerged.Filters.TOTPConfig.Enabled || !slices.Contains(userMerged.Filters.TOTPConfig.Protocols, common.ProtocolHTTP) {
+	if !isTOTPRequiredForHTTP(&userMerged) {
 		s.renderClientTwoFactorPage(w, r, util.NewI18nError(
 			util.NewValidationError("two factory authentication is not enabled"), util.I18n2FADisabled))
 		return
@@ -396,6 +417,16 @@ func (s *httpdServer) handleWebClientTwoFactorRecoveryPost(w http.ResponseWriter
 	_ = handleDefenderEventLoginFailed(ipAddr, dataprovider.ErrInvalidCredentials)
 	s.renderClientTwoFactorRecoveryPage(w, r,
 		util.NewI18nError(dataprovider.ErrInvalidCredentials, util.I18nErrorInvalidCredentials))
+}
+
+// isTOTPRequiredForHTTP returns true if the user has two-factor authentication
+// enabled and HTTP is included in the configured or in the required protocols
+func isTOTPRequiredForHTTP(user *dataprovider.User) bool {
+	if !user.Filters.TOTPConfig.Enabled {
+		return false
+	}
+	return slices.Contains(user.Filters.TOTPConfig.Protocols, common.ProtocolHTTP) ||
+		slices.Contains(user.Filters.TwoFactorAuthProtocols, common.ProtocolHTTP)
 }
 
 func (s *httpdServer) handleWebClientTwoFactorPost(w http.ResponseWriter, r *http.Request) {
@@ -432,7 +463,7 @@ func (s *httpdServer) handleWebClientTwoFactorPost(w http.ResponseWriter, r *htt
 		s.renderClientTwoFactorPage(w, r, util.NewI18nError(err, util.I18nErrorInvalidCredentials))
 		return
 	}
-	if !user.Filters.TOTPConfig.Enabled || !slices.Contains(user.Filters.TOTPConfig.Protocols, common.ProtocolHTTP) {
+	if !isTOTPRequiredForHTTP(&user) {
 		updateLoginMetrics(&user, dataprovider.LoginMethodPassword, ipAddr, common.ErrInternalFailure, r)
 		s.renderClientTwoFactorPage(w, r, util.NewI18nError(common.ErrInternalFailure, util.I18n2FADisabled))
 		return
@@ -620,7 +651,12 @@ func (s *httpdServer) renderAdminLoginPage(w http.ResponseWriter, r *http.Reques
 
 func (s *httpdServer) handleWebAdminLogin(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBodySize)
-	if !dataprovider.HasAdmin() {
+	hasAdmin, err := dataprovider.HasAdmin()
+	if err != nil {
+		s.renderInternalServerErrorPage(w, r, err)
+		return
+	}
+	if !hasAdmin {
 		http.Redirect(w, r, webAdminSetupPath, http.StatusFound)
 		return
 	}
@@ -683,14 +719,19 @@ func (s *httpdServer) handleWebAdminPasswordResetPost(w http.ResponseWriter, r *
 
 func (s *httpdServer) handleWebAdminSetupPost(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBodySize)
-	if dataprovider.HasAdmin() {
-		s.renderBadRequestPage(w, r, errors.New("an admin user already exists"))
-		return
-	}
 	ipAddr := util.GetIPFromRemoteAddress(r.RemoteAddr)
 	err := r.ParseForm()
 	if err != nil {
 		s.renderAdminSetupPage(w, r, "", util.NewI18nError(err, util.I18nErrorInvalidForm))
+		return
+	}
+	hasAdmin, err := dataprovider.HasAdmin()
+	if err != nil {
+		s.renderInternalServerErrorPage(w, r, err)
+		return
+	}
+	if hasAdmin {
+		s.renderBadRequestPage(w, r, errors.New("an admin user already exists"))
 		return
 	}
 	if err := verifyLoginCookieAndCSRFToken(r, s.csrfTokenAuth); err != nil {
@@ -726,10 +767,10 @@ func (s *httpdServer) handleWebAdminSetupPost(w http.ResponseWriter, r *http.Req
 	}
 	admin := dataprovider.Admin{
 		Username:    username,
-		Password:    password,
 		Status:      1,
 		Permissions: []string{dataprovider.PermAdminAny},
 	}
+	admin.SetPlainPassword(password)
 	err = dataprovider.AddAdmin(&admin, username, ipAddr, "")
 	if err != nil {
 		s.renderAdminSetupPage(w, r, username, util.NewI18nError(err, util.I18nError500Message))
@@ -742,9 +783,16 @@ func (s *httpdServer) loginUser(
 	w http.ResponseWriter, r *http.Request, user *dataprovider.User, connectionID, ipAddr string,
 	isSecondFactorAuth bool, errorFunc func(w http.ResponseWriter, r *http.Request, err *util.I18nError),
 ) {
+	if isSecondFactorAuth {
+		if err := checkHTTPClientUser(user, r, connectionID, true, false); err != nil {
+			updateLoginMetrics(user, dataprovider.LoginMethodPassword, ipAddr, err, r)
+			errorFunc(w, r, util.NewI18nError(err, util.I18nError403Message))
+			return
+		}
+	}
 	c := &jwt.Claims{
 		Username:                   user.Username,
-		Permissions:                user.Filters.WebClient,
+		Permissions:                user.EffectiveWebClientPermissions(),
 		Role:                       user.Role,
 		MustSetTwoFactorAuth:       user.MustSetSecondFactor(),
 		MustChangePassword:         user.MustChangePassword(),
@@ -753,8 +801,7 @@ func (s *httpdServer) loginUser(
 	c.Subject = user.GetSignature()
 
 	audience := tokenAudienceWebClient
-	if user.Filters.TOTPConfig.Enabled && slices.Contains(user.Filters.TOTPConfig.Protocols, common.ProtocolHTTP) &&
-		user.CanManageMFA() && !isSecondFactorAuth {
+	if isTOTPRequiredForHTTP(user) && len(mfa.GetAvailableTOTPConfigs()) > 0 && !isSecondFactorAuth {
 		audience = tokenAudienceWebClientPartial
 	}
 
@@ -765,7 +812,10 @@ func (s *httpdServer) loginUser(
 		errorFunc(w, r, util.NewI18nError(err, util.I18nError500Message))
 		return
 	}
+<<<<<<< HEAD
 	_ = invalidateToken(r) // best effort: invalidates the pre-login token
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	if audience == tokenAudienceWebClientPartial {
 		redirectPath := webClientTwoFactorPath
 		if target, ok := safeRedirectTarget(r.URL.Query().Get("next"), webClientFilesPath); ok {
@@ -788,6 +838,13 @@ func (s *httpdServer) loginAdmin(
 	isSecondFactorAuth bool, errorFunc func(w http.ResponseWriter, r *http.Request, err *util.I18nError),
 	ipAddr string,
 ) {
+	if isSecondFactorAuth {
+		if err := admin.CanLogin(ipAddr); err != nil {
+			_ = handleDefenderEventLoginFailed(ipAddr, err)
+			errorFunc(w, r, util.NewI18nError(dataprovider.ErrInvalidCredentials, util.I18nErrorInvalidCredentials))
+			return
+		}
+	}
 	c := &jwt.Claims{
 		Username:             admin.Username,
 		Permissions:          admin.Permissions,
@@ -813,7 +870,10 @@ func (s *httpdServer) loginAdmin(
 		errorFunc(w, r, util.NewI18nError(err, util.I18nError500Message))
 		return
 	}
+<<<<<<< HEAD
 	_ = invalidateToken(r) // best effort: invalidates the pre-login token
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	if audience == tokenAudienceWebAdminPartial {
 		http.Redirect(w, r, webAdminTwoFactorPath, http.StatusFound)
 		return
@@ -876,7 +936,7 @@ func (s *httpdServer) getUserToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if user.Filters.TOTPConfig.Enabled && slices.Contains(user.Filters.TOTPConfig.Protocols, common.ProtocolHTTP) {
+	if isTOTPRequiredForHTTP(&user) {
 		passcode := r.Header.Get(otpHeaderCode)
 		if passcode == "" {
 			logger.Debug(logSender, "", "TOTP enabled for user %q and not passcode provided, authentication refused", user.Username)
@@ -919,7 +979,7 @@ func (s *httpdServer) getUserToken(w http.ResponseWriter, r *http.Request) {
 func (s *httpdServer) generateAndSendUserToken(w http.ResponseWriter, r *http.Request, ipAddr string, user dataprovider.User) {
 	c := &jwt.Claims{
 		Username:                   user.Username,
-		Permissions:                user.Filters.WebClient,
+		Permissions:                user.EffectiveWebClientPermissions(),
 		Role:                       user.Role,
 		MustSetTwoFactorAuth:       user.MustSetSecondFactor(),
 		MustChangePassword:         user.MustChangePassword(),
@@ -1048,7 +1108,7 @@ func (s *httpdServer) refreshClientToken(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	tokenClaims.Permissions = user.Filters.WebClient
+	tokenClaims.Permissions = user.EffectiveWebClientPermissions()
 	tokenClaims.Role = user.Role
 	logger.Debug(logSender, "", "cookie refreshed for user %q", user.Username)
 	_ = createAndSetCookie(w, r, tokenClaims, s.tokenAuth, tokenAudienceWebClient, util.GetIPFromRemoteAddress(r.RemoteAddr))
@@ -1096,6 +1156,15 @@ func (s *httpdServer) parseHeaders(next http.Handler) http.Handler {
 			time.Now().Add(60*time.Second),
 			time.Now().Add(60*time.Second),
 		)
+		if r.ProtoMajor == 1 {
+			defer func() {
+				responseControllerDeadlines(
+					http.NewResponseController(w),
+					time.Now().Add(60*time.Second),
+					time.Now().Add(60*time.Second),
+				)
+			}()
+		}
 		w.Header().Set("Server", version.GetServerVersion("/", false))
 		ipAddr := util.GetIPFromRemoteAddress(r.RemoteAddr)
 		var ip net.IP
@@ -1135,13 +1204,15 @@ func (s *httpdServer) checkConnection(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ipAddr := util.GetIPFromRemoteAddress(r.RemoteAddr)
 		common.Connections.AddClientConnection(ipAddr)
-		defer common.Connections.RemoveClientConnection(ipAddr)
 
 		if err := common.Connections.IsNewConnectionAllowed(ipAddr, common.ProtocolHTTP); err != nil {
+			common.Connections.RemoveClientConnection(ipAddr)
 			logger.Log(logger.LevelDebug, common.ProtocolHTTP, "", "connection not allowed from ip %q: %v", ipAddr, err)
 			s.sendForbiddenResponse(w, r, util.NewI18nError(err, util.I18nErrorConnectionForbidden))
 			return
 		}
+		defer common.Connections.RemoveClientConnection(ipAddr)
+
 		if common.IsBanned(ipAddr, common.ProtocolHTTP) {
 			s.sendForbiddenResponse(w, r, util.NewI18nError(
 				util.NewGenericError("your IP address is blocked"),
@@ -1219,7 +1290,8 @@ func (s *httpdServer) notFoundHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *httpdServer) redirectToWebPath(w http.ResponseWriter, r *http.Request, webPath string) {
-	if dataprovider.HasAdmin() {
+	// on a provider error the target page reports it
+	if hasAdmin, err := dataprovider.HasAdmin(); hasAdmin || err != nil {
 		http.Redirect(w, r, webPath, http.StatusFound)
 		return
 	}
@@ -1228,7 +1300,27 @@ func (s *httpdServer) redirectToWebPath(w http.ResponseWriter, r *http.Request, 
 	}
 }
 
-// The StripSlashes causes infinite redirects at the root path if used with http.FileServer.
+// stripSlashes is like middleware.StripSlashes but it removes the trailing slash
+// from the escaped path if chi routes on it, see getURLParam
+func stripSlashes(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rctx := chi.RouteContext(r.Context()); rctx != nil {
+			path := rctx.RoutePath
+			if path == "" {
+				path = r.URL.RawPath
+				if path == "" {
+					path = r.URL.Path
+				}
+			}
+			if len(path) > 1 && path[len(path)-1] == '/' {
+				rctx.RoutePath = path[:len(path)-1]
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// The stripSlashes causes infinite redirects at the root path if used with http.FileServer.
 // We also don't strip paths with more than one trailing slash, see #1434
 func (s *httpdServer) mustStripSlash(r *http.Request) bool {
 	urlPath := getURLPath(r)
@@ -1302,7 +1394,7 @@ func (s *httpdServer) initializeRouter() error {
 	}
 	s.router.Use(middleware.Maybe(s.checkConnection, s.mustCheckPath))
 	s.router.Use(middleware.GetHead)
-	s.router.Use(middleware.Maybe(middleware.StripSlashes, s.mustStripSlash))
+	s.router.Use(middleware.Maybe(stripSlashes, s.mustStripSlash))
 
 	s.router.NotFound(s.notFoundHandler)
 
@@ -1386,15 +1478,15 @@ func (s *httpdServer) setupRESTAPIRoutes() {
 			router.With(forbidAPIKeyAuthentication).Get(admin2FARecoveryCodesPath, getRecoveryCodes)
 			router.With(forbidAPIKeyAuthentication).Post(admin2FARecoveryCodesPath, generateRecoveryCodes)
 
-			router.With(forbidAPIKeyAuthentication, s.checkPerms(dataprovider.PermAdminAny)).
+			router.With(forbidAPIKeyAuthentication, s.checkAuthRequirements, s.checkPerms(dataprovider.PermAdminAny)).
 				Get(apiKeysPath, getAPIKeys)
-			router.With(forbidAPIKeyAuthentication, s.checkPerms(dataprovider.PermAdminAny)).
+			router.With(forbidAPIKeyAuthentication, s.checkAuthRequirements, s.checkPerms(dataprovider.PermAdminAny)).
 				Post(apiKeysPath, addAPIKey)
-			router.With(forbidAPIKeyAuthentication, s.checkPerms(dataprovider.PermAdminAny)).
+			router.With(forbidAPIKeyAuthentication, s.checkAuthRequirements, s.checkPerms(dataprovider.PermAdminAny)).
 				Get(apiKeysPath+"/{id}", getAPIKeyByID)
-			router.With(forbidAPIKeyAuthentication, s.checkPerms(dataprovider.PermAdminAny)).
+			router.With(forbidAPIKeyAuthentication, s.checkAuthRequirements, s.checkPerms(dataprovider.PermAdminAny)).
 				Put(apiKeysPath+"/{id}", updateAPIKey)
-			router.With(forbidAPIKeyAuthentication, s.checkPerms(dataprovider.PermAdminAny)).
+			router.With(forbidAPIKeyAuthentication, s.checkAuthRequirements, s.checkPerms(dataprovider.PermAdminAny)).
 				Delete(apiKeysPath+"/{id}", deleteAPIKey)
 
 			router.Group(func(router chi.Router) {
@@ -1415,12 +1507,12 @@ func (s *httpdServer) setupRESTAPIRoutes() {
 				router.With(s.checkPerms(dataprovider.PermAdminQuotaScans)).Post(quotasBasePath+"/folders/{name}/scan", startFolderQuotaScan)
 				router.With(s.checkPerms(dataprovider.PermAdminViewUsers)).Get(userPath, getUsers)
 				router.With(s.checkPerms(dataprovider.PermAdminAddUsers)).Post(userPath, addUser)
-				router.With(s.checkPerms(dataprovider.PermAdminViewUsers)).Get(userPath+"/{username}", getUserByUsername) //nolint:goconst
+				router.With(s.checkPerms(dataprovider.PermAdminViewUsers)).Get(userPath+"/{username}", getUserByUsername)
 				router.With(s.checkPerms(dataprovider.PermAdminChangeUsers)).Put(userPath+"/{username}", updateUser)
 				router.With(s.checkPerms(dataprovider.PermAdminDeleteUsers)).Delete(userPath+"/{username}", deleteUser)
-				router.With(s.checkPerms(dataprovider.PermAdminDisableMFA)).Put(userPath+"/{username}/2fa/disable", disableUser2FA) //nolint:goconst
+				router.With(s.checkPerms(dataprovider.PermAdminDisableMFA)).Put(userPath+"/{username}/2fa/disable", disableUser2FA)
 				router.With(s.checkPerms(dataprovider.PermAdminManageFolders)).Get(folderPath, getFolders)
-				router.With(s.checkPerms(dataprovider.PermAdminManageFolders)).Get(folderPath+"/{name}", getFolderByName) //nolint:goconst
+				router.With(s.checkPerms(dataprovider.PermAdminManageFolders)).Get(folderPath+"/{name}", getFolderByName)
 				router.With(s.checkPerms(dataprovider.PermAdminManageFolders)).Post(folderPath, addFolder)
 				router.With(s.checkPerms(dataprovider.PermAdminManageFolders)).Put(folderPath+"/{name}", updateFolder)
 				router.With(s.checkPerms(dataprovider.PermAdminManageFolders)).Delete(folderPath+"/{name}", deleteFolder)
@@ -1470,9 +1562,9 @@ func (s *httpdServer) setupRESTAPIRoutes() {
 				router.With(s.checkPerms(dataprovider.PermAdminAny)).Get(rolesPath+"/{name}", getRoleByName)
 				router.With(s.checkPerms(dataprovider.PermAdminAny)).Put(rolesPath+"/{name}", updateRole)
 				router.With(s.checkPerms(dataprovider.PermAdminAny)).Delete(rolesPath+"/{name}", deleteRole)
-				router.With(s.checkPerms(dataprovider.PermAdminAny), compressor.Handler).Get(ipListsPath+"/{type}", getIPListEntries) //nolint:goconst
+				router.With(s.checkPerms(dataprovider.PermAdminAny), compressor.Handler).Get(ipListsPath+"/{type}", getIPListEntries)
 				router.With(s.checkPerms(dataprovider.PermAdminAny)).Post(ipListsPath+"/{type}", addIPListEntry)
-				router.With(s.checkPerms(dataprovider.PermAdminAny)).Get(ipListsPath+"/{type}/{ipornet}", getIPListEntry) //nolint:goconst
+				router.With(s.checkPerms(dataprovider.PermAdminAny)).Get(ipListsPath+"/{type}/{ipornet}", getIPListEntry)
 				router.With(s.checkPerms(dataprovider.PermAdminAny)).Put(ipListsPath+"/{type}/{ipornet}", updateIPListEntry)
 				router.With(s.checkPerms(dataprovider.PermAdminAny)).Delete(ipListsPath+"/{type}/{ipornet}", deleteIPListEntry)
 			})
@@ -1579,7 +1671,7 @@ func (s *httpdServer) setupWebClientRoutes() {
 				renderPNGImage(w, r, dbBrandingConfig.getWebClientFavicon())
 			})
 		s.router.Get(webClientLoginPath, s.handleClientWebLogin)
-		if s.binding.OIDC.isEnabled() && !s.binding.isWebClientOIDCLoginDisabled() {
+		if s.isOIDCLoginEnabled(tokenAudienceWebClient) {
 			s.router.Get(webClientOIDCLoginPath, s.handleWebClientOIDCLogin)
 		}
 		if !s.binding.isWebClientLoginFormDisabled() {
@@ -1710,7 +1802,7 @@ func (s *httpdServer) setupWebAdminRoutes() {
 				renderPNGImage(w, r, dbBrandingConfig.getWebAdminFavicon())
 			})
 		s.router.Get(webAdminLoginPath, s.handleWebAdminLogin)
-		if s.binding.OIDC.hasRoles() && !s.binding.isWebAdminOIDCLoginDisabled() {
+		if s.isOIDCLoginEnabled(tokenAudienceWebAdmin) {
 			s.router.Get(webAdminOIDCLoginPath, s.handleWebAdminOIDCLogin)
 		}
 		s.router.Get(webOAuth2RedirectPath, s.handleOAuth2TokenRedirect)
@@ -1835,7 +1927,7 @@ func (s *httpdServer) setupWebAdminRoutes() {
 				router.With(s.checkPerms(dataprovider.PermAdminQuotaScans), s.verifyCSRFHeader).
 					Post(webQuotaScanPath+"/{username}", startUserQuotaScan)
 				router.With(s.checkPerms(dataprovider.PermAdminAny)).Get(webMaintenancePath, s.handleWebMaintenance)
-				router.With(s.checkPerms(dataprovider.PermAdminAny)).Get(webBackupPath, dumpData)
+				router.With(s.checkPerms(dataprovider.PermAdminAny)).Post(webBackupPath, s.handleWebBackup)
 				router.With(s.checkPerms(dataprovider.PermAdminAny)).Post(webRestorePath, s.handleWebRestore)
 				router.With(s.checkPerms(dataprovider.PermAdminAddUsers, dataprovider.PermAdminChangeUsers), s.refreshCookie).
 					Get(webTemplateUser, s.handleWebTemplateUserGet)

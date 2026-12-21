@@ -26,6 +26,7 @@ import (
 	"html/template"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -34,6 +35,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,6 +59,7 @@ import (
 	"github.com/drakkan/sftpgo/v2/internal/jwt"
 	"github.com/drakkan/sftpgo/v2/internal/kms"
 	"github.com/drakkan/sftpgo/v2/internal/plugin"
+	"github.com/drakkan/sftpgo/v2/internal/smtp"
 	"github.com/drakkan/sftpgo/v2/internal/util"
 	"github.com/drakkan/sftpgo/v2/internal/vfs"
 )
@@ -316,6 +320,155 @@ func (s *failingJoseSigner) Sign(payload []byte) (*jose.JSONWebSignature, error)
 
 func (s *failingJoseSigner) Options() jose.SignerOptions {
 	return jose.SignerOptions{}
+}
+
+func init() {
+	resetCodeSendWindow = 0
+}
+
+func TestResetCodeSendThrottle(t *testing.T) {
+	if resetCodesMgr == nil {
+		resetCodesMgr = newResetCodeManager(0)
+	}
+	if codeSendMarkersMgr == nil {
+		codeSendMarkersMgr = newCodeSendMarkerManager(0)
+	}
+	oldWindow := resetCodeSendWindow
+	resetCodeSendWindow = time.Minute
+	username := "Throttle_User"
+	defer func() {
+		resetCodeSendWindow = oldWindow
+		clearCodeSent(false, username)
+	}()
+
+	clearCodeSent(false, username)
+	require.False(t, hasRecentCodeSend(false, username))
+	require.NoError(t, markCodeSent(false, username))
+	// further sends within the window are throttled
+	require.True(t, hasRecentCodeSend(false, username))
+	require.ErrorIs(t, markCodeSent(false, username), dataprovider.ErrDuplicatedKey)
+	// markers live in their own store, they are not visible as reset codes
+	_, err := resetCodesMgr.Get(codeSendMarkerKey(false, username))
+	require.Error(t, err)
+	// the case variants of a username share the send window
+	require.True(t, hasRecentCodeSend(false, strings.ToLower(username)))
+	require.ErrorIs(t, markCodeSent(false, strings.ToLower(username)), dataprovider.ErrDuplicatedKey)
+	require.ErrorIs(t, markCodeSent(false, strings.ToUpper(username)), dataprovider.ErrDuplicatedKey)
+	// another account or an admin with the same name are not affected
+	require.False(t, hasRecentCodeSend(false, "another_user"))
+	require.False(t, hasRecentCodeSend(true, username))
+	require.NoError(t, markCodeSent(false, "another_user"))
+	clearCodeSent(false, "another_user")
+	require.NoError(t, markCodeSent(true, username))
+	clearCodeSent(true, username)
+	// clearing the marker (used on delivery failure and code consumption)
+	// allows a new send
+	clearCodeSent(false, username)
+	require.False(t, hasRecentCodeSend(false, username))
+	require.NoError(t, markCodeSent(false, username))
+	clearCodeSent(false, username)
+	// a disabled window never throttles and records nothing
+	resetCodeSendWindow = 0
+	require.NoError(t, markCodeSent(false, username))
+	require.NoError(t, markCodeSent(false, username))
+	require.False(t, hasRecentCodeSend(false, username))
+	resetCodeSendWindow = time.Minute
+	require.NoError(t, markCodeSent(false, username))
+}
+
+func TestCodeSendMarkerManagers(t *testing.T) {
+	managers := map[string]codeSendMarkerManager{
+		"memory": newCodeSendMarkerManager(0),
+	}
+	if isSharedProviderSupported() {
+		managers["database"] = newCodeSendMarkerManager(1)
+	}
+	for name, mgr := range managers {
+		t.Run(name, func(t *testing.T) {
+			key := codeSendMarkerKey(false, "marker_user_"+name)
+			mgr.Clear(key)
+			defer mgr.Clear(key)
+
+			require.False(t, mgr.Has(key))
+			require.NoError(t, mgr.Mark(key, time.Now().Add(time.Minute).UTC()))
+			require.True(t, mgr.Has(key))
+			require.ErrorIs(t, mgr.Mark(key, time.Now().Add(time.Minute).UTC()), dataprovider.ErrDuplicatedKey)
+			mgr.Clear(key)
+			require.False(t, mgr.Has(key))
+			// an expired marker does not throttle and is replaced
+			require.NoError(t, mgr.Mark(key, time.Now().Add(-time.Minute).UTC()))
+			require.False(t, mgr.Has(key))
+			require.NoError(t, mgr.Mark(key, time.Now().Add(time.Minute).UTC()))
+			require.ErrorIs(t, mgr.Mark(key, time.Now().Add(time.Minute).UTC()), dataprovider.ErrDuplicatedKey)
+			// Cleanup removes expired markers only
+			mgr.Cleanup()
+			require.True(t, mgr.Has(key))
+			require.ErrorIs(t, mgr.Mark(key, time.Now().Add(time.Minute).UTC()), dataprovider.ErrDuplicatedKey)
+			mgr.Clear(key)
+			require.NoError(t, mgr.Mark(key, time.Now().Add(-time.Minute).UTC()))
+			mgr.Cleanup()
+			require.NoError(t, mgr.Mark(key, time.Now().Add(time.Minute).UTC()))
+			mgr.Clear(key)
+			// concurrent marks for the same key: exactly one wins
+			const workers = 20
+			var wg sync.WaitGroup
+			var marked, duplicated atomic.Int32
+			start := make(chan struct{})
+			for range workers {
+				wg.Go(func() {
+					<-start
+					err := mgr.Mark(key, time.Now().Add(time.Minute).UTC())
+					if err == nil {
+						marked.Add(1)
+					} else if errors.Is(err, dataprovider.ErrDuplicatedKey) {
+						duplicated.Add(1)
+					}
+				})
+			}
+			close(start)
+			wg.Wait()
+			require.Equal(t, int32(1), marked.Load())
+			require.Equal(t, int32(workers-1), duplicated.Load())
+		})
+	}
+}
+
+func TestSendCodeEmailInBackgroundFailure(t *testing.T) {
+	if resetCodesMgr == nil {
+		resetCodesMgr = newResetCodeManager(0)
+	}
+	if codeSendMarkersMgr == nil {
+		codeSendMarkersMgr = newCodeSendMarkerManager(0)
+	}
+	smtpCfg := smtp.Config{
+		Host: "127.0.0.1",
+		Port: 3526,
+		From: "notification@example.com",
+	}
+	err := smtpCfg.Initialize(configDir, true)
+	require.NoError(t, err)
+	oldWindow := resetCodeSendWindow
+	resetCodeSendWindow = time.Minute
+	defer func() {
+		resetCodeSendWindow = oldWindow
+		smtpCfg = smtp.Config{}
+		require.NoError(t, smtpCfg.Initialize(configDir, true))
+	}()
+
+	c := newResetCode("background_user", false)
+	require.True(t, sendCodeEmailInBackground(c, "", []string{"user@example.com"}, "subject", "body"))
+	// the failed delivery removes the code and allows a new send right away
+	assert.Eventually(t, func() bool {
+		_, err := resetCodesMgr.Get(c.Code)
+		return err != nil && !hasRecentCodeSend(c.IsAdmin, c.Username)
+	}, 5*time.Second, 50*time.Millisecond)
+	// within the send window a new email is suppressed and no code is stored
+	require.NoError(t, markCodeSent(c.IsAdmin, c.Username))
+	defer clearCodeSent(c.IsAdmin, c.Username)
+	c1 := newResetCode(c.Username, c.IsAdmin)
+	require.False(t, sendCodeEmailInBackground(c1, "", []string{"user@example.com"}, "subject", "body"))
+	_, err = resetCodesMgr.Get(c1.Code)
+	require.Error(t, err)
 }
 
 func TestShouldBind(t *testing.T) {
@@ -1087,7 +1240,7 @@ func TestTokenSignatureValidation(t *testing.T) {
 	rr = httptest.NewRecorder()
 	testServer.Config.Handler.ServeHTTP(rr, req)
 	assert.Equal(t, http.StatusOK, rr.Code)
-	loginCookie := strings.Split(rr.Header().Get("Set-Cookie"), ";")[0]
+	loginCookie, _, _ := strings.Cut(rr.Header().Get("Set-Cookie"), ";")
 	assert.NotEmpty(t, loginCookie)
 	csrfToken, err := getCSRFTokenFromBody(rr.Body)
 	assert.NoError(t, err)
@@ -1104,7 +1257,7 @@ func TestTokenSignatureValidation(t *testing.T) {
 	rr = httptest.NewRecorder()
 	testServer.Config.Handler.ServeHTTP(rr, req)
 	assert.Equal(t, http.StatusFound, rr.Code)
-	userCookie := strings.Split(rr.Header().Get("Set-Cookie"), ";")[0]
+	userCookie, _, _ := strings.Cut(rr.Header().Get("Set-Cookie"), ";")
 	assert.NotEmpty(t, userCookie)
 	// Test a WebClient page and a JSON API
 	rr = httptest.NewRecorder()
@@ -1253,7 +1406,7 @@ func TestOAuth2Redirect(t *testing.T) {
 	ip := "127.1.1.4"
 	tokenString := createOAuth2Token(server.csrfTokenAuth, xid.New().String(), ip)
 	rr = httptest.NewRecorder()
-	req, err = http.NewRequest(http.MethodGet, webOAuth2RedirectPath+"?state="+tokenString, nil) //nolint:goconst
+	req, err = http.NewRequest(http.MethodGet, webOAuth2RedirectPath+"?state="+tokenString, nil)
 	assert.NoError(t, err)
 	req.RemoteAddr = ip
 	server.handleOAuth2TokenRedirect(rr, req)
@@ -2153,15 +2306,88 @@ func TestCookieExpiration(t *testing.T) {
 }
 
 func TestGetURLParam(t *testing.T) {
-	req, _ := http.NewRequest(http.MethodGet, adminPwdPath, nil)
-	rctx := chi.NewRouteContext()
-	rctx.URLParams.Add("val", "testuser%C3%A0")
-	rctx.URLParams.Add("inval", "testuser%C3%AO%GG")
-	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
-	escaped := getURLParam(req, "val")
-	assert.Equal(t, "testuserà", escaped)
-	escaped = getURLParam(req, "inval")
-	assert.Equal(t, "testuser%C3%AO%GG", escaped)
+	// RawPath is set
+	t.Run("With RawPath set", func(t *testing.T) {
+		req, _ := http.NewRequest(http.MethodGet, "/dummy", nil)
+		// Set RawPath to check "if r.URL.RawPath != """
+		req.URL.RawPath = "/dummy"
+
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("val", "testuser%C3%A0")
+		rctx.URLParams.Add("inval", "testuser%C3%AO%GG")
+
+		req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+
+		val := getURLParam(req, "val")
+		assert.Equal(t, "testuserà", val)
+		// Fallback
+		inval := getURLParam(req, "inval")
+		assert.Equal(t, "testuser%C3%AO%GG", inval)
+	})
+
+	// RawPath is unset.
+	t.Run("With RawPath empty", func(t *testing.T) {
+		req, _ := http.NewRequest(http.MethodGet, "/dummy", nil)
+		req.URL.RawPath = ""
+
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("val", "testuserà")
+
+		req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+
+		val := getURLParam(req, "val")
+		assert.Equal(t, "testuserà", val)
+	})
+}
+
+func TestStripSlashesRouting(t *testing.T) {
+	router := chi.NewRouter()
+	router.Use(middleware.GetHead)
+	router.Use(stripSlashes)
+	handler := func(key string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Param", url.QueryEscape(getURLParam(r, key)))
+		}
+	}
+	router.Get("/users/{username}", handler("username"))
+	router.Get("/shares/{id}/files/*", handler("*"))
+	router.Route("/sub", func(r chi.Router) {
+		r.Get("/items/{id}", handler("id"))
+	})
+
+	for _, tc := range []struct {
+		path     string
+		expected string
+	}{
+		{"/users/alice", "alice"},
+		{"/users/alice/", "alice"},
+		{"/users/alic%2565", "alic%65"},
+		{"/users/alic%2565/", "alic%65"},
+		{"/users/%61lic%2565", "alic%65"},
+		{"/users/%61lic%2565/", "alic%65"},
+		{"/users/%25%34%31/", "%41"},
+		{"/users/a%2Fb", "a/b"},
+		{"/users/a%2Fb/", "a/b"},
+		{"/users/a%2F", "a/"},
+		{"/users/a%3Ab/", "a:b"},
+		{"/users/a%20b%C3%A0/", "a bà"},
+		{"/users/a+b/", "a+b"},
+		{"/shares/abc/files/dir/alic%2565", "dir/alic%65"},
+		{"/shares/abc/files/%64ir/alic%2565/", "dir/alic%65"},
+		{"/sub/items/alic%2565/", "alic%65"},
+		{"/sub/items/%61lic%2565/", "alic%65"},
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			req, err := http.NewRequest(method, tc.path, nil)
+			require.NoError(t, err)
+			rr := httptest.NewRecorder()
+			router.ServeHTTP(rr, req)
+			assert.Equal(t, http.StatusOK, rr.Code, "%s %s", method, tc.path)
+			val, err := url.QueryUnescape(rr.Header().Get("X-Param"))
+			assert.NoError(t, err)
+			assert.Equal(t, tc.expected, val, "%s %s", method, tc.path)
+		}
+	}
 }
 
 func TestChangePwdValidationErrors(t *testing.T) {
@@ -2311,25 +2537,29 @@ func TestGetFolderFromTemplate(t *testing.T) {
 		Description: "Folder %name% desc",
 	}
 	folderName := "folderTemplate"
-	folderTemplate := getFolderFromTemplate(folder, folderName)
+	folderTemplate, err := getFolderFromTemplate(folder, folderName)
+	require.NoError(t, err)
 	require.Equal(t, folderName, folderTemplate.Name)
 	require.Equal(t, fmt.Sprintf("Folder%v", folderName), folderTemplate.MappedPath)
 	require.Equal(t, fmt.Sprintf("Folder %v desc", folderName), folderTemplate.Description)
 
 	folder.FsConfig.Provider = sdk.CryptedFilesystemProvider
 	folder.FsConfig.CryptConfig.Passphrase = kms.NewPlainSecret("%name%")
-	folderTemplate = getFolderFromTemplate(folder, folderName)
+	folderTemplate, err = getFolderFromTemplate(folder, folderName)
+	require.NoError(t, err)
 	require.Equal(t, folderName, folderTemplate.FsConfig.CryptConfig.Passphrase.GetPayload())
 
 	folder.FsConfig.Provider = sdk.GCSFilesystemProvider
 	folder.FsConfig.GCSConfig.KeyPrefix = "prefix%name%/"
-	folderTemplate = getFolderFromTemplate(folder, folderName)
+	folderTemplate, err = getFolderFromTemplate(folder, folderName)
+	require.NoError(t, err)
 	require.Equal(t, fmt.Sprintf("prefix%v/", folderName), folderTemplate.FsConfig.GCSConfig.KeyPrefix)
 
 	folder.FsConfig.Provider = sdk.AzureBlobFilesystemProvider
 	folder.FsConfig.AzBlobConfig.KeyPrefix = "a%name%"
 	folder.FsConfig.AzBlobConfig.AccountKey = kms.NewPlainSecret("pwd%name%")
-	folderTemplate = getFolderFromTemplate(folder, folderName)
+	folderTemplate, err = getFolderFromTemplate(folder, folderName)
+	require.NoError(t, err)
 	require.Equal(t, "a"+folderName, folderTemplate.FsConfig.AzBlobConfig.KeyPrefix)
 	require.Equal(t, "pwd"+folderName, folderTemplate.FsConfig.AzBlobConfig.AccountKey.GetPayload())
 
@@ -2337,10 +2567,14 @@ func TestGetFolderFromTemplate(t *testing.T) {
 	folder.FsConfig.SFTPConfig.Prefix = "%name%"
 	folder.FsConfig.SFTPConfig.Username = "sftp_%name%"
 	folder.FsConfig.SFTPConfig.Password = kms.NewPlainSecret("sftp%name%")
-	folderTemplate = getFolderFromTemplate(folder, folderName)
+	folderTemplate, err = getFolderFromTemplate(folder, folderName)
+	require.NoError(t, err)
 	require.Equal(t, folderName, folderTemplate.FsConfig.SFTPConfig.Prefix)
 	require.Equal(t, "sftp_"+folderName, folderTemplate.FsConfig.SFTPConfig.Username)
 	require.Equal(t, "sftp"+folderName, folderTemplate.FsConfig.SFTPConfig.Password.GetPayload())
+	// the name is checked before replacing the placeholders
+	_, err = getFolderFromTemplate(folder, strings.Repeat("a", util.MaxNameLength+1))
+	require.Error(t, err)
 }
 
 func TestGetUserFromTemplate(t *testing.T) {
@@ -2362,24 +2596,35 @@ func TestGetUserFromTemplate(t *testing.T) {
 		Password: password,
 	}
 
-	userTemplate := getUserFromTemplate(user, templateFields)
+	userTemplate, err := getUserFromTemplate(user, templateFields)
+	require.NoError(t, err)
 	require.Len(t, userTemplate.VirtualFolders, 1)
 	require.Equal(t, "Folder"+username, userTemplate.VirtualFolders[0].Name)
+	// the password is not expanded in the fields stored in plain text
+	user.Description = "desc %username% %password%"
+	user.AdditionalInfo = "info %username% %password%"
+	userTemplate, err = getUserFromTemplate(user, templateFields)
+	require.NoError(t, err)
+	require.Equal(t, "desc "+username+" %password%", userTemplate.Description)
+	require.Equal(t, "info "+username+" %password%", userTemplate.AdditionalInfo)
 
 	user.FsConfig.Provider = sdk.CryptedFilesystemProvider
 	user.FsConfig.CryptConfig.Passphrase = kms.NewPlainSecret("%password%")
-	userTemplate = getUserFromTemplate(user, templateFields)
+	userTemplate, err = getUserFromTemplate(user, templateFields)
+	require.NoError(t, err)
 	require.Equal(t, password, userTemplate.FsConfig.CryptConfig.Passphrase.GetPayload())
 
 	user.FsConfig.Provider = sdk.GCSFilesystemProvider
 	user.FsConfig.GCSConfig.KeyPrefix = "%username%%password%"
-	userTemplate = getUserFromTemplate(user, templateFields)
+	userTemplate, err = getUserFromTemplate(user, templateFields)
+	require.NoError(t, err)
 	require.Equal(t, username+password, userTemplate.FsConfig.GCSConfig.KeyPrefix)
 
 	user.FsConfig.Provider = sdk.AzureBlobFilesystemProvider
 	user.FsConfig.AzBlobConfig.KeyPrefix = "a%username%"
 	user.FsConfig.AzBlobConfig.AccountKey = kms.NewPlainSecret("pwd%password%%username%")
-	userTemplate = getUserFromTemplate(user, templateFields)
+	userTemplate, err = getUserFromTemplate(user, templateFields)
+	require.NoError(t, err)
 	require.Equal(t, "a"+username, userTemplate.FsConfig.AzBlobConfig.KeyPrefix)
 	require.Equal(t, "pwd"+password+username, userTemplate.FsConfig.AzBlobConfig.AccountKey.GetPayload())
 
@@ -2387,10 +2632,27 @@ func TestGetUserFromTemplate(t *testing.T) {
 	user.FsConfig.SFTPConfig.Prefix = "%username%"
 	user.FsConfig.SFTPConfig.Username = "sftp_%username%"
 	user.FsConfig.SFTPConfig.Password = kms.NewPlainSecret("sftp%password%")
-	userTemplate = getUserFromTemplate(user, templateFields)
+	userTemplate, err = getUserFromTemplate(user, templateFields)
+	require.NoError(t, err)
 	require.Equal(t, username, userTemplate.FsConfig.SFTPConfig.Prefix)
 	require.Equal(t, "sftp_"+username, userTemplate.FsConfig.SFTPConfig.Username)
 	require.Equal(t, "sftp"+password, userTemplate.FsConfig.SFTPConfig.Password.GetPayload())
+	// the username and the expanded password are checked before replacing them in the other fields
+	_, err = getUserFromTemplate(user, userTemplateFields{
+		Username: strings.Repeat("u", util.MaxNameLength+1),
+		Password: password,
+	})
+	require.Error(t, err)
+	_, err = getUserFromTemplate(user, userTemplateFields{
+		Username: strings.Repeat("u", util.MaxNameLength),
+		Password: "%username%%username%",
+	})
+	require.Error(t, err)
+	_, err = getUserFromTemplate(user, userTemplateFields{
+		Username: username,
+		Password: "%username%%username%",
+	})
+	require.NoError(t, err)
 }
 
 func TestJWTTokenCleanup(t *testing.T) {
@@ -2450,6 +2712,38 @@ func TestInvalidateTokenErrors(t *testing.T) {
 	assert.True(t, isTokenInvalidated(req))
 }
 
+<<<<<<< HEAD
+=======
+func TestTokenInvalidationExpiry(t *testing.T) {
+	for _, audience := range []tokenAudience{tokenAudienceAPI, tokenAudienceAPIUser, tokenAudienceWebShare,
+		tokenAudienceWebAdminPartial, tokenAudienceWebClientPartial} {
+		claims := jwt.NewClaims(audience, "", getTokenDuration(audience))
+		assert.Equal(t, claims.Expiry.Time().Add(1*time.Minute).UTC(), getTokenInvalidationExpiry(claims), audience)
+	}
+	for _, audience := range []tokenAudience{tokenAudienceWebAdmin, tokenAudienceWebClient} {
+		claims := jwt.NewClaims(audience, "", 2*time.Minute)
+		assert.WithinDuration(t, time.Now().Add(cookieTokenDuration+time.Minute), getTokenInvalidationExpiry(claims),
+			5*time.Second, audience)
+		claims.SetExpiry(time.Now().Add(2 * cookieTokenDuration))
+		assert.Equal(t, claims.Expiry.Time().Add(1*time.Minute).UTC(), getTokenInvalidationExpiry(claims), audience)
+	}
+	// the invalidation of an expiring cookie is kept after the cleanup, a renewed
+	// copy with the same ID can still be valid
+	for _, audience := range []tokenAudience{tokenAudienceWebAdmin, tokenAudienceWebClient, tokenAudienceAPI} {
+		claims := jwt.NewClaims(audience, "", getTokenDuration(audience))
+		claims.ID = xid.New().String()
+		claims.SetExpiry(time.Now().Add(-2 * time.Minute))
+		req, err := http.NewRequest(http.MethodGet, versionPath, nil)
+		require.NoError(t, err)
+		req = req.WithContext(jwt.NewContext(req.Context(), claims, nil))
+		require.NoError(t, invalidateToken(req))
+		assert.True(t, isTokenInvalidated(req), audience)
+		invalidatedJWTTokens.Cleanup()
+		assert.Equal(t, audience != tokenAudienceAPI, isTokenInvalidated(req), audience)
+	}
+}
+
+>>>>>>> refs/upstream-tags/v2.8.0
 func TestDbTokenManager(t *testing.T) {
 	if !isSharedProviderSupported() {
 		t.Skip("this test it is not available with this provider")
@@ -2575,6 +2869,38 @@ func TestShareTokenSignatureValidation(t *testing.T) {
 	tokenValidationMode = tokenValidationModeDefault
 	err = server.checkWebClientShareCredentials(httptest.NewRecorder(), buildReq(), &updated)
 	require.NoError(t, err)
+<<<<<<< HEAD
+=======
+}
+
+func TestNodeTokenSignatureValidation(t *testing.T) {
+	oldMode := tokenValidationMode
+	defer func() { tokenValidationMode = oldMode }()
+
+	ipAddr := "127.0.0.1"
+	validate := func(username, nodeID string) (int, error) {
+		claims := &jwt.Claims{Username: username, NodeID: nodeID}
+		claims.ID = xid.New().String()
+		claims.Audience = []string{tokenAudienceAPI, ipAddr}
+		req, err := http.NewRequest(http.MethodGet, activeConnectionsPath, nil)
+		require.NoError(t, err)
+		req.RemoteAddr = ipAddr + ":1234"
+		req = req.WithContext(jwt.NewContext(req.Context(), claims, nil))
+		rr := httptest.NewRecorder()
+		err = validateJWTToken(rr, req, tokenAudienceAPI)
+		return rr.Code, err
+	}
+	for _, mode := range []int{tokenValidationModeDefault, tokenValidationModeUserSignature} {
+		tokenValidationMode = mode
+		for _, username := range []string{defaultAdminUsername, dataprovider.ActionExecutorSystem} {
+			_, err := validate(username, "node1")
+			assert.NoError(t, err)
+		}
+	}
+	code, err := validate(defaultAdminUsername, "")
+	assert.ErrorIs(t, err, errInvalidToken)
+	assert.Equal(t, http.StatusUnauthorized, code)
+>>>>>>> refs/upstream-tags/v2.8.0
 }
 
 func TestDatabaseSharedSessions(t *testing.T) {
@@ -2584,7 +2910,7 @@ func TestDatabaseSharedSessions(t *testing.T) {
 	session1 := dataprovider.Session{
 		Key:       "1",
 		Data:      map[string]string{"a": "b"},
-		Type:      dataprovider.SessionTypeOIDCAuth,
+		Type:      dataprovider.SessionTypeWebTask,
 		Timestamp: 10,
 	}
 	err := dataprovider.AddSharedSession(session1)
@@ -2598,7 +2924,7 @@ func TestDatabaseSharedSessions(t *testing.T) {
 	assert.ErrorIs(t, err, util.ErrNotFound)
 	_, err = dataprovider.GetSharedSession(session1.Key, dataprovider.SessionTypeResetCode)
 	assert.ErrorIs(t, err, util.ErrNotFound)
-	session1Get, err := dataprovider.GetSharedSession(session1.Key, dataprovider.SessionTypeOIDCAuth)
+	session1Get, err := dataprovider.GetSharedSession(session1.Key, dataprovider.SessionTypeWebTask)
 	assert.NoError(t, err)
 	assert.Equal(t, session1.Timestamp, session1Get.Timestamp)
 	var stored map[string]string
@@ -2609,18 +2935,18 @@ func TestDatabaseSharedSessions(t *testing.T) {
 	session1.Data = map[string]string{"c": "d"}
 	err = dataprovider.AddSharedSession(session1)
 	assert.NoError(t, err)
-	session1Get, err = dataprovider.GetSharedSession(session1.Key, dataprovider.SessionTypeOIDCAuth)
+	session1Get, err = dataprovider.GetSharedSession(session1.Key, dataprovider.SessionTypeWebTask)
 	assert.NoError(t, err)
 	assert.Equal(t, session1.Timestamp, session1Get.Timestamp)
 	stored = make(map[string]string)
 	err = json.Unmarshal(session1Get.Data.([]byte), &stored)
 	assert.NoError(t, err)
 	assert.Equal(t, session1.Data, stored)
-	err = dataprovider.DeleteSharedSession(session1.Key, dataprovider.SessionTypeOIDCAuth)
+	err = dataprovider.DeleteSharedSession(session1.Key, dataprovider.SessionTypeWebTask)
 	assert.NoError(t, err)
 	err = dataprovider.DeleteSharedSession(session2.Key, dataprovider.SessionTypeOIDCToken)
 	assert.NoError(t, err)
-	_, err = dataprovider.GetSharedSession(session1.Key, dataprovider.SessionTypeOIDCAuth)
+	_, err = dataprovider.GetSharedSession(session1.Key, dataprovider.SessionTypeWebTask)
 	assert.ErrorIs(t, err, util.ErrNotFound)
 	_, err = dataprovider.GetSharedSession(session2.Key, dataprovider.SessionTypeOIDCToken)
 	assert.ErrorIs(t, err, util.ErrNotFound)
@@ -2760,18 +3086,6 @@ func TestProxyHeaders(t *testing.T) {
 	cookie = rr.Header().Get("Set-Cookie")
 	assert.NotContains(t, cookie, "Secure")
 
-	// The login cookie is invalidated after a successful login, the same request will fail
-	req, err = http.NewRequest(http.MethodPost, webAdminLoginPath, bytes.NewBuffer([]byte(form.Encode())))
-	assert.NoError(t, err)
-	req.RemoteAddr = testIP
-	req.Header.Set("Cookie", loginCookie)
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("X-Forwarded-For", validForwardedFor)
-	rr = httptest.NewRecorder()
-	testServer.Config.Handler.ServeHTTP(rr, req)
-	assert.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
-	assert.Contains(t, rr.Body.String(), util.I18nErrorInvalidCSRF)
-
 	req, err = http.NewRequest(http.MethodGet, webAdminLoginPath, nil)
 	assert.NoError(t, err)
 	req.RemoteAddr = validForwardedFor
@@ -2882,7 +3196,7 @@ func TestStreamJSONArray(t *testing.T) {
 	assert.Equal(t, `[]`, rr.Body.String())
 
 	data := []int{}
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		data = append(data, i)
 	}
 
@@ -2911,8 +3225,7 @@ func TestCompressorAbortHandler(t *testing.T) {
 		nil,
 		nil,
 	)
-	share := &dataprovider.Share{}
-	renderCompressedFiles(&failingWriter{}, connection, "", nil, share)
+	renderCompressedFiles(&failingWriter{}, connection, "", nil)
 }
 
 func TestStreamDataAbortHandler(t *testing.T) {
@@ -3272,9 +3585,19 @@ func TestHTTPDFile(t *testing.T) {
 	assert.Error(t, err)
 	assert.Error(t, httpdFile.ErrTransfer)
 	assert.Equal(t, err, httpdFile.ErrTransfer)
+	// an abort signal without an explicit error maps to the quota error after the next write
+	abortFile, err := os.CreateTemp("", "abort")
+	assert.NoError(t, err)
+	httpdFile.writer = abortFile
+	httpdFile.ErrTransfer = nil
 	httpdFile.SignalClose(nil)
-	_, err = httpdFile.Write(nil)
+	_, err = httpdFile.Write([]byte("a"))
 	assert.ErrorIs(t, err, common.ErrQuotaExceeded)
+	assert.ErrorIs(t, httpdFile.ErrTransfer, common.ErrQuotaExceeded)
+	err = abortFile.Close()
+	assert.NoError(t, err)
+	err = os.Remove(abortFile.Name())
+	assert.NoError(t, err)
 }
 
 func TestChangeUserPwd(t *testing.T) {
@@ -4735,3 +5058,201 @@ func TestNextRenderableEntries(t *testing.T) {
 	assert.True(t, finished)
 	assert.Empty(t, entries)
 }
+<<<<<<< HEAD
+=======
+
+func TestTaskConnectionDisconnectAfterResponse(t *testing.T) {
+	username := "task_connection_user"
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username: username,
+			Password: "pwd",
+			HomeDir:  filepath.Join(os.TempDir(), username),
+			Status:   1,
+		},
+	}
+	user.Permissions = map[string][]string{"/": {dataprovider.PermAny}}
+	err := dataprovider.AddUser(&user, "", "", "")
+	require.NoError(t, err)
+	defer func() {
+		_ = dataprovider.DeleteUser(username, "", "", "")
+	}()
+
+	conns := make(chan *Connection, 1)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(jwt.NewContext(r.Context(), &jwt.Claims{Username: username}, nil))
+		conn, err := getUserTaskConnection(w, r)
+		if err != nil {
+			conns <- nil
+			return
+		}
+		conns <- conn
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	resp, err := srv.Client().Get(srv.URL)
+	require.NoError(t, err)
+	err = resp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusAccepted, resp.StatusCode)
+	require.Equal(t, 2, resp.ProtoMajor)
+	conn := <-conns
+	require.NotNil(t, conn)
+	defer common.Connections.Remove(conn.GetID())
+	// the task outlives the request: closing its connection must not touch the
+	// completed HTTP/2 stream
+	assert.NotPanics(t, func() {
+		err = conn.Disconnect()
+	})
+	assert.Error(t, err)
+}
+
+func TestRenameCopyFieldsOrder(t *testing.T) {
+	const rows = 12
+	form := url.Values{}
+	// set in reverse to also cover the lexicographic order of "10" < "2"
+	for i := rows - 1; i >= 0; i-- {
+		base := fmt.Sprintf("fs_rename[%d]", i)
+		form.Set(base+"[fs_rename_source]", fmt.Sprintf("/src%d", i))
+		form.Set(base+"[fs_rename_target]", fmt.Sprintf("/dst%d", i))
+		if i%2 == 0 {
+			form[base+"[fs_rename_options][]"] = []string{"1"}
+		}
+		base = fmt.Sprintf("fs_copy[%d]", i)
+		form.Set(base+"[fs_copy_source]", fmt.Sprintf("/csrc%d", i))
+		form.Set(base+"[fs_copy_target]", fmt.Sprintf("/cdst%d", i))
+	}
+	r := &http.Request{Form: form}
+	updateRepeaterFormActionFields(r)
+
+	renames := getRenameConfigsFromPostFields(r)
+	copies := getKeyValsFromPostFields(r, "fs_copy_source", "fs_copy_target")
+	require.Len(t, renames, rows)
+	require.Len(t, copies, rows)
+	for i := range rows {
+		assert.Equal(t, fmt.Sprintf("/src%d", i), renames[i].Key)
+		assert.Equal(t, fmt.Sprintf("/dst%d", i), renames[i].Value)
+		assert.Equal(t, i%2 == 0, renames[i].UpdateModTime)
+		assert.Equal(t, fmt.Sprintf("/csrc%d", i), copies[i].Key)
+		assert.Equal(t, fmt.Sprintf("/cdst%d", i), copies[i].Value)
+	}
+
+	for key, expected := range map[string]struct {
+		list string
+		idx  int
+	}{
+		"fs_rename[3][fs_rename_source]": {"fs_rename", 3},
+		"fs_rename[a][fs_rename_source]": {"fs_rename", math.MaxInt},
+		"fs_rename[-1][x]":               {"fs_rename", math.MaxInt},
+		"fs_rename[":                     {"fs_rename", math.MaxInt},
+		"username":                       {"username", math.MaxInt},
+	} {
+		list, idx := splitRepeaterKey(key)
+		assert.Equal(t, expected.list, list, key)
+		assert.Equal(t, expected.idx, idx, key)
+	}
+}
+
+func TestUserRepeaterFieldsOrder(t *testing.T) {
+	const rows = 12
+	form := url.Values{}
+	// set in reverse to also cover the lexicographic order of "10" < "2"
+	for i := rows - 1; i >= 0; i-- {
+		base := fmt.Sprintf("src_bandwidth_limits[%d]", i)
+		form.Set(base+"[bandwidth_limit_sources]", fmt.Sprintf("10.%d.0.0/16", i))
+		form.Set(base+"[upload_bandwidth_source]", fmt.Sprintf("%d", i))
+		form.Set(base+"[download_bandwidth_source]", fmt.Sprintf("%d", i+rows))
+		form.Set(fmt.Sprintf("public_keys[%d][public_key]", i), fmt.Sprintf("key%d", i))
+	}
+	r := &http.Request{Form: form}
+	updateRepeaterFormFields(r)
+
+	limits, err := getBandwidthLimitsFromPostFields(r)
+	require.NoError(t, err)
+	require.Len(t, limits, rows)
+	require.Len(t, r.Form["public_keys"], rows)
+	for i := range rows {
+		assert.Equal(t, []string{fmt.Sprintf("10.%d.0.0/16", i)}, limits[i].Sources)
+		assert.Equal(t, int64(i), limits[i].UploadBandwidth)
+		assert.Equal(t, int64(i+rows), limits[i].DownloadBandwidth)
+		assert.Equal(t, fmt.Sprintf("key%d", i), r.Form["public_keys"][i])
+	}
+}
+
+func TestDisconnectAfterHandlerReturned(t *testing.T) {
+	var conn *Connection
+	handled := make(chan struct{})
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handled)
+		conn = newConnection(common.NewBaseConnection(xid.New().String(), common.ProtocolHTTP, "", "", dataprovider.User{
+			BaseUser: sdk.BaseUser{
+				Username: "test_rc_user",
+			},
+		}), w, r)
+		if err := common.Connections.Add(conn); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		defer common.Connections.Remove(conn.GetID())
+		w.WriteHeader(http.StatusOK)
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+
+	resp, err := ts.Client().Get(ts.URL)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, 2, resp.ProtoMajor)
+	_ = resp.Body.Close()
+	<-handled
+	// the response controller of a returned HTTP/2 handler cannot be used
+	assert.NotPanics(t, func() {
+		_ = conn.Disconnect()
+	})
+}
+
+func TestGetDirMappingLongPath(t *testing.T) {
+	assert.Len(t, getDirMapping("/a/b/c", webClientFilesPath), 3)
+	assert.Empty(t, getDirMapping(strings.Repeat("/a", util.MaxPathLength/2+1), webClientFilesPath))
+}
+
+func TestCheckZipFiles(t *testing.T) {
+	for _, name := range []string{"a", "a b", ".a", "a..", "..a", "a.txt"} {
+		assert.NoError(t, checkZipFileNames([]string{name}), name)
+		assert.NoError(t, checkZipFilePaths([]string{name}), name)
+	}
+	for _, name := range []string{"", ".", "..", "/", "a/b", "a/", "/a", `a\b`, `\`} {
+		assert.Error(t, checkZipFileNames([]string{"a", name}), name)
+	}
+	for _, p := range []string{"", "/", "/a/b", "a/b/", "//a//b", "/a/.b/c.."} {
+		assert.NoError(t, checkZipFilePaths([]string{p}), p)
+	}
+	for _, p := range []string{".", "..", "/a/../b", "./a", "a/.", "/a/..", `a\b`, `\..`} {
+		assert.Error(t, checkZipFilePaths([]string{"/a", p}), p)
+	}
+	assert.NoError(t, checkZipFileNames(nil))
+	assert.NoError(t, checkZipFilePaths(nil))
+}
+
+func TestGetZipPaths(t *testing.T) {
+	for _, test := range []struct {
+		files    []string
+		expected []string
+	}{
+		{[]string{"", "", ".", "/", "x/.."}, []string{"/"}},
+		{[]string{"a", "a/b", "a/b/c", "b", "./b", "b/", "/b", "c\\d", "c/d"}, []string{"/a", "/b", "/c/d"}},
+		{[]string{"a/b/c", "a/b", "a"}, []string{"/a"}},
+		{[]string{"ab", "a", "a.txt", "a/../ab/c"}, []string{"/a", "/a.txt", "/ab"}},
+		{[]string{"a b", "a/b", "a", "a-b/c", "a-b"}, []string{"/a", "/a b", "/a-b"}},
+		{[]string{"a/b", ""}, []string{"/"}},
+		{[]string{"../a", "a/../../b"}, []string{"/a", "/b"}},
+		{nil, []string{}},
+	} {
+		assert.Equal(t, test.expected, getZipPaths(test.files), test.files)
+	}
+}
+>>>>>>> refs/upstream-tags/v2.8.0

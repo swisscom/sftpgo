@@ -160,6 +160,10 @@ func TestTransfersCheckerDiskQuota(t *testing.T) {
 	assert.True(t, conn1.IsQuotaExceededError(transfer1.GetAbortError()))
 	assert.Nil(t, transfer3.errAbort)
 	assert.True(t, conn3.IsQuotaExceededError(transfer3.GetAbortError()))
+	// the signalled transfers refuse further writes, the download is unaffected
+	assert.True(t, conn1.IsQuotaExceededError(transfer1.CheckWrite()))
+	assert.True(t, conn2.IsQuotaExceededError(transfer2.CheckWrite()))
+	assert.NoError(t, transfer3.CheckRead())
 	// update the user quota size
 	group.UserSettings.QuotaSize = 1000
 	err = dataprovider.UpdateGroup(&group, []string{username}, "", "", "")
@@ -267,6 +271,100 @@ func TestTransfersCheckerDiskQuota(t *testing.T) {
 	err = os.RemoveAll(filepath.Join(os.TempDir(), folderName))
 	assert.NoError(t, err)
 	err = dataprovider.DeleteGroup(groupName, "", "", "")
+	assert.NoError(t, err)
+}
+
+func TestTransfersCheckerSingleConnection(t *testing.T) {
+	username := "transfers_check_single_connection"
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username:  username,
+			Password:  "testpwd",
+			HomeDir:   filepath.Join(os.TempDir(), username),
+			Status:    1,
+			QuotaSize: 100,
+			Permissions: map[string][]string{
+				"/": {dataprovider.PermAny},
+			},
+		},
+	}
+	err := dataprovider.AddUser(&user, "", "", "")
+	assert.NoError(t, err)
+	user, err = dataprovider.GetUserWithGroupSettings(username, "")
+	assert.NoError(t, err)
+
+	connID := xid.New().String()
+	fsUser, err := user.GetFilesystemForPath("/file1", connID)
+	assert.NoError(t, err)
+	conn := NewBaseConnection(connID, ProtocolSFTP, "", "", user)
+	fakeConn := &fakeConnection{
+		BaseConnection: conn,
+	}
+	// a single connection, for example an SFTP session, can have several open transfers
+	transfer1 := NewBaseTransfer(nil, conn, nil, filepath.Join(user.HomeDir, "file1"), filepath.Join(user.HomeDir, "file1"),
+		"/file1", TransferUpload, 0, 0, 100, 0, true, fsUser, dataprovider.TransferQuota{})
+	transfer2 := NewBaseTransfer(nil, conn, nil, filepath.Join(user.HomeDir, "file2"), filepath.Join(user.HomeDir, "file2"),
+		"/file2", TransferUpload, 0, 0, 100, 0, true, fsUser, dataprovider.TransferQuota{})
+	err = Connections.Add(fakeConn)
+	assert.NoError(t, err)
+	waitForCheckerTransfers(t, username, 2)
+
+	transfer1.BytesReceived.Store(60)
+	transfer2.BytesReceived.Store(30)
+	Connections.checkTransfers()
+	assert.Nil(t, transfer1.errAbort)
+	assert.Nil(t, transfer2.errAbort)
+	transfer2.BytesReceived.Store(60)
+	Connections.checkTransfers()
+	assert.True(t, conn.IsQuotaExceededError(transfer1.errAbort), transfer1.errAbort)
+	assert.True(t, conn.IsQuotaExceededError(transfer2.errAbort), transfer2.errAbort)
+
+	_ = transfer1.Close()
+	_ = transfer2.Close()
+	Connections.Remove(fakeConn.GetID())
+	waitForCheckerTransfers(t, username, 0)
+
+	err = dataprovider.DeleteUser(user.Username, "", "", "")
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
+func TestTransfersCheckerShortTransfers(t *testing.T) {
+	username := "transfers_check_short_transfers"
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username:  username,
+			Password:  "testpwd",
+			HomeDir:   filepath.Join(os.TempDir(), username),
+			Status:    1,
+			QuotaSize: 100,
+			Permissions: map[string][]string{
+				"/": {dataprovider.PermAny},
+			},
+		},
+	}
+	err := dataprovider.AddUser(&user, "", "", "")
+	assert.NoError(t, err)
+	user, err = dataprovider.GetUserWithGroupSettings(username, "")
+	assert.NoError(t, err)
+
+	connID := xid.New().String()
+	fsUser, err := user.GetFilesystemForPath("/file1", connID)
+	assert.NoError(t, err)
+	conn := NewBaseConnection(connID, ProtocolSFTP, "", "", user)
+	// a transfer closed as soon as it is opened must not remain in the transfers checker
+	for range 1000 {
+		transfer := NewBaseTransfer(nil, conn, nil, filepath.Join(user.HomeDir, "file1"), filepath.Join(user.HomeDir, "file1"),
+			"/file1", TransferUpload, 0, 0, 100, 0, true, fsUser, dataprovider.TransferQuota{})
+		_ = transfer.Close()
+	}
+	assert.Len(t, conn.GetTransfers(), 0)
+	waitForCheckerTransfers(t, username, 0)
+
+	err = dataprovider.DeleteUser(user.Username, "", "", "")
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 }
 
@@ -609,11 +707,27 @@ func TestDataTransferExceeded(t *testing.T) {
 	transfer.CurrentULSize = 1
 	res = checker.isDataTransferExceeded(user, transfer, 512*1024+1, 0)
 	assert.True(t, res)
+	// an exceeded download limit must not hide an exceeded upload limit
+	user.DownloadDataTransfer = 1
+	user.UsedDownloadDataTransfer = 1024*1024 + 1
+	res = checker.isDataTransferExceeded(user, transfer, 512*1024+1, 0)
+	assert.True(t, res)
+	res = checker.isDataTransferExceeded(user, transfer, 512*1024, 0)
+	assert.False(t, res)
+	transfer.CurrentULSize = 0
+	transfer.CurrentDLSize = 1
+	res = checker.isDataTransferExceeded(user, transfer, 512*1024, 1)
+	assert.True(t, res)
+	res = checker.isDataTransferExceeded(user, transfer, 512*1024+1, 1)
+	assert.True(t, res)
+	transfer.CurrentDLSize = 0
+	res = checker.isDataTransferExceeded(user, transfer, 512*1024+1, 1)
+	assert.False(t, res)
 }
 
 func TestGetUsersForQuotaCheck(t *testing.T) {
 	usersToFetch := make(map[string]bool)
-	for i := 0; i < 70; i++ {
+	for i := range 70 {
 		usersToFetch[fmt.Sprintf("user%v", i)] = i%2 == 0
 	}
 
@@ -621,7 +735,7 @@ func TestGetUsersForQuotaCheck(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, users, 0)
 
-	for i := 0; i < 60; i++ {
+	for i := range 60 {
 		folder := vfs.BaseVirtualFolder{
 			Name:       fmt.Sprintf("f%v", i),
 			MappedPath: filepath.Join(os.TempDir(), fmt.Sprintf("f%v", i)),
@@ -681,7 +795,7 @@ func TestGetUsersForQuotaCheck(t *testing.T) {
 		assert.Equal(t, int64(0), total)
 	}
 
-	for i := 0; i < 60; i++ {
+	for i := range 60 {
 		err = dataprovider.DeleteUser(fmt.Sprintf("user%v", i), "", "", "")
 		assert.NoError(t, err)
 		err = dataprovider.DeleteFolder(fmt.Sprintf("f%v", i), "", "", "")
@@ -691,6 +805,148 @@ func TestGetUsersForQuotaCheck(t *testing.T) {
 	users, err = dataprovider.GetUsersForQuotaCheck(usersToFetch)
 	assert.NoError(t, err)
 	assert.Len(t, users, 0)
+}
+
+func TestGetUsersForQuotaCheckGroupFolder(t *testing.T) {
+	username := "quota_check_group_username"
+	folderName := "quota_check_group_folder"
+	groupName := "quota_check_group"
+	folder := vfs.BaseVirtualFolder{
+		Name:       folderName,
+		MappedPath: filepath.Join(os.TempDir(), folderName),
+	}
+	group := dataprovider.Group{
+		BaseGroup: sdk.BaseGroup{
+			Name: groupName,
+		},
+		VirtualFolders: []vfs.VirtualFolder{
+			{
+				BaseVirtualFolder: vfs.BaseVirtualFolder{
+					Name: folderName,
+				},
+				VirtualPath: "/vfolder",
+				QuotaSize:   100,
+			},
+		},
+	}
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username: username,
+			Password: "pwd",
+			HomeDir:  filepath.Join(os.TempDir(), username),
+			Status:   1,
+			Permissions: map[string][]string{
+				"/": {dataprovider.PermAny},
+			},
+		},
+		Groups: []sdk.GroupMapping{
+			{
+				Name: groupName,
+				Type: sdk.GroupTypePrimary,
+			},
+		},
+	}
+	err := dataprovider.AddFolder(&folder, "", "", "")
+	assert.NoError(t, err)
+	err = dataprovider.AddGroup(&group, "", "", "")
+	assert.NoError(t, err)
+	err = dataprovider.AddUser(&user, "", "", "")
+	assert.NoError(t, err)
+	err = dataprovider.UpdateVirtualFolderQuota(&vfs.BaseVirtualFolder{Name: folderName}, 1, 50, false)
+	assert.NoError(t, err)
+	// the used quota must be set also for the folders inherited from the groups
+	users, err := dataprovider.GetUsersForQuotaCheck(map[string]bool{username: true})
+	assert.NoError(t, err)
+	if assert.Len(t, users, 1) {
+		if assert.Len(t, users[0].VirtualFolders, 1) {
+			assert.Equal(t, folderName, users[0].VirtualFolders[0].Name)
+			assert.Equal(t, int64(100), users[0].VirtualFolders[0].QuotaSize)
+			assert.Equal(t, int64(50), users[0].VirtualFolders[0].UsedQuotaSize)
+			assert.Equal(t, 1, users[0].VirtualFolders[0].UsedQuotaFiles)
+		}
+	}
+
+	err = dataprovider.DeleteUser(username, "", "", "")
+	assert.NoError(t, err)
+	err = dataprovider.DeleteGroup(groupName, "", "", "")
+	assert.NoError(t, err)
+	err = dataprovider.DeleteFolder(folderName, "", "", "")
+	assert.NoError(t, err)
+}
+
+func TestGetUsersForQuotaCheckRolePlaceholder(t *testing.T) {
+	username := "quota_check_role_username"
+	folderName := "quota_check_role_folder"
+	groupName := "quota_check_role_group"
+	roleName := "quota_check_role"
+	role := dataprovider.Role{
+		Name: roleName,
+	}
+	err := dataprovider.AddRole(&role, "", "", "")
+	assert.NoError(t, err)
+	folder := vfs.BaseVirtualFolder{
+		Name:       folderName,
+		MappedPath: filepath.Join(os.TempDir(), folderName),
+	}
+	err = dataprovider.AddFolder(&folder, "", "", "")
+	assert.NoError(t, err)
+	group := dataprovider.Group{
+		BaseGroup: sdk.BaseGroup{
+			Name: groupName,
+		},
+		VirtualFolders: []vfs.VirtualFolder{
+			{
+				BaseVirtualFolder: vfs.BaseVirtualFolder{
+					Name: folderName,
+				},
+				VirtualPath: "/vdir",
+				Subpath:     "/%role%",
+				QuotaSize:   100,
+			},
+		},
+	}
+	err = dataprovider.AddGroup(&group, "", "", "")
+	assert.NoError(t, err)
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username: username,
+			Password: "pwd",
+			HomeDir:  filepath.Join(os.TempDir(), username),
+			Status:   1,
+			Role:     roleName,
+			Permissions: map[string][]string{
+				"/": {dataprovider.PermAny},
+			},
+		},
+		Groups: []sdk.GroupMapping{
+			{
+				Name: groupName,
+				Type: sdk.GroupTypePrimary,
+			},
+		},
+	}
+	err = dataprovider.AddUser(&user, "", "", "")
+	assert.NoError(t, err)
+	// the role is required to render the placeholders defined in the group settings
+	users, err := dataprovider.GetUsersForQuotaCheck(map[string]bool{username: true})
+	assert.NoError(t, err)
+	if assert.Len(t, users, 1) {
+		assert.Equal(t, roleName, users[0].Role)
+		if assert.Len(t, users[0].VirtualFolders, 1) {
+			assert.Equal(t, folderName, users[0].VirtualFolders[0].Name)
+			assert.Equal(t, "/"+roleName, users[0].VirtualFolders[0].Subpath)
+			assert.Equal(t, int64(100), users[0].VirtualFolders[0].QuotaSize)
+		}
+	}
+
+	err = dataprovider.DeleteUser(username, "", "", "")
+	assert.NoError(t, err)
+	err = dataprovider.DeleteGroup(groupName, "", "", "")
+	assert.NoError(t, err)
+	err = dataprovider.DeleteFolder(folderName, "", "", "")
+	assert.NoError(t, err)
+	err = dataprovider.DeleteRole(roleName, "", "", "")
+	assert.NoError(t, err)
 }
 
 func TestDBTransferChecker(t *testing.T) {

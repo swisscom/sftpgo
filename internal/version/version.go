@@ -18,7 +18,11 @@ package version
 import "strings"
 
 const (
+<<<<<<< HEAD
 	version = "2.7.6"
+=======
+	version = "2.8.0"
+>>>>>>> refs/upstream-tags/v2.8.0
 	appName = "SFTPGo"
 )
 

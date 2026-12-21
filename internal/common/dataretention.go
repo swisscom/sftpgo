@@ -126,6 +126,9 @@ type RetentionCheck struct {
 	// Cleanup results
 	results []folderRetentionCheckResult `json:"-"`
 	conn    *BaseConnection              `json:"-"`
+	// results recorded by the previous checks of the same event rule run
+	previousResults int
+	truncated       bool
 }
 
 func (c *RetentionCheck) updateUserPermissions() {
@@ -134,11 +137,38 @@ func (c *RetentionCheck) updateUserPermissions() {
 	}
 }
 
+var foldsNamesAt = (*dataprovider.User).FoldsNamesAt
+
+var retentionReportMaxResults = 10000
+
+func (c *RetentionCheck) addResult(result folderRetentionCheckResult, isConfiguredFolder bool) {
+	if isConfiguredFolder {
+		if c.truncated && result.Info == "" {
+			result.Info = "report truncated, maximum number of results reached"
+		}
+		c.truncated = false
+		c.results = append(c.results, result)
+		return
+	}
+	if result.DeletedFiles == 0 && result.Info == "" && result.Error == "" {
+		return
+	}
+	if c.previousResults+len(c.results) >= retentionReportMaxResults {
+		if !c.truncated {
+			c.conn.Log(logger.LevelWarn, "data retention report truncated, maximum number of results reached: %d",
+				retentionReportMaxResults)
+		}
+		c.truncated = true
+		return
+	}
+	c.results = append(c.results, result)
+}
+
 func (c *RetentionCheck) getFolderRetention(folderPath string) (dataprovider.FolderRetention, error) {
 	dirsForPath := util.GetDirsForVirtualPath(folderPath)
 	for _, dirPath := range dirsForPath {
 		for _, folder := range c.Folders {
-			if folder.Path == dirPath {
+			if c.isConfiguredFolder(folder.Path, dirPath) {
 				return folder, nil
 			}
 		}
@@ -147,12 +177,20 @@ func (c *RetentionCheck) getFolderRetention(folderPath string) (dataprovider.Fol
 	return dataprovider.FolderRetention{}, fmt.Errorf("unable to find folder retention for %q", folderPath)
 }
 
+func (c *RetentionCheck) isConfiguredFolder(configured, dirPath string) bool {
+	if configured == dirPath {
+		return true
+	}
+	return util.EqualFoldASCII(configured, dirPath) && foldsNamesAt(&c.conn.User, dirPath) &&
+		c.conn.User.MountPathFor(configured) == c.conn.User.MountPathFor(dirPath)
+}
+
 func (c *RetentionCheck) removeFile(virtualPath string, info os.FileInfo) error {
 	fs, fsPath, err := c.conn.GetFsAndResolvedPath(virtualPath)
 	if err != nil {
 		return err
 	}
-	return c.conn.RemoveFile(fs, fsPath, virtualPath, info)
+	return c.conn.refreshAndRemoveFile(fs, fsPath, virtualPath, info)
 }
 
 func (c *RetentionCheck) cleanupFolder(folderPath string, recursion int) error {
@@ -160,8 +198,9 @@ func (c *RetentionCheck) cleanupFolder(folderPath string, recursion int) error {
 	result := folderRetentionCheckResult{
 		Path: folderPath,
 	}
+	isConfiguredFolder := recursion == 0
 	defer func() {
-		c.results = append(c.results, result)
+		c.addResult(result, isConfiguredFolder)
 	}()
 	if recursion >= util.MaxRecursion {
 		result.Elapsed = time.Since(startTime)
@@ -202,6 +241,7 @@ func (c *RetentionCheck) cleanupFolder(folderPath string, recursion int) error {
 	}
 	defer lister.Close()
 
+	var firstErr error
 	for {
 		files, err := lister.Next(vfs.ListerBatchSize)
 		finished := errors.Is(err, io.EOF)
@@ -215,10 +255,16 @@ func (c *RetentionCheck) cleanupFolder(folderPath string, recursion int) error {
 			virtualPath := path.Join(folderPath, info.Name())
 			if info.IsDir() {
 				if err := c.cleanupFolder(virtualPath, recursion); err != nil {
-					result.Elapsed = time.Since(startTime)
-					result.Error = fmt.Sprintf("unable to check folder: %v", err)
 					c.conn.Log(logger.LevelError, "unable to cleanup folder %q: %v", virtualPath, err)
-					return err
+					if errors.Is(err, util.ErrRecursionTooDeep) {
+						result.Elapsed = time.Since(startTime)
+						result.Error = fmt.Sprintf("unable to check folder: %v", err)
+						return err
+					}
+					if firstErr == nil {
+						firstErr = err
+						result.Error = fmt.Sprintf("unable to check folder: %v", err)
+					}
 				}
 			} else {
 				retentionTime := info.ModTime().Add(time.Duration(folderRetention.Retention) * time.Hour)
@@ -248,7 +294,7 @@ func (c *RetentionCheck) cleanupFolder(folderPath string, recursion int) error {
 	c.conn.Log(logger.LevelDebug, "retention check completed for folder %q, deleted files: %v, deleted size: %v bytes",
 		folderPath, result.DeletedFiles, result.DeletedSize)
 
-	return nil
+	return firstErr
 }
 
 func (c *RetentionCheck) checkEmptyDirRemoval(folderPath string, checkVal bool) {
@@ -256,7 +302,7 @@ func (c *RetentionCheck) checkEmptyDirRemoval(folderPath string, checkVal bool) 
 		return
 	}
 	for _, folder := range c.Folders {
-		if folderPath == folder.Path {
+		if c.isConfiguredFolder(folder.Path, folderPath) {
 			return
 		}
 	}
@@ -284,14 +330,20 @@ func (c *RetentionCheck) Start() error {
 	defer c.conn.CloseFS()
 
 	startTime := time.Now()
+	var firstErr error
 	for _, folder := range c.Folders {
 		if folder.Retention > 0 {
 			if err := c.cleanupFolder(folder.Path, 0); err != nil {
-				c.conn.Log(logger.LevelError, "retention check failed, unable to cleanup folder %q, elapsed: %s",
-					folder.Path, time.Since(startTime))
-				return err
+				c.conn.Log(logger.LevelError, "unable to cleanup folder %q: %v", folder.Path, err)
+				if firstErr == nil {
+					firstErr = err
+				}
 			}
 		}
+	}
+	if firstErr != nil {
+		c.conn.Log(logger.LevelError, "retention check failed, elapsed: %s", time.Since(startTime))
+		return firstErr
 	}
 
 	c.conn.Log(logger.LevelInfo, "retention check completed, elapsed: %s", time.Since(startTime))

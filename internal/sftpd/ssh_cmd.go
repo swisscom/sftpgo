@@ -51,7 +51,9 @@ type sshCommand struct {
 	startTime  time.Time
 }
 
-func processSSHCommand(payload []byte, connection *Connection, enabledSSHCommands []string) bool {
+// newSSHCommandHandler returns the handler of the command in payload, nil if
+// the command is invalid or not enabled.
+func newSSHCommandHandler(payload []byte, connection *Connection, enabledSSHCommands []string) func() {
 	var msg sshSubsystemExecMsg
 	if err := ssh.Unmarshal(payload, &msg); err == nil {
 		name, args, err := parseCommandPayload(msg.Command)
@@ -68,8 +70,12 @@ func processSSHCommand(payload []byte, connection *Connection, enabledSSHCommand
 						startTime:  time.Now(),
 						args:       args},
 				}
+<<<<<<< HEAD
 				go func() { _ = scpCommand.handle() }()
 				return true
+=======
+				return func() { _ = scpCommand.handle() }
+>>>>>>> refs/upstream-tags/v2.8.0
 			}
 			if name != scpCmdName {
 				connection.SetProtocol(common.ProtocolSSH)
@@ -79,8 +85,12 @@ func processSSHCommand(payload []byte, connection *Connection, enabledSSHCommand
 					startTime:  time.Now(),
 					args:       args,
 				}
+<<<<<<< HEAD
 				go func() { _ = sshCommand.handle() }()
 				return true
+=======
+				return func() { _ = sshCommand.handle() }
+>>>>>>> refs/upstream-tags/v2.8.0
 			}
 		} else {
 			connection.Log(logger.LevelInfo, "ssh command not enabled/supported: %q", name)
@@ -88,7 +98,7 @@ func processSSHCommand(payload []byte, connection *Connection, enabledSSHCommand
 	}
 	err := connection.CloseFS()
 	connection.Log(logger.LevelError, "unable to unmarshal ssh command, close fs, err: %v", err)
-	return false
+	return nil
 }
 
 func (c *sshCommand) handle() (err error) {
@@ -207,8 +217,6 @@ func (c *sshCommand) getSourcePath() string {
 }
 
 func (c *sshCommand) cleanCommandPath(name string) string {
-	name = strings.Trim(name, "'")
-	name = strings.Trim(name, "\"")
 	result := c.connection.User.GetCleanedPath(name)
 	if strings.HasSuffix(name, "/") && !strings.HasSuffix(result, "/") {
 		result += "/"
@@ -292,7 +300,11 @@ func (c *sshCommand) computeHashForFile(hasher hash.Hash, virtualPath string) (s
 	if !c.connection.User.HasPerm(dataprovider.PermDownload, path.Dir(virtualPath)) {
 		return "", c.connection.GetPermissionDeniedError()
 	}
+<<<<<<< HEAD
 	if err := common.Connections.IsNewTransferAllowed(c.connection.User.Username); err != nil {
+=======
+	if err := common.Connections.IsNewTransferAllowed(c.connection.BaseConnection); err != nil {
+>>>>>>> refs/upstream-tags/v2.8.0
 		c.connection.Log(logger.LevelInfo, "denying file read due to transfer count limits")
 		return "", c.connection.GetPermissionDeniedError()
 	}

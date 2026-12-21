@@ -17,6 +17,9 @@ package sftpd
 import (
 	"fmt"
 	"io"
+	"sync"
+
+	"github.com/pkg/sftp"
 
 	"github.com/drakkan/sftpgo/v2/internal/common"
 	"github.com/drakkan/sftpgo/v2/internal/vfs"
@@ -52,9 +55,12 @@ func (r *failingReader) Close() error {
 // It implements the io.ReaderAt and io.WriterAt interfaces to handle SFTP downloads and uploads
 type transfer struct {
 	*common.BaseTransfer
-	writerAt   writerAtCloser
-	readerAt   readerAtCloser
-	isFinished bool
+	writerAt       writerAtCloser
+	readerAt       readerAtCloser
+	isFinished     bool
+	checkFirstRead func() error
+	firstReadOnce  sync.Once
+	firstReadErr   error
 }
 
 func newTransfer(baseTransfer *common.BaseTransfer, pipeWriter vfs.PipeWriter, pipeReader vfs.PipeReader,
@@ -83,7 +89,11 @@ func newTransfer(baseTransfer *common.BaseTransfer, pipeWriter vfs.PipeWriter, p
 			}
 		}
 	}
-	if baseTransfer.File == nil && errForRead != nil && pipeReader == nil {
+	if reader == nil {
+		// nothing to read from, for example a pipe writer
+		if errForRead == nil {
+			errForRead = sftp.ErrSSHFxOpUnsupported
+		}
 		reader = &failingReader{
 			innerReader: nil,
 			errRead:     errForRead,
@@ -101,12 +111,25 @@ func newTransfer(baseTransfer *common.BaseTransfer, pipeWriter vfs.PipeWriter, p
 // It handles download bandwidth throttling too
 func (t *transfer) ReadAt(p []byte, off int64) (n int, err error) {
 	t.Connection.UpdateLastActivity()
+	if err := t.GetTransferError(); err != nil {
+		return 0, t.ConvertError(err)
+	}
+	if t.checkFirstRead != nil {
+		t.firstReadOnce.Do(func() {
+			t.firstReadErr = t.checkFirstRead()
+		})
+		if t.firstReadErr != nil {
+			return 0, t.ConvertError(t.firstReadErr)
+		}
+	}
 
 	n, err = t.readerAt.ReadAt(p, off)
 	t.BytesSent.Add(int64(n))
 
-	if err == nil {
-		err = t.CheckRead()
+	if err == nil || err == io.EOF {
+		if errCheck := t.CheckRead(); errCheck != nil {
+			err = errCheck
+		}
 	}
 	if err != nil && err != io.EOF {
 		if t.GetType() == common.TransferDownload {
@@ -136,16 +159,28 @@ func (r *transferReader) Read(p []byte) (int, error) {
 // It handles upload bandwidth throttling too
 func (t *transfer) WriteAt(p []byte, off int64) (n int, err error) {
 	t.Connection.UpdateLastActivity()
+<<<<<<< HEAD
 	if off == 0 && t.MinWriteOffset > 0 {
 		off = t.MinWriteOffset
 	} else if off < t.MinWriteOffset {
+=======
+	if err := t.GetTransferError(); err != nil && !t.CanFillHoles(off, int64(len(p))) {
+		return 0, t.ConvertError(err)
+	}
+	if off < t.MinWriteOffset {
+>>>>>>> refs/upstream-tags/v2.8.0
 		err := fmt.Errorf("invalid write offset: %v minimum valid value: %v", off, t.MinWriteOffset)
 		t.TransferError(err)
 		return 0, err
 	}
+	if err := t.CheckWriteOffset(off, int64(len(p))); err != nil {
+		t.TransferError(err)
+		return 0, t.ConvertError(err)
+	}
 
 	n, err = t.writerAt.WriteAt(p, off)
 	t.BytesReceived.Add(int64(n))
+	t.TrackWrite(off, n)
 
 	if err == nil {
 		err = t.CheckWrite()
@@ -162,8 +197,7 @@ func (t *transfer) WriteAt(p []byte, off int64) (n int, err error) {
 // Close it is called when the transfer is completed.
 // It closes the underlying file, logs the transfer info, updates the user quota (for uploads)
 // and executes any defined action.
-// If there is an error no action will be executed and, in atomic mode, we try to delete
-// the temporary file
+// If there is an error no action will be executed, see BaseTransfer.Close
 func (t *transfer) Close() error {
 	if err := t.setFinished(); err != nil {
 		return err

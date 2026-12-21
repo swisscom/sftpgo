@@ -33,6 +33,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -59,6 +60,7 @@ const (
 	extraDataUserKey                  = "user"
 	extraDataKeyIDKey                 = "keyID"
 	extraDataLoginMethodKey           = "login_method"
+	maxSessionIDLen                   = 32
 )
 
 var (
@@ -70,7 +72,9 @@ var (
 		ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSASHA512,
 		ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521,
 		ssh.KeyAlgoED25519,
+		ssh.KeyAlgoMLDSA44, ssh.KeyAlgoMLDSA65, ssh.KeyAlgoMLDSA87,
 	}
+	removedKeyAlgos         = []string{"ssh-dss", "ssh-dss-cert-v01@openssh.com"}
 	supportedPublicKeyAlgos = append(supportedAlgos.PublicKeyAuths, insecureAlgos.PublicKeyAuths...)
 	preferredPublicKeyAlgos = supportedAlgos.PublicKeyAuths
 	supportedKexAlgos       = append(supportedAlgos.KeyExchanges, insecureAlgos.KeyExchanges...)
@@ -134,8 +138,8 @@ type Configuration struct {
 	MaxAuthTries int `json:"max_auth_tries" mapstructure:"max_auth_tries"`
 	// HostKeys define the daemon's private host keys.
 	// Each host key can be defined as a path relative to the configuration directory or an absolute one.
-	// If empty or missing, the daemon will search or try to generate "id_rsa" and "id_ecdsa" host keys
-	// inside the configuration directory.
+	// If empty or missing, the daemon will search or try to generate "id_rsa", "id_ecdsa" and "id_ed25519"
+	// host keys inside the configuration directory.
 	HostKeys []string `json:"host_keys" mapstructure:"host_keys"`
 	// HostCertificates defines public host certificates.
 	// Each certificate can be defined as a path relative to the configuration directory or an absolute one.
@@ -264,7 +268,7 @@ func (c *Configuration) getServerConfig() *ssh.ServerConfig {
 		},
 		VerifiedPublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey, permissions *ssh.Permissions, signatureAlgorithm string) (*ssh.Permissions, error) {
 			if partialErr, ok := permissions.ExtraData[extraDataPartialSuccessErrKey]; ok {
-				logger.Info(logSender, hex.EncodeToString(conn.SessionID()), "user %q authenticated with partial success, signature algorithm %q",
+				logger.Info(logSender, getConnectionID(conn.SessionID()), "user %q authenticated with partial success, signature algorithm %q",
 					conn.User(), signatureAlgorithm)
 				return nil, partialErr.(error)
 			}
@@ -472,11 +476,26 @@ func (c *Configuration) serve(listener net.Listener, serverConfig *ssh.ServerCon
 	}
 }
 
+func withoutRemovedKeyAlgos(algos []string, what string) []string {
+	algos = util.RemoveDuplicates(slices.Clone(algos), true)
+	return slices.DeleteFunc(algos, func(algo string) bool {
+		if slices.Contains(removedKeyAlgos, algo) {
+			logger.Warn(logSender, "", "%s algorithm %q is not supported and will be ignored", what, algo)
+			return true
+		}
+		return false
+	})
+}
+
 func (c *Configuration) configureKeyAlgos(serverConfig *ssh.ServerConfig) error {
+	c.HostKeyAlgorithms = withoutRemovedKeyAlgos(c.HostKeyAlgorithms, "host key")
 	if len(c.HostKeyAlgorithms) == 0 {
 		c.HostKeyAlgorithms = preferredHostKeyAlgos
+<<<<<<< HEAD
 	} else {
 		c.HostKeyAlgorithms = util.RemoveDuplicates(slices.Clone(c.HostKeyAlgorithms), true)
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 	}
 	for _, hostKeyAlgo := range c.HostKeyAlgorithms {
 		if !slices.Contains(supportedHostKeyAlgos, hostKeyAlgo) {
@@ -484,6 +503,7 @@ func (c *Configuration) configureKeyAlgos(serverConfig *ssh.ServerConfig) error 
 		}
 	}
 
+<<<<<<< HEAD
 	if len(c.PublicKeyAlgorithms) > 0 {
 		c.PublicKeyAlgorithms = util.RemoveDuplicates(slices.Clone(c.PublicKeyAlgorithms), true)
 		for _, algo := range c.PublicKeyAlgorithms {
@@ -492,7 +512,16 @@ func (c *Configuration) configureKeyAlgos(serverConfig *ssh.ServerConfig) error 
 			}
 		}
 	} else {
+=======
+	c.PublicKeyAlgorithms = withoutRemovedKeyAlgos(c.PublicKeyAlgorithms, "public key authentication")
+	if len(c.PublicKeyAlgorithms) == 0 {
+>>>>>>> refs/upstream-tags/v2.8.0
 		c.PublicKeyAlgorithms = preferredPublicKeyAlgos
+	}
+	for _, algo := range c.PublicKeyAlgorithms {
+		if !slices.Contains(supportedPublicKeyAlgos, algo) {
+			return fmt.Errorf("unsupported public key authentication algorithm %q", algo)
+		}
 	}
 	serverConfig.PublicKeyAuthAlgorithms = c.PublicKeyAlgorithms
 	serviceStatus.PublicKeyAlgorithms = c.PublicKeyAlgorithms
@@ -580,7 +609,7 @@ func (c *Configuration) configureLoginBanner(serverConfig *ssh.ServerConfig, con
 		}
 		bannerContent, err := os.ReadFile(bannerFilePath)
 		if err == nil {
-			banner := util.BytesToString(bannerContent)
+			banner := string(bannerContent)
 			serverConfig.BannerCallback = func(_ ssh.ConnMetadata) string {
 				return banner
 			}
@@ -626,6 +655,9 @@ func (c *Configuration) AcceptInboundConnection(conn net.Conn, config *ssh.Serve
 	defer func() {
 		if r := recover(); r != nil {
 			logger.Error(logSender, "", "panic in AcceptInboundConnection: %q stack trace: %v", r, string(debug.Stack()))
+			if conn != nil {
+				conn.Close()
+			}
 		}
 	}()
 
@@ -655,8 +687,17 @@ func (c *Configuration) AcceptInboundConnection(conn net.Conn, config *ssh.Serve
 
 	user := sconn.Permissions.ExtraData[extraDataUserKey].(dataprovider.User)
 	loginType := sconn.Permissions.ExtraData[extraDataLoginMethodKey].(string)
-	connectionID := hex.EncodeToString(sconn.SessionID())
+	connectionID := getConnectionID(sconn.SessionID())
 
+<<<<<<< HEAD
+=======
+	sshConnection := common.NewSSHConnection(connectionID, sconn, &user, string(sconn.ClientVersion()),
+		conn.RemoteAddr().String())
+	common.Connections.AddSSHConnection(sshConnection)
+
+	defer common.Connections.RemoveSSHConnection(connectionID)
+
+>>>>>>> refs/upstream-tags/v2.8.0
 	defer user.CloseFs()
 	if err = user.CheckFsRoot(connectionID); err != nil {
 		logger.Warn(logSender, connectionID, "unable to check fs root for user %q: %v", user.Username, err)
@@ -666,17 +707,25 @@ func (c *Configuration) AcceptInboundConnection(conn net.Conn, config *ssh.Serve
 	user.CloseFs()
 
 	logger.LoginLog(user.Username, ipAddr, loginType, common.ProtocolSSH, connectionID,
-		util.BytesToString(sconn.ClientVersion()), true,
+		string(sconn.ClientVersion()), true,
 		fmt.Sprintf("negotiated algorithms: %+v", sconn.Conn.(ssh.AlgorithmsConnMetadata).Algorithms()))
 
 	dataprovider.UpdateLastLogin(&user)
 
-	sshConnection := common.NewSSHConnection(connectionID, sconn)
-	common.Connections.AddSSHConnection(sshConnection)
-
-	defer common.Connections.RemoveSSHConnection(connectionID)
+	// a session runs as the account loaded at login, its time and expiration
+	// restrictions are evaluated again when it starts
+	isSessionAllowed := func(connID string) bool {
+		if err := user.CheckLoginConditions(); err != nil {
+			logger.Log(logger.LevelInfo, common.ProtocolSSH, connID,
+				"SSH connection closed, access conditions not met for user %q: %v", user.Username, err)
+			_ = sconn.Close()
+			return false
+		}
+		return true
+	}
 
 	channelCounter := int64(0)
+	var openSessions atomic.Int32
 	for newChannel := range chans {
 		// If its not a session channel we just move on because its not something we
 		// know how to handle at this point.
@@ -687,51 +736,103 @@ func (c *Configuration) AcceptInboundConnection(conn net.Conn, config *ssh.Serve
 			continue
 		}
 
+		if maxSessions := common.Config.MaxPerHostConnections; maxSessions > 0 {
+			if open := int(openSessions.Load()); open >= maxSessions {
+				logger.Log(logger.LevelInfo, common.ProtocolSSH, connectionID, "session channel rejected, open sessions: %d/%d",
+					open, maxSessions)
+				_ = newChannel.Reject(ssh.ResourceShortage, "too many open sessions")
+				continue
+			}
+		}
 		channel, requests, err := newChannel.Accept()
 		if err != nil {
 			logger.Log(logger.LevelWarn, common.ProtocolSSH, connectionID, "could not accept a channel: %v", err)
 			continue
 		}
 
+		openSessions.Add(1)
+		session := newSessionSlot(&openSessions)
 		channelCounter++
 		// Channels have a type that is dependent on the protocol. For SFTP this is "subsystem"
 		// with a payload that (should) be "sftp". Discard anything else we receive ("pty", "shell", etc)
 		go func(in <-chan *ssh.Request, counter int64) {
+			// the requests end when the channel is closed, releasing its reference
+			defer session.release()
+
+			started := false
 			for req := range in {
 				ok := false
 				connID := fmt.Sprintf("%s_%d", connectionID, counter)
 
 				switch req.Type {
 				case "subsystem":
+<<<<<<< HEAD
 					var msg sshSubsystemMsg
 					if err := ssh.Unmarshal(req.Payload, &msg); err == nil && msg.Name == "sftp" {
+=======
+					if started {
+						logger.Log(logger.LevelInfo, common.ProtocolSSH, connID, "subsystem rejected, the channel is already in use")
+						break
+					}
+					var msg sshSubsystemMsg
+					if err := ssh.Unmarshal(req.Payload, &msg); err == nil && msg.Name == "sftp" && isSessionAllowed(connID) {
+>>>>>>> refs/upstream-tags/v2.8.0
 						ok = true
+						started = true
 						sshConnection.UpdateLastActivity()
 						connection := &Connection{
 							BaseConnection: common.NewBaseConnection(connID, common.ProtocolSFTP, conn.LocalAddr().String(),
 								conn.RemoteAddr().String(), user),
-							ClientVersion: util.BytesToString(sconn.ClientVersion()),
+							ClientVersion: string(sconn.ClientVersion()),
 							RemoteAddr:    conn.RemoteAddr(),
 							LocalAddr:     conn.LocalAddr(),
 							channel:       channel,
 						}
 						connection.User.ResetFsCache()
+<<<<<<< HEAD
 						go c.handleSftpConnection(channel, connection)
+=======
+						session.acquire()
+						go func() {
+							defer session.release()
+
+							c.handleSftpConnection(channel, connection)
+						}()
+>>>>>>> refs/upstream-tags/v2.8.0
 					}
 				case "exec":
-					// protocol will be set later inside processSSHCommand it could be SSH or SCP
+					if started {
+						logger.Log(logger.LevelInfo, common.ProtocolSSH, connID, "command rejected, the channel is already in use")
+						break
+					}
+					if !isSessionAllowed(connID) {
+						break
+					}
+					// protocol will be set later inside newSSHCommandHandler it could be SSH or SCP
 					connection := Connection{
 						BaseConnection: common.NewBaseConnection(connID, "sshd_exec", conn.LocalAddr().String(),
 							conn.RemoteAddr().String(), user),
-						ClientVersion: util.BytesToString(sconn.ClientVersion()),
+						ClientVersion: string(sconn.ClientVersion()),
 						RemoteAddr:    conn.RemoteAddr(),
 						LocalAddr:     conn.LocalAddr(),
 						channel:       channel,
 					}
 					connection.User.ResetFsCache()
+<<<<<<< HEAD
 					ok = processSSHCommand(req.Payload, &connection, c.EnabledSSHCommands)
 					if ok {
+=======
+					if handler := newSSHCommandHandler(req.Payload, &connection, c.EnabledSSHCommands); handler != nil {
+						ok = true
+						started = true
+>>>>>>> refs/upstream-tags/v2.8.0
 						sshConnection.UpdateLastActivity()
+						session.acquire()
+						go func() {
+							defer session.release()
+
+							handler()
+						}()
 					}
 				}
 				if req.WantReply {
@@ -739,6 +840,27 @@ func (c *Configuration) AcceptInboundConnection(conn net.Conn, config *ssh.Serve
 				}
 			}
 		}(requests, channelCounter)
+	}
+}
+
+type sessionSlot struct {
+	refs atomic.Int32
+	open *atomic.Int32
+}
+
+func newSessionSlot(open *atomic.Int32) *sessionSlot {
+	s := &sessionSlot{open: open}
+	s.refs.Store(1)
+	return s
+}
+
+func (s *sessionSlot) acquire() {
+	s.refs.Add(1)
+}
+
+func (s *sessionSlot) release() {
+	if s.refs.Add(-1) == 0 {
+		s.open.Add(-1)
 	}
 }
 
@@ -806,12 +928,13 @@ func discardAllChannels(in <-chan ssh.NewChannel, message, connectionID string) 
 }
 
 func checkAuthError(ip string, err error) {
-	var authErrors *ssh.ServerAuthError
-	if errors.As(err, &authErrors) {
+	if authErrors, ok := errors.AsType[*ssh.ServerAuthError](err); ok {
 		// check public key auth errors here
 		for _, err := range authErrors.Errors {
-			var sftpAuthErr *authenticationError
-			if errors.As(err, &sftpAuthErr) {
+			if sftpAuthErr, ok := errors.AsType[*authenticationError](err); ok {
+				if dataprovider.IsAccountConfigError(err) {
+					continue
+				}
 				if sftpAuthErr.getLoginMethod() == dataprovider.SSHLoginMethodPublicKey {
 					event := common.HostEventLoginFailed
 					logEv := notifier.LogEventTypeLoginFailed
@@ -831,18 +954,21 @@ func checkAuthError(ip string, err error) {
 		common.AddDefenderEvent(ip, common.ProtocolSSH, common.HostEventNoLoginTried)
 		dataprovider.ExecutePostLoginHook(&dataprovider.User{}, dataprovider.LoginMethodNoAuthTried, ip, common.ProtocolSSH, err)
 		logEv := notifier.LogEventTypeNoLoginTried
-		var negotiationError *ssh.AlgorithmNegotiationError
-		if errors.As(err, &negotiationError) {
+		if _, ok := errors.AsType[*ssh.AlgorithmNegotiationError](err); ok {
 			logEv = notifier.LogEventTypeNotNegotiated
 		}
 		plugin.Handler.NotifyLogEvent(logEv, common.ProtocolSSH, "", ip, "", err)
 	}
 }
 
+func getConnectionID(sessionID []byte) string {
+	return hex.EncodeToString(sessionID[:min(len(sessionID), maxSessionIDLen)])
+}
+
 func loginUser(user *dataprovider.User, loginMethod, publicKey string, conn ssh.ConnMetadata) (*ssh.Permissions, error) {
 	connectionID := ""
 	if conn != nil {
-		connectionID = hex.EncodeToString(conn.SessionID())
+		connectionID = getConnectionID(conn.SessionID())
 	}
 	if !filepath.IsAbs(user.HomeDir) {
 		logger.Warn(logSender, connectionID, "user %q has an invalid home dir: %q. Home dir must be an absolute path, login not allowed",
@@ -1023,7 +1149,7 @@ func (c *Configuration) checkAndLoadHostKeys(configDir string, serverConfig *ssh
 
 		private, err := ssh.ParsePrivateKey(privateBytes)
 		if err != nil {
-			return err
+			return fmt.Errorf("unable to parse host key %q: %w", hostKey, err)
 		}
 		k := HostKey{
 			Path:        hostKey,
@@ -1132,7 +1258,7 @@ func (c *Configuration) verifyWithOPKSSH(username string, cert *ssh.Certificate)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	args := []string{"verify", username, util.BytesToString(ssh.MarshalAuthorizedKey(cert)), cert.Type()}
+	args := []string{"verify", username, string(ssh.MarshalAuthorizedKey(cert)), cert.Type()}
 	out, err := c.executor.CombinedOutput(ctx, c.OPKSSHPath, args...)
 	if err != nil {
 		logger.Debug(logSender, "", "unable to execute opk verifier: %s", string(out))
@@ -1224,6 +1350,12 @@ func (c *Configuration) validatePublicKeyCredentials(conn ssh.ConnMetadata, pubK
 	var certFingerprint string
 	if ok {
 		certFingerprint = ssh.FingerprintSHA256(cert.Key)
+		if revokedCertManager.isRevoked(certFingerprint) {
+			err := fmt.Errorf("ssh: certificate %s is revoked", certFingerprint)
+			user.Username = conn.User()
+			updateLoginMetrics(&user, ipAddr, method, err)
+			return nil, err
+		}
 		if c.OPKSSHPath != "" {
 			if err := c.verifyWithOPKSSH(conn.User(), cert); err != nil {
 				err := fmt.Errorf("ssh: verification with OPK failed: %v", err)
@@ -1246,12 +1378,6 @@ func (c *Configuration) validatePublicKeyCredentials(conn ssh.ConnMetadata, pubK
 			}
 			if len(cert.ValidPrincipals) == 0 {
 				err := fmt.Errorf("ssh: certificate %s has no valid principals, user: \"%s\"", certFingerprint, conn.User())
-				user.Username = conn.User()
-				updateLoginMetrics(&user, ipAddr, method, err)
-				return nil, err
-			}
-			if revokedCertManager.isRevoked(certFingerprint) {
-				err := fmt.Errorf("ssh: certificate %s is revoked", certFingerprint)
 				user.Username = conn.User()
 				updateLoginMetrics(&user, ipAddr, method, err)
 				return nil, err
@@ -1292,7 +1418,7 @@ func (c *Configuration) validatePasswordCredentials(conn ssh.ConnMetadata, pass 
 	var sshPerm *ssh.Permissions
 
 	ipAddr := util.GetIPFromRemoteAddress(conn.RemoteAddr().String())
-	if user, err = dataprovider.CheckUserAndPass(conn.User(), util.BytesToString(pass), ipAddr, common.ProtocolSSH); err == nil {
+	if user, err = dataprovider.CheckUserAndPass(conn.User(), string(pass), ipAddr, common.ProtocolSSH); err == nil {
 		sshPerm, err = loginUser(&user, method, "", conn)
 	}
 	user.Username = conn.User()
@@ -1330,7 +1456,7 @@ func updateLoginMetrics(user *dataprovider.User, ip, method string, err error) {
 		common.DelayLogin(nil)
 	} else {
 		logger.ConnectionFailedLog(user.Username, ip, method, common.ProtocolSSH, err.Error())
-		if method != dataprovider.SSHLoginMethodPublicKey {
+		if method != dataprovider.SSHLoginMethodPublicKey && !dataprovider.IsAccountConfigError(err) {
 			// some clients try all available public keys for a user, we
 			// record failed login key auth only once for session if the
 			// authentication fails in checkAuthError

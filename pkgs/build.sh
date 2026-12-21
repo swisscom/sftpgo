@@ -1,6 +1,10 @@
 #!/bin/bash
 
+<<<<<<< HEAD
 NFPM_VERSION=2.47.0
+=======
+NFPM_VERSION=2.49.0
+>>>>>>> refs/upstream-tags/v2.8.0
 NFPM_ARCH=${NFPM_ARCH:-amd64}
 if [ -z ${SFTPGO_VERSION} ]
 then

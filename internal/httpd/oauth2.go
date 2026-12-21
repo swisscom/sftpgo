@@ -52,6 +52,10 @@ type oauth2PendingAuth struct {
 	ClientSecret *kms.Secret `json:"client_secret"`
 	RedirectURL  string      `json:"redirect_url"`
 	IssuedAt     int64       `json:"issued_at"`
+<<<<<<< HEAD
+=======
+	Verifier     string      `json:"verifier"`
+>>>>>>> refs/upstream-tags/v2.8.0
 	Browser      string      `json:"browser,omitempty"`
 }
 

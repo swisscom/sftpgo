@@ -15,6 +15,7 @@
 package ftpd_test
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -426,7 +427,6 @@ func TestMain(m *testing.M) {
 	ftpdConf.CARevocationLists = []string{caCRLPath}
 	ftpdConf.EnableSite = false
 	ftpdConf.DisableActiveMode = true
-	ftpdConf.CombineSupport = 1
 	ftpdConf.HASHSupport = 1
 
 	go func(cfg ftpd.Configuration) {
@@ -489,6 +489,18 @@ func TestInitializationFailure(t *testing.T) {
 	ftpdConf.CertificateKeyFile = filepath.Join(os.TempDir(), "test_ftpd.key")
 	err := ftpdConf.Initialize(configDir)
 	require.EqualError(t, err, common.ErrNoBinding.Error())
+	ftpdConf.PassivePortMultiplexing = true
+	ftpdConf.Bindings = []ftpd.Binding{
+		{
+			Port: 2121,
+		},
+		{
+			Port: 2122,
+		},
+	}
+	err = ftpdConf.Initialize(configDir)
+	require.ErrorContains(t, err, "single FTP binding")
+	ftpdConf.PassivePortMultiplexing = false
 	ftpdConf.Bindings = []ftpd.Binding{
 		{
 			Port: 0,
@@ -668,6 +680,46 @@ func TestBasicFTPHandling(t *testing.T) {
 	assert.Eventually(t, func() bool { return common.Connections.GetClientConnections() == 0 }, 1000*time.Millisecond,
 		50*time.Millisecond)
 	assert.Equal(t, int32(0), common.Connections.GetTotalTransfers())
+}
+
+func TestFTPSessionCloseDoesNotAffectOthers(t *testing.T) {
+	u := getTestUser()
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	testFilePath := filepath.Join(homeBasePath, testFileName)
+	testFileSize := int64(65535)
+	err = createTestFile(testFilePath, testFileSize)
+	assert.NoError(t, err)
+	client1, err := getFTPClient(user, false, nil)
+	if assert.NoError(t, err) {
+		err = ftpUploadFile(testFilePath, testFileName, testFileSize, client1, 0)
+		assert.NoError(t, err)
+		client2, err := getFTPClient(user, false, nil)
+		if assert.NoError(t, err) {
+			err = checkBasicFTP(client2)
+			assert.NoError(t, err)
+			err = client1.Quit()
+			assert.NoError(t, err)
+			assert.Eventually(t, func() bool { return len(common.Connections.GetStats("")) == 1 },
+				2*time.Second, 100*time.Millisecond)
+			// the second connection must still be able to open files
+			localDownloadPath := filepath.Join(homeBasePath, testDLFileName)
+			err = ftpDownloadFile(testFileName, localDownloadPath, testFileSize, client2, 0)
+			assert.NoError(t, err)
+			err = client2.Quit()
+			assert.NoError(t, err)
+			err = os.Remove(localDownloadPath)
+			assert.NoError(t, err)
+		}
+	}
+	assert.Eventually(t, func() bool { return len(common.Connections.GetStats("")) == 0 },
+		2*time.Second, 100*time.Millisecond)
+	err = os.Remove(testFilePath)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
 }
 
 func TestHTTPFs(t *testing.T) {
@@ -1688,6 +1740,7 @@ func TestMaxConnections(t *testing.T) {
 		err = client.Quit()
 		assert.NoError(t, err)
 	}
+	waitNoConnections()
 	err = dataprovider.DeleteUser(user.Username, "", "", "")
 	assert.NoError(t, err)
 	err = os.RemoveAll(user.GetHomeDir())
@@ -1717,6 +1770,7 @@ func TestMaxPerHostConnections(t *testing.T) {
 		err = client.Quit()
 		assert.NoError(t, err)
 	}
+	waitNoConnections()
 	err = dataprovider.DeleteUser(user.Username, "", "", "")
 	assert.NoError(t, err)
 	err = os.RemoveAll(user.GetHomeDir())
@@ -1776,6 +1830,13 @@ func TestMaxTransfers(t *testing.T) {
 	assert.NoError(t, err)
 	err = f2.Close()
 	assert.NoError(t, err)
+	// close the SFTP connection before removing the home dir, the open
+	// fs root would prevent the removal on Windows
+	err = sftpClient.Close()
+	assert.NoError(t, err)
+	err = conn.Close()
+	assert.NoError(t, err)
+	waitNoConnections()
 
 	err = dataprovider.DeleteUser(user.Username, "", "", "")
 	assert.NoError(t, err)
@@ -1834,6 +1895,7 @@ func TestRateLimiter(t *testing.T) {
 		assert.Contains(t, err.Error(), "banned client IP")
 	}
 
+	waitNoConnections()
 	err = dataprovider.DeleteUser(user.Username, "", "", "")
 	assert.NoError(t, err)
 	err = os.RemoveAll(user.GetHomeDir())
@@ -1889,7 +1951,7 @@ func TestDefender(t *testing.T) {
 		assert.Equal(t, 2, host.Score)
 	}
 
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		_, err = getFTPClient(user, false, nil)
 		assert.Error(t, err)
 	}
@@ -1900,6 +1962,7 @@ func TestDefender(t *testing.T) {
 		assert.Contains(t, err.Error(), "banned client IP")
 	}
 
+	waitNoConnections()
 	err = dataprovider.DeleteUser(user.Username, "", "", "")
 	assert.NoError(t, err)
 	err = os.RemoveAll(user.GetHomeDir())
@@ -2164,6 +2227,189 @@ func TestSFTPBuffered(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestUploadQuotaMatchesDiskUsage(t *testing.T) {
+	oldUploadMode := common.Config.UploadMode
+	defer func() { common.Config.UploadMode = oldUploadMode }()
+
+	data := func(size int) []byte {
+		b := make([]byte, size)
+		_, err := rand.Read(b)
+		require.NoError(t, err)
+		return b
+	}
+	getDiskUsage := func(root string) (int64, int) {
+		var size int64
+		var files int
+		err := filepath.Walk(root, func(_ string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			if info.Mode().IsRegular() {
+				size += info.Size()
+				files++
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		return size, files
+	}
+
+	testCases := []struct {
+		name string
+		op   func(t *testing.T, client *ftp.ServerConn, name string)
+	}{
+		{"new file", func(t *testing.T, client *ftp.ServerConn, name string) {
+			require.NoError(t, client.Stor(name, bytes.NewReader(data(65535))))
+		}},
+		{"overwrite with a smaller file", func(t *testing.T, client *ftp.ServerConn, name string) {
+			require.NoError(t, client.Stor(name, bytes.NewReader(data(10000))))
+			require.NoError(t, client.Stor(name, bytes.NewReader(data(100))))
+		}},
+		{"overwrite with a larger file", func(t *testing.T, client *ftp.ServerConn, name string) {
+			require.NoError(t, client.Stor(name, bytes.NewReader(data(100))))
+			require.NoError(t, client.Stor(name, bytes.NewReader(data(10000))))
+		}},
+		{"resume at the end", func(t *testing.T, client *ftp.ServerConn, name string) {
+			require.NoError(t, client.Stor(name, bytes.NewReader(data(10000))))
+			require.NoError(t, client.StorFrom(name, bytes.NewReader(data(5000)), 10000))
+		}},
+		// a restart marker before the end of the file is undefined in RFC 3659, clients resume
+		// from the end, but the quota must still match the disk
+		{"restart marker before the end of the file", func(t *testing.T, client *ftp.ServerConn, name string) {
+			require.NoError(t, client.Stor(name, bytes.NewReader(data(10000))))
+			require.NoError(t, client.StorFrom(name, bytes.NewReader(data(1000)), 5000))
+		}},
+		{"append", func(t *testing.T, client *ftp.ServerConn, name string) {
+			require.NoError(t, client.Stor(name, bytes.NewReader(data(10000))))
+			require.NoError(t, client.Append(name, bytes.NewReader(data(5000))))
+		}},
+		{"append to a new file", func(t *testing.T, client *ftp.ServerConn, name string) {
+			require.NoError(t, client.Append(name, bytes.NewReader(data(5000))))
+		}},
+	}
+
+	for _, uploadMode := range []int{common.UploadModeStandard, common.UploadModeAtomic, common.UploadModeAtomicWithResume} {
+		common.Config.UploadMode = uploadMode
+		for _, quota := range []struct {
+			size  int64
+			files int
+		}{
+			{size: 100 * 1024 * 1024},
+			{files: 1000},
+		} {
+			u := getTestUser()
+			u.QuotaSize = quota.size
+			u.QuotaFiles = quota.files
+			user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+			require.NoError(t, err)
+			client, err := getFTPClient(user, true, nil)
+			if assert.NoError(t, err) {
+				for idx, tc := range testCases {
+					desc := fmt.Sprintf("upload mode %d, quota size %d, files %d, case %q", uploadMode, quota.size,
+						quota.files, tc.name)
+					// each case starts from a quota usage matching the disk
+					_, err = httpdtest.StartQuotaScan(user, http.StatusAccepted)
+					require.NoError(t, err)
+					assert.Eventually(t, func() bool {
+						scans, _, err := httpdtest.GetQuotaScans(http.StatusOK)
+						return err == nil && len(scans) == 0
+					}, 2*time.Second, 50*time.Millisecond)
+					tc.op(t, client, fmt.Sprintf("file%d.dat", idx))
+					diskSize, diskFiles := getDiskUsage(user.GetHomeDir())
+					assert.Eventually(t, func() bool {
+						user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+						return err == nil && user.UsedQuotaSize == diskSize && user.UsedQuotaFiles == diskFiles
+					}, 2*time.Second, 50*time.Millisecond, desc)
+					if user.UsedQuotaSize != diskSize || user.UsedQuotaFiles != diskFiles {
+						t.Logf("%s: quota size %d files %d, disk size %d files %d", desc, user.UsedQuotaSize,
+							user.UsedQuotaFiles, diskSize, diskFiles)
+					}
+				}
+				assert.NoError(t, client.Quit())
+			}
+			_, err = httpdtest.RemoveUser(user, http.StatusOK)
+			assert.NoError(t, err)
+			err = os.RemoveAll(user.GetHomeDir())
+			assert.NoError(t, err)
+		}
+	}
+}
+
+func TestAtomicUploadOverwrite(t *testing.T) {
+	oldUploadMode := common.Config.UploadMode
+	defer func() { common.Config.UploadMode = oldUploadMode }()
+
+	original := make([]byte, 2000)
+	_, err := rand.Read(original)
+	require.NoError(t, err)
+	newContent := make([]byte, 3000)
+	_, err = rand.Read(newContent)
+	require.NoError(t, err)
+	u := getTestUser()
+	u.QuotaSize = 4000
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	require.NoError(t, err)
+	filePath := filepath.Join(user.GetHomeDir(), testFileName)
+	hardLink := filepath.Join(homeBasePath, "atomic_hardlink")
+
+	for _, uploadMode := range []int{common.UploadModeAtomic, common.UploadModeAtomicWithResume} {
+		common.Config.UploadMode = uploadMode
+		client, err := getFTPClient(user, true, nil)
+		require.NoError(t, err)
+		require.NoError(t, client.Stor(testFileName, bytes.NewReader(original)))
+		require.NoError(t, os.Link(filePath, hardLink))
+		pr, pw := io.Pipe()
+		written := make(chan struct{})
+		go func() {
+			_, err := pw.Write(newContent[:1000])
+			assert.NoError(t, err)
+			close(written)
+			_, _ = pw.Write(newContent)
+			_, _ = pw.Write(newContent)
+			pw.Close()
+		}()
+		storErr := make(chan error, 1)
+		go func() {
+			storErr <- client.Stor(testFileName, pr)
+		}()
+		<-written
+		content, err := os.ReadFile(filePath)
+		assert.NoError(t, err)
+		assert.Equal(t, original, content)
+		assert.Error(t, <-storErr)
+		pr.Close()
+		content, err = os.ReadFile(filePath)
+		assert.NoError(t, err)
+		assert.Equal(t, original, content)
+		assert.Eventually(t, func() bool {
+			user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+			return err == nil && user.UsedQuotaSize == int64(len(original)) && user.UsedQuotaFiles == 1
+		}, 2*time.Second, 50*time.Millisecond)
+		entries, err := os.ReadDir(user.GetHomeDir())
+		assert.NoError(t, err)
+		assert.Len(t, entries, 1)
+
+		require.NoError(t, client.Stor(testFileName, bytes.NewReader(newContent)))
+		content, err = os.ReadFile(filePath)
+		assert.NoError(t, err)
+		assert.Equal(t, newContent, content)
+		content, err = os.ReadFile(hardLink)
+		assert.NoError(t, err)
+		assert.Equal(t, original, content)
+		assert.Eventually(t, func() bool {
+			user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+			return err == nil && user.UsedQuotaSize == int64(len(newContent)) && user.UsedQuotaFiles == 1
+		}, 2*time.Second, 50*time.Millisecond)
+		assert.NoError(t, client.Delete(testFileName))
+		assert.NoError(t, os.Remove(hardLink))
+		assert.NoError(t, client.Quit())
+	}
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	assert.NoError(t, os.RemoveAll(user.GetHomeDir()))
+}
+
 func TestResume(t *testing.T) {
 	u := getTestUser()
 	localUser, _, err := httpdtest.AddUser(u, http.StatusCreated)
@@ -2193,6 +2439,18 @@ func TestResume(t *testing.T) {
 			readed, err := os.ReadFile(filepath.Join(user.GetHomeDir(), testFileName))
 			assert.NoError(t, err)
 			assert.Equal(t, "test test data", string(readed))
+			err = ftpUploadFile(testFilePath, testFileName, 0, client, 15)
+			assert.Error(t, err)
+			size, err := client.FileSize(testFileName)
+			assert.NoError(t, err)
+			assert.Equal(t, int64(14), size)
+			readed, err = os.ReadFile(filepath.Join(user.GetHomeDir(), testFileName))
+			assert.NoError(t, err)
+			assert.Equal(t, "test test data", string(readed))
+			err = ftpUploadFile(testFilePath, testFileName+"_missing", 0, client, 1)
+			assert.Error(t, err)
+			_, err = client.FileSize(testFileName + "_missing")
+			assert.Error(t, err)
 			localDownloadPath := filepath.Join(homeBasePath, testDLFileName)
 			err = ftpDownloadFile(testFileName, localDownloadPath, int64(len(data)), client, 5)
 			assert.NoError(t, err)
@@ -2244,9 +2502,9 @@ func TestResume(t *testing.T) {
 			err = os.Remove(localDownloadPath)
 			assert.NoError(t, err)
 			if user.Username == defaultUsername {
-				err = os.RemoveAll(user.GetHomeDir())
-				assert.NoError(t, err)
 				_, err = httpdtest.RemoveUser(user, http.StatusOK)
+				assert.NoError(t, err)
+				err = os.RemoveAll(user.GetHomeDir())
 				assert.NoError(t, err)
 				user.Password = defaultPassword
 				user.ID = 0
@@ -2339,7 +2597,7 @@ func TestQuotaLimits(t *testing.T) {
 		// test quota files
 		client, err := getFTPClient(user, false, nil)
 		if assert.NoError(t, err) {
-			err = ftpUploadFile(testFilePath, testFileName+".quota", testFileSize, client, 0) //nolint:goconst
+			err = ftpUploadFile(testFilePath, testFileName+".quota", testFileSize, client, 0)
 			assert.NoError(t, err)
 			err = ftpUploadFile(testFilePath, testFileName+".quota1", testFileSize, client, 0)
 			assert.Error(t, err)
@@ -2397,11 +2655,13 @@ func TestQuotaLimits(t *testing.T) {
 		err = os.Remove(testFilePath2)
 		assert.NoError(t, err)
 		if user.Username == defaultUsername {
-			err = os.RemoveAll(user.GetHomeDir())
-			assert.NoError(t, err)
+			// remove the user before the home dir so the connection
+			// holding the fs root is closed
 			user.QuotaFiles = 0
 			user.QuotaSize = 0
 			_, err = httpdtest.RemoveUser(user, http.StatusOK)
+			assert.NoError(t, err)
+			err = os.RemoveAll(user.GetHomeDir())
 			assert.NoError(t, err)
 			user.Password = defaultPassword
 			user.QuotaSize = 0
@@ -2457,9 +2717,9 @@ func TestUploadMaxSize(t *testing.T) {
 		err = os.Remove(testFilePath1)
 		assert.NoError(t, err)
 		if user.Username == defaultUsername {
-			err = os.RemoveAll(user.GetHomeDir())
-			assert.NoError(t, err)
 			_, err = httpdtest.RemoveUser(user, http.StatusOK)
+			assert.NoError(t, err)
+			err = os.RemoveAll(user.GetHomeDir())
 			assert.NoError(t, err)
 			user.Password = defaultPassword
 			user.Filters.MaxUploadFileSize = 65536000
@@ -2621,9 +2881,12 @@ func TestRename(t *testing.T) {
 		err = os.Remove(testFilePath)
 		assert.NoError(t, err)
 		if user.Username == defaultUsername {
-			err = os.RemoveAll(user.GetHomeDir())
-			assert.NoError(t, err)
+			// remove the user before the home dir so the connection holding
+			// the fs root is closed
 			_, err = httpdtest.RemoveUser(user, http.StatusOK)
+			assert.NoError(t, err)
+			waitNoConnections()
+			err = os.RemoveAll(user.GetHomeDir())
 			assert.NoError(t, err)
 			user.Permissions = make(map[string][]string)
 			user.Permissions["/"] = allPerms
@@ -2638,72 +2901,47 @@ func TestRename(t *testing.T) {
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveUser(localUser, http.StatusOK)
 	assert.NoError(t, err)
+	waitNoConnections()
 	err = os.RemoveAll(localUser.GetHomeDir())
 	assert.NoError(t, err)
 }
 
-func TestSymlink(t *testing.T) {
-	u := getTestUser()
-	localUser, _, err := httpdtest.AddUser(u, http.StatusCreated)
+func TestSymlinkCreationUnsupported(t *testing.T) {
+	oldMode := common.Config.SymlinkMode
+	common.Config.SymlinkMode = 3
+	defer func() { common.Config.SymlinkMode = oldMode }()
+
+	localUser, _, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
 	assert.NoError(t, err)
 	sftpUser, _, err := httpdtest.AddUser(getTestSFTPUser(), http.StatusCreated)
 	assert.NoError(t, err)
 	testFilePath := filepath.Join(homeBasePath, testFileName)
 	testFileSize := int64(65535)
+	err = createTestFile(testFilePath, testFileSize)
+	assert.NoError(t, err)
 	for _, user := range []dataprovider.User{localUser, sftpUser} {
-		err = createTestFile(testFilePath, testFileSize)
-		assert.NoError(t, err)
 		client, err := getFTPClient(user, false, nil)
 		if assert.NoError(t, err) {
-			err = checkBasicFTP(client)
-			assert.NoError(t, err)
 			err = ftpUploadFile(testFilePath, testFileName, testFileSize, client, 0)
 			assert.NoError(t, err)
 			code, _, err := client.SendCommand("SITE SYMLINK %v %v", testFileName, testFileName+".link")
 			assert.NoError(t, err)
-			assert.Equal(t, ftp.StatusCommandOK, code)
-
-			if runtime.GOOS != osWindows {
-				testDir := "adir"
-				otherDir := "dir"
-				err = client.MakeDir(otherDir)
-				assert.NoError(t, err)
-				err = client.MakeDir(path.Join(otherDir, testDir))
-				assert.NoError(t, err)
-				code, response, err := client.SendCommand("SITE CHMOD 0001 %v", otherDir)
-				assert.NoError(t, err)
-				assert.Equal(t, ftp.StatusCommandOK, code)
-				assert.Equal(t, "SITE CHMOD command successful", response)
-				code, _, err = client.SendCommand("SITE SYMLINK %v %v", testDir, path.Join(otherDir, testDir))
-				assert.NoError(t, err)
-				assert.Equal(t, ftp.StatusFileUnavailable, code)
-
-				code, response, err = client.SendCommand("SITE CHMOD 755 %v", otherDir)
-				assert.NoError(t, err)
-				assert.Equal(t, ftp.StatusCommandOK, code)
-				assert.Equal(t, "SITE CHMOD command successful", response)
-			}
+			assert.Equal(t, ftp.StatusNotImplemented, code)
+			_, err = client.FileSize(testFileName + ".link")
+			assert.Error(t, err)
+			_, err = os.Lstat(filepath.Join(localUser.GetHomeDir(), testFileName+".link"))
+			assert.True(t, os.IsNotExist(err))
 			err = client.Quit()
 			assert.NoError(t, err)
-			if user.Username == defaultUsername {
-				err = os.RemoveAll(user.GetHomeDir())
-				assert.NoError(t, err)
-				_, err = httpdtest.RemoveUser(user, http.StatusOK)
-				assert.NoError(t, err)
-				user.Password = defaultPassword
-				user.ID = 0
-				user.CreatedAt = 0
-				_, resp, err := httpdtest.AddUser(user, http.StatusCreated)
-				assert.NoError(t, err, string(resp))
-			}
 		}
-		err = os.Remove(testFilePath)
-		assert.NoError(t, err)
 	}
+	err = os.Remove(testFilePath)
+	assert.NoError(t, err)
 	_, err = httpdtest.RemoveUser(sftpUser, http.StatusOK)
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveUser(localUser, http.StatusOK)
 	assert.NoError(t, err)
+	waitNoConnections()
 	err = os.RemoveAll(localUser.GetHomeDir())
 	assert.NoError(t, err)
 }
@@ -2743,9 +2981,12 @@ func TestStat(t *testing.T) {
 			err = os.Remove(testFilePath)
 			assert.NoError(t, err)
 			if user.Username == defaultUsername {
-				err = os.RemoveAll(user.GetHomeDir())
-				assert.NoError(t, err)
+				// remove the user before the home dir so the connection
+				// holding the fs root is closed
 				_, err = httpdtest.RemoveUser(user, http.StatusOK)
+				assert.NoError(t, err)
+				waitNoConnections()
+				err = os.RemoveAll(user.GetHomeDir())
 				assert.NoError(t, err)
 				user.Password = defaultPassword
 				user.ID = 0
@@ -3120,9 +3361,12 @@ func TestChtimes(t *testing.T) {
 			err = os.Remove(testFilePath)
 			assert.NoError(t, err)
 			if user.Username == defaultUsername {
-				err = os.RemoveAll(user.GetHomeDir())
-				assert.NoError(t, err)
+				// remove the user before the home dir so the connection
+				// holding the fs root is closed
 				_, err = httpdtest.RemoveUser(user, http.StatusOK)
+				assert.NoError(t, err)
+				waitNoConnections()
+				err = os.RemoveAll(user.GetHomeDir())
 				assert.NoError(t, err)
 				user.Password = defaultPassword
 				user.ID = 0
@@ -3274,9 +3518,12 @@ func TestChmod(t *testing.T) {
 			err = os.Remove(testFilePath)
 			assert.NoError(t, err)
 			if user.Username == defaultUsername {
-				err = os.RemoveAll(user.GetHomeDir())
-				assert.NoError(t, err)
+				// remove the user before the home dir so the connection
+				// holding the fs root is closed
 				_, err = httpdtest.RemoveUser(user, http.StatusOK)
+				assert.NoError(t, err)
+				waitNoConnections()
+				err = os.RemoveAll(user.GetHomeDir())
 				assert.NoError(t, err)
 				user.Password = defaultPassword
 				user.ID = 0
@@ -3438,9 +3685,12 @@ func TestHASH(t *testing.T) {
 			err = os.Remove(testFilePath)
 			assert.NoError(t, err)
 			if user.Username == defaultUsername {
-				err = os.RemoveAll(user.GetHomeDir())
-				assert.NoError(t, err)
+				// remove the user before the home dir so the connection
+				// holding the fs root is closed
 				_, err = httpdtest.RemoveUser(user, http.StatusOK)
+				assert.NoError(t, err)
+				waitNoConnections()
+				err = os.RemoveAll(user.GetHomeDir())
 				assert.NoError(t, err)
 				user.Password = defaultPassword
 				user.ID = 0
@@ -3460,63 +3710,6 @@ func TestHASH(t *testing.T) {
 	_, err = httpdtest.RemoveUser(cryptUser, http.StatusOK)
 	assert.NoError(t, err)
 	err = os.RemoveAll(cryptUser.GetHomeDir())
-	assert.NoError(t, err)
-}
-
-func TestCombine(t *testing.T) {
-	u := getTestUser()
-	localUser, _, err := httpdtest.AddUser(u, http.StatusCreated)
-	assert.NoError(t, err)
-	sftpUser, _, err := httpdtest.AddUser(getTestSFTPUser(), http.StatusCreated)
-	assert.NoError(t, err)
-	for _, user := range []dataprovider.User{localUser, sftpUser} {
-		client, err := getFTPClientImplicitTLS(user)
-		if assert.NoError(t, err) {
-			testFilePath := filepath.Join(homeBasePath, testFileName)
-			testFileSize := int64(131072)
-			err = createTestFile(testFilePath, testFileSize)
-			assert.NoError(t, err)
-			err = checkBasicFTP(client)
-			assert.NoError(t, err)
-			err = ftpUploadFile(testFilePath, testFileName+".1", testFileSize, client, 0)
-			assert.NoError(t, err)
-			err = ftpUploadFile(testFilePath, testFileName+".2", testFileSize, client, 0)
-			assert.NoError(t, err)
-
-			code, response, err := client.SendCommand("COMB %v %v %v", testFileName, testFileName+".1", testFileName+".2")
-			assert.NoError(t, err)
-			if user.Username == defaultUsername {
-				assert.Equal(t, ftp.StatusRequestedFileActionOK, code)
-				assert.Equal(t, "COMB succeeded!", response)
-			} else {
-				assert.Equal(t, ftp.StatusFileUnavailable, code)
-				assert.Contains(t, response, "COMB is not supported for this filesystem")
-			}
-
-			err = client.Quit()
-			assert.NoError(t, err)
-
-			err = os.Remove(testFilePath)
-			assert.NoError(t, err)
-			if user.Username == defaultUsername {
-				err = os.RemoveAll(user.GetHomeDir())
-				assert.NoError(t, err)
-				_, err = httpdtest.RemoveUser(user, http.StatusOK)
-				assert.NoError(t, err)
-				user.Password = defaultPassword
-				user.ID = 0
-				user.CreatedAt = 0
-				_, resp, err := httpdtest.AddUser(user, http.StatusCreated)
-				assert.NoError(t, err, string(resp))
-			}
-		}
-	}
-
-	_, err = httpdtest.RemoveUser(sftpUser, http.StatusOK)
-	assert.NoError(t, err)
-	_, err = httpdtest.RemoveUser(localUser, http.StatusOK)
-	assert.NoError(t, err)
-	err = os.RemoveAll(localUser.GetHomeDir())
 	assert.NoError(t, err)
 }
 
@@ -4225,9 +4418,9 @@ func getTestUserWithHTTPFs() dataprovider.User {
 
 func getExtAuthScriptContent(user dataprovider.User) []byte {
 	extAuthContent := []byte("#!/bin/sh\n\n")
-	extAuthContent = append(extAuthContent, []byte(fmt.Sprintf("if test \"$SFTPGO_AUTHD_USERNAME\" = \"%v\"; then\n", user.Username))...)
+	extAuthContent = append(extAuthContent, fmt.Appendf(nil, "if test \"$SFTPGO_AUTHD_USERNAME\" = \"%v\"; then\n", user.Username)...)
 	u, _ := json.Marshal(user)
-	extAuthContent = append(extAuthContent, []byte(fmt.Sprintf("echo '%v'\n", string(u)))...)
+	extAuthContent = append(extAuthContent, fmt.Appendf(nil, "echo '%v'\n", string(u))...)
 	extAuthContent = append(extAuthContent, []byte("else\n")...)
 	extAuthContent = append(extAuthContent, []byte("echo '{\"username\":\"\"}'\n")...)
 	extAuthContent = append(extAuthContent, []byte("fi\n")...)
@@ -4242,7 +4435,7 @@ func getPreLoginScriptContent(user dataprovider.User, nonJSONResponse bool) []by
 	}
 	if len(user.Username) > 0 {
 		u, _ := json.Marshal(user)
-		content = append(content, []byte(fmt.Sprintf("echo '%v'\n", string(u)))...)
+		content = append(content, fmt.Appendf(nil, "echo '%v'\n", string(u))...)
 	}
 	return content
 }
@@ -4273,7 +4466,7 @@ func getSftpClient(user dataprovider.User) (*ssh.Client, *sftp.Client, error) {
 
 func getExitCodeScriptContent(exitCode int) []byte {
 	content := []byte("#!/bin/sh\n\n")
-	content = append(content, []byte(fmt.Sprintf("exit %v", exitCode))...)
+	content = append(content, fmt.Appendf(nil, "exit %v", exitCode)...)
 	return content
 }
 

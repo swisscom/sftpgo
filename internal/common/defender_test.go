@@ -26,6 +26,7 @@ import (
 	"github.com/yl2chen/cidranger"
 
 	"github.com/drakkan/sftpgo/v2/internal/dataprovider"
+	"github.com/drakkan/sftpgo/v2/internal/util"
 )
 
 func TestBasicDefender(t *testing.T) {
@@ -229,7 +230,7 @@ func TestBasicDefender(t *testing.T) {
 	assert.Equal(t, 0, defender.countHosts())
 
 	time.Sleep(20 * time.Millisecond)
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		defender.AddEvent(testIP1, ProtocolSSH, HostEventNoLoginTried)
 	}
 	assert.Equal(t, 0, defender.countHosts())
@@ -244,7 +245,7 @@ func TestBasicDefender(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotNil(t, banTime)
 
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		defender.AddEvent(testIP, ProtocolSSH, HostEventNoLoginTried)
 		time.Sleep(10 * time.Millisecond)
 		defender.AddEvent(testIP3, ProtocolSSH, HostEventNoLoginTried)
@@ -269,6 +270,61 @@ func TestBasicDefender(t *testing.T) {
 		err := dataprovider.DeleteIPListEntry(e.IPOrNet, e.Type, "", "", "")
 		assert.NoError(t, err)
 	}
+}
+
+func TestDefenderZeroScoreEvents(t *testing.T) {
+	safeEntry := dataprovider.IPListEntry{
+		IPOrNet: "172.16.10.1/32",
+		Type:    dataprovider.IPListTypeDefender,
+		Mode:    dataprovider.ListModeAllow,
+	}
+	err := dataprovider.AddIPListEntry(&safeEntry, "", "", "")
+	require.NoError(t, err)
+	defer func() {
+		err := dataprovider.DeleteIPListEntry(safeEntry.IPOrNet, safeEntry.Type, "", "", "")
+		assert.NoError(t, err)
+	}()
+
+	config := &DefenderConfig{
+		Enabled:            true,
+		BanTime:            10,
+		BanTimeIncrement:   2,
+		Threshold:          5,
+		ScoreInvalid:       2,
+		ScoreValid:         1,
+		ScoreNoAuth:        0,
+		ScoreLimitExceeded: 0,
+		ObservationTime:    15,
+		EntriesSoftLimit:   10,
+		EntriesHardLimit:   20,
+	}
+	testIP := "172.16.10.2"
+	safeIP := "172.16.10.1"
+
+	d, err := newInMemoryDefender(config)
+	require.NoError(t, err)
+	memDefender := d.(*memoryDefender)
+	for range 10 {
+		assert.False(t, memDefender.AddEvent(testIP, ProtocolSSH, HostEventNoLoginTried))
+		assert.False(t, memDefender.AddEvent(testIP, ProtocolFTP, HostEventLimitExceeded))
+	}
+	assert.True(t, memDefender.AddEvent(safeIP, ProtocolSSH, HostEventNoLoginTried))
+	assert.Len(t, memDefender.hosts, 0)
+	assert.Len(t, memDefender.banned, 0)
+
+	if !isDbDefenderSupported() {
+		return
+	}
+	d, err = newDBDefender(config)
+	require.NoError(t, err)
+	dbDefender := d.(*dbDefender)
+	for range 10 {
+		assert.False(t, dbDefender.AddEvent(testIP, ProtocolSSH, HostEventNoLoginTried))
+		assert.False(t, dbDefender.AddEvent(testIP, ProtocolFTP, HostEventLimitExceeded))
+	}
+	assert.True(t, dbDefender.AddEvent(safeIP, ProtocolSSH, HostEventNoLoginTried))
+	_, err = dbDefender.GetHost(testIP)
+	assert.ErrorIs(t, err, util.ErrNotFound)
 }
 
 func TestExpiredHostBans(t *testing.T) {
@@ -444,7 +500,7 @@ func TestDefenderDelay(t *testing.T) {
 				EntriesHardLimit: 3,
 				LoginDelay: LoginDelay{
 					Success:        50,
-					PasswordFailed: 200,
+					PasswordFailed: 500,
 				},
 			},
 		},
@@ -452,12 +508,13 @@ func TestDefenderDelay(t *testing.T) {
 	startTime := time.Now()
 	d.DelayLogin(nil)
 	elapsed := time.Since(startTime)
-	assert.Less(t, elapsed, time.Millisecond*100)
+	assert.GreaterOrEqual(t, elapsed, 50*time.Millisecond)
+	assert.Less(t, elapsed, 500*time.Millisecond)
 
 	startTime = time.Now()
 	d.DelayLogin(ErrInternalFailure)
 	elapsed = time.Since(startTime)
-	assert.Greater(t, elapsed, time.Millisecond*150)
+	assert.GreaterOrEqual(t, elapsed, 500*time.Millisecond)
 }
 
 func TestDefenderConfig(t *testing.T) {
@@ -546,7 +603,7 @@ func BenchmarkDefenderBannedSearch(b *testing.B) {
 
 	b.ResetTimer()
 
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		d.IsBanned("192.168.1.1", ProtocolSSH)
 	}
 }
@@ -561,7 +618,7 @@ func BenchmarkCleanup(b *testing.B) {
 
 	b.ResetTimer()
 
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		for ip := ip.Mask(ipnet.Mask); ipnet.Contains(ip); inc(ip) {
 			d.AddEvent(ip.String(), ProtocolSSH, HostEventLoginFailed)
 			if d.countHosts() > d.config.EntriesHardLimit {
@@ -576,7 +633,7 @@ func BenchmarkCleanup(b *testing.B) {
 
 func BenchmarkCIDRanger(b *testing.B) {
 	ranger := cidranger.NewPCTrieRanger()
-	for i := 0; i < 255; i++ {
+	for i := range 255 {
 		cidr := fmt.Sprintf("192.168.%d.1/24", i)
 		_, network, _ := net.ParseCIDR(cidr)
 		if err := ranger.Insert(cidranger.NewBasicRangerEntry(*network)); err != nil {
@@ -587,7 +644,7 @@ func BenchmarkCIDRanger(b *testing.B) {
 	ipToMatch := net.ParseIP("192.167.1.2")
 
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		if _, err := ranger.Contains(ipToMatch); err != nil {
 			panic(err)
 		}
@@ -596,7 +653,7 @@ func BenchmarkCIDRanger(b *testing.B) {
 
 func BenchmarkNetContains(b *testing.B) {
 	var nets []*net.IPNet
-	for i := 0; i < 255; i++ {
+	for i := range 255 {
 		cidr := fmt.Sprintf("192.168.%d.1/24", i)
 		_, network, _ := net.ParseCIDR(cidr)
 		nets = append(nets, network)
@@ -605,7 +662,7 @@ func BenchmarkNetContains(b *testing.B) {
 	ipToMatch := net.ParseIP("192.167.1.1")
 
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		for _, n := range nets {
 			n.Contains(ipToMatch)
 		}

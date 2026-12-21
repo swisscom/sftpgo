@@ -1,8 +1,13 @@
 ﻿$ErrorActionPreference  = 'Stop'
 $packageName    = 'sftpgo'
 $softwareName   = 'SFTPGo'
+<<<<<<< HEAD
 $url            = 'https://github.com/drakkan/sftpgo/releases/download/v2.6.6/sftpgo_v2.6.6_windows_x86_64.exe'
 $checksum       = '42FD81261F8472E67DA18206EF96050329D156B745AC5F9FF1CA31DD3EE9114C'
+=======
+$url            = 'https://github.com/drakkan/sftpgo/releases/download/v2.7.6/sftpgo_v2.7.6_windows_x86_64.exe'
+$checksum       = '63D29355DBCB7690BA1A2F58A4F8E6DB4320275C056E9D48141D258204BEC31B'
+>>>>>>> refs/upstream-tags/v2.8.0
 $silentArgs     = '/VERYSILENT'
 $validExitCodes = @(0)
 
@@ -47,6 +52,6 @@ Write-Output ""
 Write-Output "General information:"
 Write-Output "`thttps://sftpgo.com"
 Write-Output "Documentation location:"
-Write-Output "`thttps://docs.sftpgo.com/"
+Write-Output "`thttps://docs.sftpgo.com/latest/"
 Write-Output ""
 Write-Output "---------------------------"

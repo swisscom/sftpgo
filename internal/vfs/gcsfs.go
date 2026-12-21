@@ -18,6 +18,7 @@ package vfs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -96,6 +97,9 @@ func NewGCSFs(connectionID, localTempDir, mountPath string, config GCSFsConfig) 
 		if err != nil {
 			return fs, err
 		}
+		if err = checkGCSCredentialsType(fs.config.Credentials.GetPayload()); err != nil {
+			return fs, err
+		}
 		fs.svc, err = storage.NewClient(ctx,
 			storage.WithJSONReads(),
 			option.WithUserAgent(version.GetVersionHash()),
@@ -103,6 +107,19 @@ func NewGCSFs(connectionID, localTempDir, mountPath string, config GCSFsConfig) 
 		)
 	}
 	return fs, err
+}
+
+func checkGCSCredentialsType(payload string) error {
+	var creds struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal([]byte(payload), &creds); err != nil {
+		return fmt.Errorf("unable to parse GCS credentials: %w", err)
+	}
+	if creds.Type != string(option.ServiceAccount) {
+		return fmt.Errorf("unsupported GCS credentials type %q, only %q is supported", creds.Type, option.ServiceAccount)
+	}
+	return nil
 }
 
 // Name returns the name for the Fs implementation
@@ -124,6 +141,34 @@ func (fs *GCSFs) Stat(name string) (os.FileInfo, error) {
 		return NewFileInfo(name, true, 0, time.Unix(0, 0), false), nil
 	}
 	return fs.getObjectStat(name)
+}
+
+func (fs *GCSFs) classifyPath(name string) (pathKind, error) {
+	if name == "" || name == "/" || name == "." || fs.config.KeyPrefix == name+"/" {
+		return pathDir, nil
+	}
+	if _, err := fs.headObject(name + "/"); err == nil {
+		return pathDir, nil
+	} else if !fs.IsNotExist(err) {
+		return pathMissing, err
+	}
+	if attrs, err := fs.headObject(name); err == nil {
+		if attrs.ContentType == dirMimeType {
+			return pathDir, nil
+		}
+		return pathFile, nil
+	} else if !fs.IsNotExist(err) {
+		return pathMissing, err
+	}
+	// hasContents ignores the marker, checked above
+	hasContents, err := fs.hasContents(name)
+	if err != nil {
+		return pathMissing, err
+	}
+	if hasContents {
+		return pathDir, nil
+	}
+	return pathMissing, nil
 }
 
 // Lstat returns a FileInfo describing the named file
@@ -176,8 +221,7 @@ func (fs *GCSFs) Open(name string, offset int64) (File, PipeReader, func(), erro
 // Create creates or opens the named file for writing
 func (fs *GCSFs) Create(name string, flag, checks int) (File, PipeWriter, func(), error) {
 	if checks&CheckParentDir != 0 {
-		_, err := fs.Stat(path.Dir(name))
-		if err != nil {
+		if err := statParentDir(fs, name); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -263,12 +307,25 @@ func (fs *GCSFs) Create(name string, flag, checks int) (File, PipeWriter, func()
 
 // Rename renames (moves) source to target.
 func (fs *GCSFs) Rename(source, target string, checks int) (int, int64, error) {
+	return fs.renameChecked(source, target, checks, nil)
+}
+
+// CanCheckRenamedEntries implements the FsCheckedRenamer interface
+func (*GCSFs) CanCheckRenamedEntries() bool {
+	return true
+}
+
+// RenameChecked implements the FsCheckedRenamer interface
+func (fs *GCSFs) RenameChecked(source, target string, checks int, onEntry EntryCheckFn) (int, int64, error) {
+	return fs.renameChecked(source, target, checks, onEntry)
+}
+
+func (fs *GCSFs) renameChecked(source, target string, checks int, onEntry EntryCheckFn) (int, int64, error) {
 	if source == target {
 		return -1, -1, nil
 	}
 	if checks&CheckParentDir != 0 {
-		_, err := fs.Stat(path.Dir(target))
-		if err != nil {
+		if err := statParentDir(fs, target); err != nil {
 			return -1, -1, err
 		}
 	}
@@ -276,7 +333,7 @@ func (fs *GCSFs) Rename(source, target string, checks int) (int, int64, error) {
 	if err != nil {
 		return -1, -1, err
 	}
-	return fs.renameInternal(source, target, fi, 0, checks&CheckUpdateModTime != 0)
+	return fs.renameInternal(source, target, fi, onEntry, 0, checks&CheckUpdateModTime != 0)
 }
 
 // Remove removes the named file or (empty) directory.
@@ -319,16 +376,10 @@ func (fs *GCSFs) Remove(name string, isDir bool) error {
 
 // Mkdir creates a new directory with the specified name and default permissions
 func (fs *GCSFs) Mkdir(name string) error {
-	_, err := fs.Stat(name)
-	if !fs.IsNotExist(err) {
+	if exists, err := checkMkdirTarget(fs, name); exists {
 		return err
 	}
 	return fs.mkdirInternal(name)
-}
-
-// Symlink creates source as a symbolic link to target.
-func (*GCSFs) Symlink(_, _ string) error {
-	return ErrVfsUnsupported
 }
 
 // Readlink returns the destination of the named symbolic link
@@ -431,13 +482,12 @@ func (*GCSFs) IsNotExist(err error) bool {
 	if errors.Is(err, storage.ErrObjectNotExist) {
 		return true
 	}
-	var apiErr *googleapi.Error
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[*googleapi.Error](err); ok {
 		if apiErr.Code == http.StatusNotFound {
 			return true
 		}
 	}
-	return false
+	return errors.Is(err, os.ErrNotExist)
 }
 
 // IsPermission returns a boolean indicating whether the error is known to
@@ -446,8 +496,7 @@ func (*GCSFs) IsPermission(err error) bool {
 	if err == nil {
 		return false
 	}
-	var apiErr *googleapi.Error
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[*googleapi.Error](err); ok {
 		if apiErr.Code == http.StatusForbidden || apiErr.Code == http.StatusUnauthorized {
 			return true
 		}
@@ -467,6 +516,8 @@ func (*GCSFs) IsNotSupported(err error) bool {
 func (fs *GCSFs) CheckRootPath(username string, uid int, gid int) bool {
 	// we need a local directory for temporary files
 	osFs := NewOsFs(fs.ConnectionID(), fs.localTempDir, "", nil)
+	defer osFs.Close()
+
 	return osFs.CheckRootPath(username, uid, gid)
 }
 
@@ -809,8 +860,20 @@ func (fs *GCSFs) copyFileInternal(source, target string, conditions *storage.Con
 	return err
 }
 
-func (fs *GCSFs) renameInternal(source, target string, srcInfo os.FileInfo, recursion int,
-	updateModTime bool,
+func (fs *GCSFs) getWriteConditions(name string) *storage.Conditions {
+	attrs, err := fs.headObject(name)
+	if err == nil {
+		return &storage.Conditions{GenerationMatch: attrs.Generation}
+	}
+	if fs.IsNotExist(err) {
+		return &storage.Conditions{DoesNotExist: true}
+	}
+	fsLog(fs, logger.LevelWarn, "unable to set precondition for %q, stat err: %v", name, err)
+	return nil
+}
+
+func (fs *GCSFs) renameInternal(source, target string, srcInfo os.FileInfo,
+	onEntry EntryCheckFn, recursion int, updateModTime bool,
 ) (int, int64, error) {
 	var numFiles int
 	var filesSize int64
@@ -829,7 +892,7 @@ func (fs *GCSFs) renameInternal(source, target string, srcInfo os.FileInfo, recu
 			return numFiles, filesSize, err
 		}
 		if renameMode == 1 {
-			files, size, err := doRecursiveRename(fs, source, target, fs.renameInternal, recursion, updateModTime)
+			files, size, err := doRecursiveRename(fs, source, target, fs.renameInternal, onEntry, recursion, updateModTime)
 			numFiles += files
 			filesSize += size
 			if err != nil {
@@ -837,7 +900,11 @@ func (fs *GCSFs) renameInternal(source, target string, srcInfo os.FileInfo, recu
 			}
 		}
 	} else {
-		if err := fs.copyFileInternal(source, target, nil, srcInfo, updateModTime); err != nil {
+		var conditions *storage.Conditions
+		if recursion == 0 {
+			conditions = fs.getWriteConditions(target)
+		}
+		if err := fs.copyFileInternal(source, target, conditions, srcInfo, updateModTime); err != nil {
 			return numFiles, filesSize, err
 		}
 		numFiles++
@@ -846,6 +913,10 @@ func (fs *GCSFs) renameInternal(source, target string, srcInfo os.FileInfo, recu
 	err := fs.Remove(source, srcInfo.IsDir())
 	if fs.IsNotExist(err) {
 		err = nil
+	}
+	if err != nil && !srcInfo.IsDir() {
+		numFiles--
+		filesSize -= srcInfo.Size()
 	}
 	return numFiles, filesSize, err
 }
@@ -940,9 +1011,9 @@ func (*GCSFs) GetAvailableDiskSize(_ string) (*sftp.StatVFS, error) {
 }
 
 func (*GCSFs) getTempObject(name string) string {
-	dir := filepath.Dir(name)
+	dir := path.Dir(name)
 	guid := xid.New().String()
-	return filepath.Join(dir, ".sftpgo-partial."+guid+"."+filepath.Base(name))
+	return path.Join(dir, ".sftpgo-partial."+guid+"."+path.Base(name))
 }
 
 type gcsDirLister struct {
@@ -1001,7 +1072,7 @@ func (l *gcsDirLister) Next(limit int) ([]os.FileInfo, error) {
 	for _, attrs := range objects {
 		if attrs.Prefix != "" {
 			name, _ := l.resolve(attrs.Prefix, attrs.ContentType)
-			if name == "" {
+			if !addressesEntry(name) {
 				continue
 			}
 			if _, ok := l.prefixes[name]; ok {
@@ -1011,7 +1082,7 @@ func (l *gcsDirLister) Next(limit int) ([]os.FileInfo, error) {
 			l.prefixes[name] = true
 		} else {
 			name, isDir := l.resolve(attrs.Name, attrs.ContentType)
-			if name == "" {
+			if !addressesEntry(name) {
 				continue
 			}
 			if !attrs.Deleted.IsZero() {

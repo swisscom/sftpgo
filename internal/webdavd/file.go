@@ -17,7 +17,6 @@ package webdavd
 import (
 	"context"
 	"encoding/xml"
-	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -32,14 +31,12 @@ import (
 	"github.com/drakkan/sftpgo/v2/internal/common"
 	"github.com/drakkan/sftpgo/v2/internal/dataprovider"
 	"github.com/drakkan/sftpgo/v2/internal/logger"
-	"github.com/drakkan/sftpgo/v2/internal/util"
 	"github.com/drakkan/sftpgo/v2/internal/vfs"
 )
 
-var (
-	errTransferAborted = errors.New("transfer aborted")
-	lastModifiedProps  = []string{"Win32LastModifiedTime", "getlastmodified"}
-)
+var lastModifiedProps = []string{"Win32LastModifiedTime", "getlastmodified"}
+
+var _ webdav.TransferErrorHandler = (*webDavFile)(nil)
 
 type webDavFile struct {
 	*common.BaseTransfer
@@ -77,9 +74,7 @@ func newWebDavFile(baseTransfer *common.BaseTransfer, pipeWriter vfs.PipeWriter,
 
 type webDavFileInfo struct {
 	os.FileInfo
-	Fs          vfs.Fs
 	virtualPath string
-	fsPath      string
 }
 
 // ContentType implements webdav.ContentTyper interface
@@ -88,23 +83,10 @@ func (fi *webDavFileInfo) ContentType(_ context.Context) (string, error) {
 	if ctype, ok := customMimeTypeMapping[extension]; ok {
 		return ctype, nil
 	}
-	if extension == "" || extension == ".dat" {
-		return "application/octet-stream", nil
-	}
-	contentType := mime.TypeByExtension(extension)
-	if contentType != "" {
+	if contentType := mime.TypeByExtension(extension); contentType != "" {
 		return contentType, nil
 	}
-	contentType = mimeTypeCache.getMimeFromCache(extension)
-	if contentType != "" {
-		return contentType, nil
-	}
-	contentType, err := fi.Fs.GetMimeType(fi.fsPath)
-	if contentType != "" {
-		mimeTypeCache.addMimeToCache(extension, contentType)
-		return contentType, err
-	}
-	return "", webdav.ErrNotImplemented
+	return "application/octet-stream", nil
 }
 
 // Readdir reads directory entries from the handle
@@ -123,9 +105,7 @@ func (f *webDavFile) ReadDir() (webdav.DirLister, error) {
 	}
 	return &webDavDirLister{
 		DirLister:      lister,
-		fs:             f.Fs,
 		virtualDirPath: f.GetVirtualPath(),
-		fsDirPath:      f.GetFsPath(),
 	}, nil
 }
 
@@ -143,9 +123,7 @@ func (f *webDavFile) Stat() (os.FileInfo, error) {
 	if f.GetType() == common.TransferUpload && errUpload == nil {
 		info := &webDavFileInfo{
 			FileInfo:    vfs.NewFileInfo(f.GetFsPath(), false, f.BytesReceived.Load(), time.Now(), false),
-			Fs:          f.Fs,
 			virtualPath: f.GetVirtualPath(),
-			fsPath:      f.GetFsPath(),
 		}
 		return info, nil
 	}
@@ -158,14 +136,13 @@ func (f *webDavFile) Stat() (os.FileInfo, error) {
 	}
 	fi := &webDavFileInfo{
 		FileInfo:    info,
-		Fs:          f.Fs,
 		virtualPath: f.GetVirtualPath(),
-		fsPath:      f.GetFsPath(),
 	}
 	return fi, nil
 }
 
 func (f *webDavFile) statUploadedFile() (os.FileInfo, error) {
+<<<<<<< HEAD
 	info := f.GetFinalInfo()
 	if info == nil {
 		if !vfs.IsLocalOrCryptoFs(f.Fs) {
@@ -176,15 +153,24 @@ func (f *webDavFile) statUploadedFile() (os.FileInfo, error) {
 		if err != nil {
 			return nil, f.Connection.GetFsError(f.Fs, err)
 		}
+=======
+	info, err := f.Fs.Stat(f.GetFsPath())
+	if err != nil {
+		return nil, f.Connection.GetFsError(f.Fs, err)
+>>>>>>> refs/upstream-tags/v2.8.0
 	}
 	if vfs.IsCryptOsFs(f.Fs) {
 		info = f.Fs.(*vfs.CryptFs).ConvertFileInfo(info)
 	}
 	return &webDavFileInfo{
 		FileInfo:    info,
+<<<<<<< HEAD
 		Fs:          f.Fs,
 		virtualPath: f.GetVirtualPath(),
 		fsPath:      f.GetFsPath(),
+=======
+		virtualPath: f.GetVirtualPath(),
+>>>>>>> refs/upstream-tags/v2.8.0
 	}, nil
 }
 
@@ -212,9 +198,6 @@ func (f *webDavFile) checkFirstRead() error {
 
 // Read reads the contents to downloads.
 func (f *webDavFile) Read(p []byte) (n int, err error) {
-	if f.AbortTransfer.Load() {
-		return 0, errTransferAborted
-	}
 	if !f.readTried.Load() {
 		if err := f.checkFirstRead(); err != nil {
 			return 0, err
@@ -231,6 +214,13 @@ func (f *webDavFile) Read(p []byte) (n int, err error) {
 		}
 		file, r, cancelFn, e := f.Fs.Open(f.GetFsPath(), 0)
 		f.Lock()
+		if f.isFinished {
+			f.Unlock()
+			if e == nil {
+				releaseReader(file, r, cancelFn)
+			}
+			return 0, common.ErrTransferClosed
+		}
 		if e == nil {
 			if file != nil {
 				f.File = file
@@ -242,7 +232,7 @@ func (f *webDavFile) Read(p []byte) (n int, err error) {
 			f.SetCancelFn(cancelFn)
 		}
 		f.ErrTransfer = e
-		f.startOffset = 0
+		f.startOffset = -f.BytesSent.Load()
 		f.Unlock()
 		if e != nil {
 			return 0, f.Connection.GetFsError(f.Fs, e)
@@ -251,8 +241,10 @@ func (f *webDavFile) Read(p []byte) (n int, err error) {
 
 	n, err = f.reader.Read(p)
 	f.BytesSent.Add(int64(n))
-	if err == nil {
-		err = f.CheckRead()
+	if err == nil || err == io.EOF {
+		if errCheck := f.CheckRead(); errCheck != nil {
+			err = errCheck
+		}
 	}
 	if err != nil && err != io.EOF {
 		f.TransferError(err)
@@ -265,14 +257,10 @@ func (f *webDavFile) Read(p []byte) (n int, err error) {
 
 // Write writes the uploaded contents.
 func (f *webDavFile) Write(p []byte) (n int, err error) {
-	if f.AbortTransfer.Load() {
-		return 0, errTransferAborted
-	}
-
 	f.Connection.UpdateLastActivity()
 
 	n, err = f.writer.Write(p)
-	f.BytesReceived.Add(int64(n))
+	f.TrackWrite(f.BytesReceived.Add(int64(n))-int64(n), n)
 
 	if err == nil {
 		err = f.CheckWrite()
@@ -301,6 +289,7 @@ func (f *webDavFile) updateStatInfo() error {
 	return nil
 }
 
+<<<<<<< HEAD
 func (f *webDavFile) updateTransferQuotaOnSeek() {
 	transferQuota := f.GetTransferQuota()
 	if transferQuota.HasSizeLimits() {
@@ -310,6 +299,8 @@ func (f *webDavFile) updateTransferQuotaOnSeek() {
 	}
 }
 
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 func (f *webDavFile) checkFile() error {
 	if f.File == nil && vfs.FsOpenReturnsFile(f.Fs) {
 		file, _, _, err := f.Fs.Open(f.GetFsPath(), 0)
@@ -360,16 +351,15 @@ func (f *webDavFile) Seek(offset int64, whence int) (int64, error) {
 			}
 		}
 
+<<<<<<< HEAD
 		// close the reader and create a new one at startByte
 		if f.reader != nil {
 			f.reader.Close()
 			f.reader = nil
 		}
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 		startByte := int64(0)
-		f.BytesReceived.Store(0)
-		f.BytesSent.Store(0)
-		f.updateTransferQuotaOnSeek()
-
 		switch whence {
 		case io.SeekStart:
 			startByte = offset
@@ -383,11 +373,29 @@ func (f *webDavFile) Seek(offset int64, whence int) (int64, error) {
 			startByte = f.info.Size() - offset
 		}
 
+		f.Lock()
+		if f.isFinished {
+			f.Unlock()
+			return 0, common.ErrTransferClosed
+		}
+		reader := f.reader
+		f.reader = nil
+		f.Unlock()
+		if reader != nil {
+			reader.Close()
+		}
+
 		_, r, cancelFn, err := f.Fs.Open(f.GetFsPath(), startByte)
 
 		f.Lock()
+		if f.isFinished {
+			f.Unlock()
+			releaseReader(nil, r, cancelFn)
+			return 0, common.ErrTransferClosed
+		}
 		if err == nil {
-			f.startOffset = startByte
+			// BytesSent counts the whole transfer, the read position is startOffset + BytesSent
+			f.startOffset = startByte - f.BytesSent.Load()
 			f.reader = r
 		}
 		f.ErrTransfer = err
@@ -417,6 +425,18 @@ func (f *webDavFile) Close() error {
 		f.uploadFinalized.Store(true)
 	}
 	return f.Connection.GetFsError(f.Fs, err)
+}
+
+func releaseReader(file vfs.File, r vfs.PipeReader, cancelFn func()) {
+	if cancelFn != nil {
+		cancelFn()
+	}
+	if file != nil {
+		file.Close()
+	}
+	if r != nil {
+		r.Close()
+	}
 }
 
 func (f *webDavFile) closeIO() error {
@@ -479,7 +499,7 @@ func (f *webDavFile) Patch(patches []webdav.Proppatch) ([]webdav.Propstat, error
 		for _, p := range patch.Props {
 			if status == http.StatusForbidden && !hasError {
 				if !patch.Remove && slices.Contains(lastModifiedProps, p.XMLName.Local) {
-					parsed, err := parseTime(util.BytesToString(p.InnerXML))
+					parsed, err := parseTime(string(p.InnerXML))
 					if err != nil {
 						f.Connection.Log(logger.LevelWarn, "unsupported last modification time: %q, err: %v",
 							p.InnerXML, err)
@@ -510,9 +530,7 @@ func (f *webDavFile) Patch(patches []webdav.Proppatch) ([]webdav.Propstat, error
 
 type webDavDirLister struct {
 	vfs.DirLister
-	fs             vfs.Fs
 	virtualDirPath string
-	fsDirPath      string
 }
 
 func (l *webDavDirLister) Next(limit int) ([]os.FileInfo, error) {
@@ -521,9 +539,7 @@ func (l *webDavDirLister) Next(limit int) ([]os.FileInfo, error) {
 		info := files[idx]
 		files[idx] = &webDavFileInfo{
 			FileInfo:    info,
-			Fs:          l.fs,
 			virtualPath: path.Join(l.virtualDirPath, info.Name()),
-			fsPath:      l.fs.Join(l.fsDirPath, info.Name()),
 		}
 	}
 	return files, err

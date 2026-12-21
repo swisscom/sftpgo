@@ -582,7 +582,9 @@ func TestFileAccessErrors(t *testing.T) {
 	p := filepath.Join(user.HomeDir, "adir", missingPath)
 	_, err = connection.handleUploadToNewFile(fs, p, p, path.Join("adir", missingPath))
 	assert.ErrorIs(t, err, os.ErrNotExist)
-	_, err = connection.handleUploadToExistingFile(fs, p, "_"+p, 0, path.Join("adir", missingPath))
+	// the atomic upload temp path lives in the same directory as the target
+	pTemp := filepath.Join(filepath.Dir(p), "_"+filepath.Base(p))
+	_, err = connection.handleUploadToExistingFile(fs, p, pTemp, 0, path.Join("adir", missingPath))
 	if assert.Error(t, err) {
 		assert.ErrorIs(t, err, os.ErrNotExist)
 	}
@@ -668,9 +670,38 @@ func TestCheckRequestMethodWithPrefix(t *testing.T) {
 	}
 	req, err := http.NewRequest(http.MethodGet, "/../dav", nil)
 	require.NoError(t, err)
-	server.checkRequestMethod(context.Background(), req, connection)
-	require.Equal(t, "PROPFIND", req.Method)
-	require.Equal(t, "1", req.Header.Get("Depth"))
+	require.True(t, server.checkRequestMethod(context.Background(), req, connection))
+	require.Equal(t, http.MethodGet, req.Method)
+	require.Empty(t, req.Header.Get("Depth"))
+}
+
+func TestConnectionStatContentType(t *testing.T) {
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			HomeDir: t.TempDir(),
+		},
+	}
+	user.Permissions = make(map[string][]string)
+	user.Permissions["/"] = []string{dataprovider.PermAny}
+	connection := &Connection{
+		BaseConnection: common.NewBaseConnection("connID", common.ProtocolWebDAV, "", "", user),
+	}
+	defer connection.CloseFS() //nolint:errcheck
+	for name, expected := range map[string]string{
+		"file.unknownext": "application/octet-stream",
+		"file":            "application/octet-stream",
+		"file.html":       "text/html; charset=utf-8",
+	} {
+		err := os.WriteFile(filepath.Join(user.HomeDir, name), []byte("<html></html>"), os.ModePerm)
+		require.NoError(t, err)
+		fi, err := connection.Stat(context.Background(), "/"+name)
+		require.NoError(t, err)
+		ctyper, ok := fi.(webdav.ContentTyper)
+		require.True(t, ok)
+		ctype, err := ctyper.ContentType(context.Background())
+		assert.NoError(t, err)
+		assert.Equal(t, expected, ctype, name)
+	}
 }
 
 func TestContentType(t *testing.T) {
@@ -698,7 +729,7 @@ func TestContentType(t *testing.T) {
 	if assert.NoError(t, err) {
 		ctype, err := fi.(*webDavFileInfo).ContentType(ctx)
 		assert.NoError(t, err)
-		assert.Equal(t, "application/custom-mime", ctype)
+		assert.Equal(t, "application/octet-stream", ctype)
 	}
 	_, err = davFile.Readdir(-1)
 	assert.ErrorIs(t, err, webdav.ErrNotImplemented)
@@ -715,7 +746,7 @@ func TestContentType(t *testing.T) {
 	if assert.NoError(t, err) {
 		ctype, err := fi.(*webDavFileInfo).ContentType(ctx)
 		assert.NoError(t, err)
-		assert.Equal(t, "text/plain; charset=utf-8", ctype)
+		assert.Equal(t, "application/octet-stream", ctype)
 	}
 	err = davFile.Close()
 	assert.NoError(t, err)
@@ -733,8 +764,7 @@ func TestContentType(t *testing.T) {
 	err = davFile.Close()
 	assert.NoError(t, err)
 
-	for i := 0; i < 2; i++ {
-		// the second time the cache will be used
+	for range 2 {
 		baseTransfer = common.NewBaseTransfer(nil, connection.BaseConnection, nil, testFilePath, testFilePath, testFile+".custom",
 			common.TransferDownload, 0, 0, 0, 0, false, fs, dataprovider.TransferQuota{})
 		davFile = newWebDavFile(baseTransfer, nil, nil)
@@ -743,7 +773,7 @@ func TestContentType(t *testing.T) {
 		if assert.NoError(t, err) {
 			ctype, err := fi.(*webDavFileInfo).ContentType(ctx)
 			assert.NoError(t, err)
-			assert.Equal(t, "text/plain; charset=utf-8", ctype)
+			assert.Equal(t, "application/octet-stream", ctype)
 		}
 		err = davFile.Close()
 		assert.NoError(t, err)
@@ -771,16 +801,9 @@ func TestContentType(t *testing.T) {
 	fi, err = davFile.Stat()
 	if assert.NoError(t, err) {
 		ctype, err := fi.(*webDavFileInfo).ContentType(ctx)
-		assert.EqualError(t, err, webdav.ErrNotImplemented.Error(), "unexpected content type %q", ctype)
+		assert.NoError(t, err)
+		assert.Equal(t, "application/octet-stream", ctype)
 	}
-	cache := mimeCache{
-		maxSize:   10,
-		mimeTypes: map[string]string{},
-	}
-	cache.addMimeToCache("", "")
-	cache.RLock()
-	assert.Len(t, cache.mimeTypes, 0)
-	cache.RUnlock()
 
 	err = os.Remove(testFilePath)
 	assert.NoError(t, err)
@@ -997,6 +1020,36 @@ func TestTransferSeek(t *testing.T) {
 	assert.Equal(t, int64(0), res)
 	err = davFile.Close()
 	assert.NoError(t, err)
+
+	// the transferred bytes survive a seek, the read position does not depend on them
+	r, _, err = pipeat.Pipe()
+	assert.NoError(t, err)
+	davFile = newWebDavFile(baseTransfer, nil, nil)
+	davFile.Fs = newMockOsFs(true, fs.ConnectionID(), user.GetHomeDir(), r, nil)
+	davFile.BytesSent.Store(3)
+	res, err = davFile.Seek(2, io.SeekStart)
+	assert.NoError(t, err)
+	assert.Equal(t, int64(2), res)
+	assert.Equal(t, int64(3), davFile.BytesSent.Load())
+	assert.Equal(t, int64(2), davFile.startOffset+davFile.BytesSent.Load())
+	err = davFile.Close()
+	assert.NoError(t, err)
+	// nothing is opened by a seek or a read after the file is closed
+	r, _, err = pipeat.Pipe()
+	assert.NoError(t, err)
+	davFile = newWebDavFile(baseTransfer, nil, nil)
+	davFile.Fs = newMockOsFs(true, fs.ConnectionID(), user.GetHomeDir(), r, nil)
+	err = davFile.Close()
+	assert.NoError(t, err)
+	_, err = davFile.Seek(2, io.SeekStart)
+	assert.ErrorIs(t, err, common.ErrTransferClosed)
+	assert.Nil(t, davFile.reader)
+	davFile.readTried.Store(true)
+	_, err = davFile.Read(make([]byte, 1))
+	assert.ErrorIs(t, err, common.ErrTransferClosed)
+	assert.Nil(t, davFile.reader)
+	_, err = r.ReadAt(make([]byte, 1), 0)
+	assert.Error(t, err, "the reader opened after the close must be closed")
 
 	assert.Len(t, common.Connections.GetStats(""), 0)
 	assert.Equal(t, int32(0), common.Connections.GetTotalTransfers())
@@ -1299,22 +1352,23 @@ func TestCachedUserWithFolders(t *testing.T) {
 		assert.False(t, cachedUser.IsExpired())
 	}
 
+	// a folder referenced by a user cannot be removed
 	err = dataprovider.DeleteFolder(folderName, "", "", "")
-	assert.NoError(t, err)
-	// removing a used folder should invalidate the cache
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "is referenced")
+	}
 	_, isCached, _, loginMethod, err = server.authenticate(req, ipAddr)
 	assert.NoError(t, err)
-	assert.False(t, isCached)
+	assert.True(t, isCached)
 	assert.Equal(t, dataprovider.LoginMethodPassword, loginMethod)
-	cachedUser, ok = dataprovider.GetCachedWebDAVUser(username)
-	if assert.True(t, ok) {
-		assert.False(t, cachedUser.IsExpired())
-	}
 
 	err = dataprovider.DeleteUser(user.Username, "", "", "")
 	assert.NoError(t, err)
 	_, ok = dataprovider.GetCachedWebDAVUser(username)
 	assert.False(t, ok)
+
+	err = dataprovider.DeleteFolder(folderName, "", "", "")
+	assert.NoError(t, err)
 
 	err = os.RemoveAll(u.GetHomeDir())
 	assert.NoError(t, err)
@@ -1613,23 +1667,6 @@ func TestRecoverer(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, rr.Code)
 }
 
-func TestMimeCache(t *testing.T) {
-	cache := mimeCache{
-		maxSize:   0,
-		mimeTypes: make(map[string]string),
-	}
-	cache.addMimeToCache(".zip", "application/zip")
-	mtype := cache.getMimeFromCache(".zip")
-	assert.Equal(t, "", mtype)
-	cache.maxSize = 1
-	cache.addMimeToCache(".zip", "application/zip")
-	mtype = cache.getMimeFromCache(".zip")
-	assert.Equal(t, "application/zip", mtype)
-	cache.addMimeToCache(".jpg", "image/jpeg")
-	mtype = cache.getMimeFromCache(".jpg")
-	assert.Equal(t, "", mtype)
-}
-
 func TestVerifyTLSConnection(t *testing.T) {
 	oldCertMgr := certMgr.Load()
 
@@ -1803,3 +1840,138 @@ func TestGetCacheExpirationTime(t *testing.T) {
 	c.ExpirationTime = 1
 	assert.False(t, c.getExpirationTime().IsZero())
 }
+<<<<<<< HEAD
+=======
+
+func TestBindingGetAddress(t *testing.T) {
+	tests := []struct {
+		name    string
+		binding Binding
+		want    string
+	}{
+		{
+			name:    "IP address with port",
+			binding: Binding{Address: "127.0.0.1", Port: 8080},
+			want:    "127.0.0.1:8080",
+		},
+		{
+			name:    "Unix socket path (no port)",
+			binding: Binding{Address: "/tmp/app.sock", Port: 0},
+			want:    "/tmp/app.sock",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.binding.GetAddress(); got != tt.want {
+				t.Errorf("GetAddress() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBindingIsValid(t *testing.T) {
+	tests := []struct {
+		name    string
+		binding Binding
+		want    bool
+	}{
+		{
+			name:    "Valid: Positive port",
+			binding: Binding{Address: "127.0.0.1", Port: 10080},
+			want:    true,
+		},
+		{
+			name:    "Valid: Absolute path on Unix (non-Windows)",
+			binding: Binding{Address: "/var/run/app.sock", Port: 0},
+			// This test outcome is dynamic based on the OS
+			want: runtime.GOOS != osWindows,
+		},
+		{
+			name:    "Invalid: Port 0 and relative path",
+			binding: Binding{Address: "relative/path", Port: 0},
+			want:    false,
+		},
+		{
+			name:    "Invalid: Empty address and port 0",
+			binding: Binding{Address: "", Port: 0},
+			want:    false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.binding.IsValid(); got != tt.want {
+				t.Errorf("IsValid() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoginMetricsPlaceholderUnset(t *testing.T) {
+	oldConfig := common.Config
+	cfg := common.Config
+	cfg.DefenderConfig.Enabled = true
+	cfg.DefenderConfig.Driver = common.DefenderDriverMemory
+	cfg.DefenderConfig.Threshold = 100
+	cfg.DefenderConfig.ScoreInvalid = 2
+	cfg.DefenderConfig.ScoreValid = 2
+	err := common.Initialize(cfg, 0)
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		err := common.Initialize(oldConfig, 0)
+		assert.NoError(t, err)
+	})
+
+	ip := "172.16.34.8"
+	user := dataprovider.User{}
+	user.Username = "dav_metrics_user"
+	req, err := http.NewRequest(http.MethodGet, "/", nil)
+	require.NoError(t, err)
+
+	updateLoginMetrics(&user, ip, dataprovider.LoginMethodPassword, dataprovider.ErrPlaceholderUnset, req)
+	hosts, err := common.GetDefenderHosts()
+	assert.NoError(t, err)
+	assert.Empty(t, hosts)
+
+	updateLoginMetrics(&user, ip, dataprovider.LoginMethodPassword, dataprovider.ErrInvalidCredentials, req)
+	hosts, err = common.GetDefenderHosts()
+	assert.NoError(t, err)
+	assert.Len(t, hosts, 1)
+	common.DeleteDefenderHost(ip)
+}
+
+func TestDisconnectAfterHandlerReturned(t *testing.T) {
+	var conn *Connection
+	handled := make(chan struct{})
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handled)
+		conn = newConnection(common.NewBaseConnection("webdav_rc_test", common.ProtocolWebDAV, "", "", dataprovider.User{
+			BaseUser: sdk.BaseUser{
+				Username: "test_rc_user",
+			},
+		}), w, r)
+		if err := common.Connections.Add(conn); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		defer common.Connections.Remove(conn.GetID())
+		w.WriteHeader(http.StatusOK)
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+
+	resp, err := ts.Client().Get(ts.URL)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, 2, resp.ProtoMajor)
+	_ = resp.Body.Close()
+	<-handled
+	// the response controller of a returned HTTP/2 handler cannot be used
+	assert.NotPanics(t, func() {
+		_ = conn.Disconnect()
+	})
+}
+>>>>>>> refs/upstream-tags/v2.8.0

@@ -36,7 +36,11 @@ import (
 )
 
 const (
+<<<<<<< HEAD
 	sqlDatabaseVersion     = 33
+=======
+	sqlDatabaseVersion     = 37
+>>>>>>> refs/upstream-tags/v2.8.0
 	defaultSQLQueryTimeout = 10 * time.Second
 	longSQLQueryTimeout    = 60 * time.Second
 )
@@ -85,6 +89,14 @@ func sqlReplaceAll(sql string) string {
 	sql = strings.ReplaceAll(sql, "{{configs}}", sqlTableConfigs)
 	sql = strings.ReplaceAll(sql, "{{prefix}}", config.SQLTablesPrefix)
 	return sql
+}
+
+func sqlReplaceAllList(statements []string) []string {
+	result := make([]string, 0, len(statements))
+	for _, q := range statements {
+		result = append(result, sqlReplaceAll(q))
+	}
+	return result
 }
 
 func sqlCommonGetShareByID(shareID, username string, dbHandle sqlQuerier) (Share, error) {
@@ -576,9 +588,8 @@ func sqlCommonDumpIPListEntries(dbHandle *sql.DB) ([]IPListEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	if count > ipListMemoryLimit {
-		providerLog(logger.LevelInfo, "IP lists excluded from dump, too many entries: %d", count)
-		return nil, nil
+	if count > ipListDumpLimit {
+		return nil, errTooManyIPListEntries(count)
 	}
 	entries := make([]IPListEntry, 0, 100)
 	ctx, cancel := context.WithTimeout(context.Background(), longSQLQueryTimeout)
@@ -678,19 +689,18 @@ func sqlCommonGetListEntriesForIP(ip string, listType IPListType, dbHandle sqlQu
 	defer cancel()
 
 	var rows *sql.Rows
-	var err error
 
 	entries := make([]IPListEntry, 0, 2)
+	ipAddr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return entries, fmt.Errorf("invalid ip address %s", ip)
+	}
 	if config.Driver == PGSQLDataProviderName || config.Driver == CockroachDataProviderName {
-		rows, err = dbHandle.QueryContext(ctx, getIPListEntriesForIPQueryPg(), listType, ip)
+		rows, err = dbHandle.QueryContext(ctx, getIPListEntriesForIPQueryPg(), listType, ipAddr.Unmap().String())
 		if err != nil {
 			return entries, err
 		}
 	} else {
-		ipAddr, err := netip.ParseAddr(ip)
-		if err != nil {
-			return entries, fmt.Errorf("invalid ip address %s", ip)
-		}
 		var netType int
 		var ipBytes []byte
 		if ipAddr.Is4() || ipAddr.Is4In6() {
@@ -1647,10 +1657,7 @@ func sqlCommonGetRecentlyUpdatedUsers(after int64, dbHandle sqlQuerier) ([]User,
 }
 
 func sqlGetMaxUsersForQuotaCheckRange() int {
-	maxUsers := 50
-	if maxUsers > len(sqlPlaceholders) {
-		maxUsers = len(sqlPlaceholders)
-	}
+	maxUsers := min(50, len(sqlPlaceholders))
 	return maxUsers
 }
 
@@ -1724,6 +1731,42 @@ func sqlCommonGetUsersForQuotaCheck(toFetch map[string]bool, dbHandle sqlQuerier
 	return users, nil
 }
 
+func sqlCommonGetUsersAccountState(usernames []string, dbHandle sqlQuerier) ([]User, error) {
+	users := make([]User, 0, len(usernames))
+	for len(usernames) > 0 {
+		batch := usernames[:min(len(usernames), len(sqlPlaceholders))]
+		usernames = usernames[len(batch):]
+		if err := sqlCommonGetUsersAccountStateBatch(batch, dbHandle, &users); err != nil {
+			return nil, err
+		}
+	}
+	return users, nil
+}
+
+func sqlCommonGetUsersAccountStateBatch(usernames []string, dbHandle sqlQuerier, users *[]User) error {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultSQLQueryTimeout)
+	defer cancel()
+
+	queryArgs := make([]any, 0, len(usernames))
+	for _, username := range usernames {
+		queryArgs = append(queryArgs, username)
+	}
+	rows, err := dbHandle.QueryContext(ctx, getUsersAccountStateQuery(len(usernames)), queryArgs...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var user User
+		if err := rows.Scan(&user.Username, &user.Status, &user.ExpirationDate, &user.CreatedAt); err != nil {
+			return err
+		}
+		*users = append(*users, user)
+	}
+	return rows.Err()
+}
+
 func sqlCommonGetUsersRangeForQuotaCheck(usernames []string, dbHandle sqlQuerier) ([]User, error) {
 	users := make([]User, 0, len(usernames))
 	ctx, cancel := context.WithTimeout(context.Background(), defaultSQLQueryTimeout)
@@ -1744,11 +1787,15 @@ func sqlCommonGetUsersRangeForQuotaCheck(usernames []string, dbHandle sqlQuerier
 	for rows.Next() {
 		var user User
 		var filters []byte
+		var role sql.NullString
 		err = rows.Scan(&user.ID, &user.Username, &user.QuotaSize, &user.UsedQuotaSize, &user.TotalDataTransfer,
 			&user.UploadDataTransfer, &user.DownloadDataTransfer, &user.UsedUploadDataTransfer,
-			&user.UsedDownloadDataTransfer, &filters)
+			&user.UsedDownloadDataTransfer, &filters, &role)
 		if err != nil {
 			return users, err
+		}
+		if role.Valid {
+			user.Role = role.String
 		}
 		var userFilters UserFilters
 		err = json.Unmarshal(filters, &userFilters)
@@ -2565,7 +2612,8 @@ func sqlCommonClearUserGroupMapping(ctx context.Context, user *User, dbHandle sq
 
 func sqlCommonAddUserFolderMapping(ctx context.Context, user *User, folder *vfs.VirtualFolder, sortOrder int, dbHandle sqlQuerier) error {
 	q := getAddUserFolderMappingQuery()
-	_, err := dbHandle.ExecContext(ctx, q, folder.VirtualPath, folder.QuotaSize, folder.QuotaFiles, folder.Name, user.Username, sortOrder)
+	_, err := dbHandle.ExecContext(ctx, q, folder.VirtualPath, folder.QuotaSize, folder.QuotaFiles, folder.Subpath,
+		folder.Name, user.Username, sortOrder)
 	return err
 }
 
@@ -2579,7 +2627,8 @@ func sqlCommonAddGroupFolderMapping(ctx context.Context, group *Group, folder *v
 	dbHandle sqlQuerier,
 ) error {
 	q := getAddGroupFolderMappingQuery()
-	_, err := dbHandle.ExecContext(ctx, q, folder.VirtualPath, folder.QuotaSize, folder.QuotaFiles, folder.Name, group.Name, sortOrder)
+	_, err := dbHandle.ExecContext(ctx, q, folder.VirtualPath, folder.QuotaSize, folder.QuotaFiles, folder.Subpath,
+		folder.Name, group.Name, sortOrder)
 	return err
 }
 
@@ -2787,8 +2836,8 @@ func getUsersWithVirtualFolders(ctx context.Context, users []User, dbHandle sqlQ
 		var mappedPath, description sql.NullString
 		var fsConfig []byte
 		err = rows.Scan(&folder.ID, &folder.Name, &mappedPath, &folder.UsedQuotaSize, &folder.UsedQuotaFiles,
-			&folder.LastQuotaUpdate, &folder.VirtualPath, &folder.QuotaSize, &folder.QuotaFiles, &userID, &fsConfig,
-			&description)
+			&folder.LastQuotaUpdate, &folder.VirtualPath, &folder.QuotaSize, &folder.QuotaFiles, &folder.Subpath,
+			&userID, &fsConfig, &description)
 		if err != nil {
 			return users, err
 		}
@@ -2938,8 +2987,8 @@ func getGroupsWithVirtualFolders(ctx context.Context, groups []Group, dbHandle s
 		var mappedPath, description sql.NullString
 		var fsConfig []byte
 		err = rows.Scan(&folder.ID, &folder.Name, &mappedPath, &folder.UsedQuotaSize, &folder.UsedQuotaFiles,
-			&folder.LastQuotaUpdate, &folder.VirtualPath, &folder.QuotaSize, &folder.QuotaFiles, &groupID, &fsConfig,
-			&description)
+			&folder.LastQuotaUpdate, &folder.VirtualPath, &folder.QuotaSize, &folder.QuotaFiles, &folder.Subpath,
+			&groupID, &fsConfig, &description)
 		if err != nil {
 			return groups, err
 		}
@@ -3224,6 +3273,9 @@ func getAPIKeyWithRelatedFields(ctx context.Context, apiKey APIKey, dbHandle sql
 	if len(apiKeys) > 0 {
 		apiKey = apiKeys[0]
 	}
+	if (apiKey.userID > 0 && apiKey.User == "") || (apiKey.adminID > 0 && apiKey.Admin == "") {
+		return apiKey, util.NewRecordNotFoundError(fmt.Sprintf("the owner of API key %q does not exist", apiKey.KeyID))
+	}
 	return apiKey, nil
 }
 
@@ -3303,6 +3355,27 @@ func sqlCommonAddSession(session Session, dbHandle *sql.DB) error {
 	defer cancel()
 
 	q := getAddSessionQuery()
+	_, err = dbHandle.ExecContext(ctx, q, session.Key, data, session.Type, session.Timestamp)
+	return err
+}
+
+func sqlCommonAddUniqueSession(session Session, dbHandle *sql.DB) error {
+	if err := session.validate(); err != nil {
+		return err
+	}
+	data, err := json.Marshal(session.Data)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultSQLQueryTimeout)
+	defer cancel()
+
+	q := getDeleteExpiredSessionQuery()
+	_, err = dbHandle.ExecContext(ctx, q, session.Key, session.Type, util.GetTimeAsMsSinceEpoch(time.Now()))
+	if err != nil {
+		return err
+	}
+	q = getAddUniqueSessionQuery()
 	_, err = dbHandle.ExecContext(ctx, q, session.Key, data, session.Type, session.Timestamp)
 	return err
 }
@@ -4013,6 +4086,16 @@ func sqlCommonUpdateDatabaseVersion(ctx context.Context, dbHandle sqlQuerier, ve
 }
 
 func sqlCommonExecSQLAndUpdateDBVersion(dbHandle *sql.DB, sqlQueries []string, newVersion int, isUp bool) error {
+	return sqlCommonExecMigration(dbHandle, sqlQueries, newVersion, isUp, nil)
+}
+
+// sqlCommonExecMigration executes the given statements and records the new
+// schema version. isApplied, when set, reports whether a statement error means
+// that its effect is already in place: such statements are logged and skipped,
+// so a migration interrupted partway can be completed by running it again.
+func sqlCommonExecMigration(dbHandle *sql.DB, sqlQueries []string, newVersion int, isUp bool,
+	isApplied func(error) bool,
+) error {
 	ctx, cancel := context.WithTimeout(context.Background(), longSQLQueryTimeout)
 	defer cancel()
 
@@ -4045,7 +4128,10 @@ func sqlCommonExecSQLAndUpdateDBVersion(dbHandle *sql.DB, sqlQueries []string, n
 			}
 			_, err := tx.ExecContext(ctx, q)
 			if err != nil {
-				return err
+				if isApplied == nil || !isApplied(err) {
+					return err
+				}
+				providerLog(logger.LevelInfo, "skipping statement, already applied: %v", err)
 			}
 		}
 		if newVersion == 0 {

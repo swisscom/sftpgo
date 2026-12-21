@@ -1,4 +1,8 @@
+<<<<<<< HEAD
 FROM golang:1.26-trixie AS builder
+=======
+FROM golang:1.27-trixie AS builder
+>>>>>>> refs/upstream-tags/v2.8.0
 
 ENV GOFLAGS="-mod=readonly"
 

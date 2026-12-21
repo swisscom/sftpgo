@@ -17,19 +17,29 @@ package common
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/zip"
 	"github.com/rs/xid"
@@ -474,6 +484,74 @@ func TestGroupConditionPatterns(t *testing.T) {
 	}
 	assert.False(t, checkEventGroupConditionPatterns(groups, patterns))
 	assert.True(t, checkEventGroupConditionPatterns(groups, inversePatterns))
+	assert.False(t, checkEventGroupConditionPatterns(nil, patterns))
+	assert.True(t, checkEventGroupConditionPatterns(nil, inversePatterns))
+}
+
+func TestMixedConditionPatterns(t *testing.T) {
+	mixedPatterns := [][]dataprovider.ConditionPattern{
+		{
+			{
+				Pattern: "sales-*",
+			},
+			{
+				Pattern:      "sales-temp*",
+				InverseMatch: true,
+			},
+		},
+		{
+			{
+				Pattern:      "sales-temp*",
+				InverseMatch: true,
+			},
+			{
+				Pattern: "sales-*",
+			},
+		},
+	}
+	for _, patterns := range mixedPatterns {
+		assert.True(t, checkEventConditionPatterns("sales-anna", patterns))
+		assert.False(t, checkEventConditionPatterns("sales-temp1", patterns))
+		assert.False(t, checkEventConditionPatterns("mallory", patterns))
+
+		groups := []sdk.GroupMapping{
+			{
+				Name: "sales-eu",
+				Type: sdk.GroupTypePrimary,
+			},
+		}
+		assert.True(t, checkEventGroupConditionPatterns(groups, patterns))
+		groups = []sdk.GroupMapping{
+			{
+				Name: "dev",
+				Type: sdk.GroupTypePrimary,
+			},
+			{
+				Name: "sales-eu",
+				Type: sdk.GroupTypeSecondary,
+			},
+		}
+		assert.True(t, checkEventGroupConditionPatterns(groups, patterns))
+		groups = []sdk.GroupMapping{
+			{
+				Name: "sales-eu",
+				Type: sdk.GroupTypePrimary,
+			},
+			{
+				Name: "sales-temp",
+				Type: sdk.GroupTypeSecondary,
+			},
+		}
+		assert.False(t, checkEventGroupConditionPatterns(groups, patterns))
+		groups = []sdk.GroupMapping{
+			{
+				Name: "dev",
+				Type: sdk.GroupTypePrimary,
+			},
+		}
+		assert.False(t, checkEventGroupConditionPatterns(groups, patterns))
+		assert.False(t, checkEventGroupConditionPatterns(nil, patterns))
+	}
 }
 
 func TestEventManager(t *testing.T) {
@@ -1636,6 +1714,8 @@ func TestGetFileContent(t *testing.T) {
 	user.FsConfig.CryptConfig.Passphrase = kms.NewPlainSecret("pwd")
 	err = dataprovider.UpdateUser(&user, "", "", "")
 	assert.NoError(t, err)
+	err = conn.CloseFS()
+	assert.NoError(t, err)
 	conn = NewBaseConnection(xid.New().String(), protocolEventAction, "", "", user)
 	// the file is not encrypted so reading the encryption header will fail
 	files, err = getMailAttachments(conn, []string{"/file.txt"}, replacer)
@@ -1646,6 +1726,8 @@ func TestGetFileContent(t *testing.T) {
 		assert.Error(t, err)
 	}
 
+	err = conn.CloseFS()
+	assert.NoError(t, err)
 	err = dataprovider.DeleteUser(username, "", "", "")
 	assert.NoError(t, err)
 	err = os.RemoveAll(user.GetHomeDir())
@@ -2187,8 +2269,10 @@ func TestEstimateZipSizeErrors(t *testing.T) {
 	conn := NewBaseConnection("", ProtocolFTP, "", "", u)
 	_, _, _, _, err = getFileWriter(conn, "/missing/path/file.txt", -1)
 	assert.Error(t, err)
-	_, err = getSizeForPath(conn, "/missing", vfs.NewFileInfo("missing", true, 0, time.Now(), false))
+	_, err = getSizeForPath(conn, "/missing", vfs.NewFileInfo("missing", true, 0, time.Now(), false), 0)
 	assert.True(t, conn.IsNotExistError(err))
+	_, err = getSizeForPath(conn, "/", vfs.NewFileInfo("/", true, 0, time.Now(), false), util.MaxRecursion)
+	assert.ErrorIs(t, err, util.ErrRecursionTooDeep)
 	if runtime.GOOS != osWindows {
 		err = os.MkdirAll(filepath.Join(u.HomeDir, "d1", "d2", "sub"), os.ModePerm)
 		assert.NoError(t, err)
@@ -2196,11 +2280,13 @@ func TestEstimateZipSizeErrors(t *testing.T) {
 		assert.NoError(t, err)
 		err = os.Chmod(filepath.Join(u.HomeDir, "d1", "d2"), 0001)
 		assert.NoError(t, err)
-		size, err := estimateZipSize(conn, "/archive.zip", []string{"/d1"})
+		size, err := getZipSourcesSize(conn, "/archive.zip", []string{"/d1"})
 		assert.Error(t, err, "size %d", size)
 		err = os.Chmod(filepath.Join(u.HomeDir, "d1", "d2"), os.ModePerm)
 		assert.NoError(t, err)
 	}
+	err = conn.CloseFS()
+	assert.NoError(t, err)
 	err = dataprovider.DeleteUser(u.Username, "", "", "")
 	assert.NoError(t, err)
 	err = os.RemoveAll(u.GetHomeDir())
@@ -2338,6 +2424,189 @@ func TestMetadataReplacement(t *testing.T) {
 	data, err := io.ReadAll(reader)
 	require.NoError(t, err)
 	assert.Equal(t, `{"key":"value"} {\"key\":\"value\"}`, string(data))
+}
+
+func TestHTTPRuleActionBodyEscaping(t *testing.T) {
+	for cType, expected := range map[string]int{
+		"":                                    0,
+		"text/plain":                          0,
+		"application/json":                    1,
+		"Application/JSON; charset=utf-8":     1,
+		"text/json":                           1,
+		"application/vnd.api+json":            1,
+		"application/merge-patch+json ; a=b":  1,
+		"application/x-ndjson":                1,
+		"application/ndjson; charset=utf-8":   1,
+		"application/jsonl":                   1,
+		"application/x-jsonlines":             1,
+		"application/json-seq":                1,
+		"text/x-json":                         1,
+		"text/html; charset=utf-8":            2,
+		"application/x-www-form-urlencoded":   3,
+		"application/x-www-form-urlencoded; ": 3,
+		"application/xml":                     4,
+		"Text/XML; charset=utf-8":             4,
+		"application/soap+xml":                4,
+	} {
+		assert.Equal(t, expected, getBodyEscapeMode(cType), cType)
+	}
+	cr, lf, esc := string(rune(13)), string(rune(10)), string(rune(27))
+	params := &EventParams{
+		Name: "user",
+		// the object data is rendered without reloading the object for delete events
+		Event:       operationDelete,
+		VirtualPath: "/a</f><to>x&to=y z",
+		ObjectName:  `a</f><to>x&to=y z","b":"c'` + cr + lf + "d",
+		Metadata: map[string]string{
+			"k": "v=w&<x>",
+		},
+		Object: &dataprovider.Share{
+			Name:        "share",
+			Description: `d</d><x>&y=z","a":"b`,
+		},
+	}
+	replacer := strings.NewReplacer(params.getStringReplacements(true, 0)...)
+	getBody := func(cType, body string) string {
+		c := &dataprovider.EventActionHTTPConfig{
+			Method: http.MethodPost,
+			Headers: []dataprovider.KeyValue{
+				{
+					Key:   "content-type",
+					Value: cType,
+				},
+			},
+			Body: body,
+		}
+		reader, _, err := getHTTPRuleActionBody(c, replacer, nil, dataprovider.User{}, params, true)
+		require.NoError(t, err)
+		data, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		return string(data)
+	}
+	metadata, err := json.Marshal(params.Metadata)
+	require.NoError(t, err)
+	objectData, err := params.Object.RenderAsJSON(false)
+	require.NoError(t, err)
+	// URL encoded form
+	values, err := url.ParseQuery(getBody("application/x-www-form-urlencoded",
+		"to=a&f={{.ObjectName}}&p={{.EscapedVirtualPath}}&m={{.Metadata}}&s={{.MetadataString}}&o={{.ObjectData}}"))
+	require.NoError(t, err)
+	assert.Len(t, values, 6)
+	assert.Equal(t, []string{"a"}, values["to"])
+	assert.Equal(t, params.ObjectName, values.Get("f"))
+	assert.Equal(t, params.VirtualPath, values.Get("p"))
+	assert.Equal(t, string(metadata), values.Get("m"))
+	assert.Equal(t, util.JSONEscape(string(metadata)), values.Get("s"))
+	assert.Equal(t, string(objectData), values.Get("o"))
+	// XML
+	type xmlBody struct {
+		File     string `xml:"f"`
+		Attr     string `xml:"a,attr"`
+		Path     string `xml:"p"`
+		Metadata string `xml:"m"`
+		Object   string `xml:"o"`
+		Other    string `xml:"to"`
+	}
+	var xb xmlBody
+	err = xml.Unmarshal([]byte(getBody("text/xml",
+		`<b a="{{.ObjectName}}"><f>{{.ObjectName}}</f><p>{{.VirtualPath}}</p><m>{{.Metadata}}</m><o>{{.ObjectData}}</o></b>`)), &xb)
+	require.NoError(t, err)
+	assert.Equal(t, params.ObjectName, xb.File)
+	assert.Equal(t, params.ObjectName, xb.Attr)
+	assert.Equal(t, params.VirtualPath, xb.Path)
+	assert.Equal(t, string(metadata), xb.Metadata)
+	assert.Equal(t, string(objectData), xb.Object)
+	assert.Empty(t, xb.Other)
+	// characters not allowed in XML are replaced, the document stays valid
+	params.ObjectName = "x" + esc + string(rune(0)) + "y"
+	xmlReplacer := strings.NewReplacer(params.getStringReplacements(false, 4)...)
+	err = xml.Unmarshal([]byte(replaceWithReplacer("<b><f>{{.ObjectName}}</f></b>", xmlReplacer)), &xb)
+	require.NoError(t, err)
+	assert.Equal(t, "x"+string(utf8.RuneError)+string(utf8.RuneError)+"y", xb.File)
+	params.ObjectName = `a</f><to>x&to=y z","b":"c'` + cr + lf + "d"
+	// JSON
+	var jb map[string]any
+	err = json.Unmarshal([]byte(getBody("application/vnd.api+json",
+		`{"f":"{{.ObjectName}}","s":"{{.MetadataString}}","o":{{.ObjectData}}}`)), &jb)
+	require.NoError(t, err)
+	assert.Len(t, jb, 3)
+	assert.Equal(t, params.ObjectName, jb["f"])
+	assert.Equal(t, string(metadata), jb["s"])
+	assert.Equal(t, "share", jb["o"].(map[string]any)["name"])
+	// newline delimited JSON, a value cannot add records
+	lines := strings.Split(getBody("application/x-ndjson",
+		`{"index":{}}`+lf+`{"f":"{{.ObjectName}}","o":{{.ObjectData}}}`+lf), lf)
+	require.Len(t, lines, 3)
+	assert.Equal(t, `{"index":{}}`, lines[0])
+	assert.Empty(t, lines[2])
+	clear(jb)
+	err = json.Unmarshal([]byte(lines[1]), &jb)
+	require.NoError(t, err)
+	assert.Len(t, jb, 2)
+	assert.Equal(t, params.ObjectName, jb["f"])
+	assert.Equal(t, "share", jb["o"].(map[string]any)["name"])
+	// HTML
+	assert.Equal(t, "<p>"+html.EscapeString(params.ObjectName)+"</p>", getBody("text/html", "<p>{{.ObjectName}}</p>"))
+	// other content types receive the values as they are
+	assert.Equal(t, params.ObjectName, getBody("text/plain", "{{.ObjectName}}"))
+	// multipart parts follow the same rules
+	b := bytes.NewBuffer(nil)
+	m := multipart.NewWriter(b)
+	for _, part := range []struct {
+		cType string
+		body  string
+	}{
+		{"application/x-www-form-urlencoded", "f={{.ObjectName}}"},
+		{"application/cloudevents+json", `{"f":"{{.ObjectName}}"}`},
+		{"application/xml", "<f>{{.ObjectName}}</f>"},
+	} {
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Type", part.cType)
+		err = writeHTTPPart(m, dataprovider.HTTPPart{Name: "p", Body: part.body}, h, nil, replacer, params, true)
+		require.NoError(t, err)
+	}
+	require.NoError(t, m.Close())
+	mr := multipart.NewReader(b, m.Boundary())
+	readPart := func() []byte {
+		part, err := mr.NextPart()
+		require.NoError(t, err)
+		data, err := io.ReadAll(part)
+		require.NoError(t, err)
+		return data
+	}
+	values, err = url.ParseQuery(string(readPart()))
+	require.NoError(t, err)
+	assert.Len(t, values, 1)
+	assert.Equal(t, params.ObjectName, values.Get("f"))
+	jb = nil
+	err = json.Unmarshal(readPart(), &jb)
+	require.NoError(t, err)
+	assert.Len(t, jb, 1)
+	assert.Equal(t, params.ObjectName, jb["f"])
+	var partXML string
+	err = xml.Unmarshal(readPart(), &partXML)
+	require.NoError(t, err)
+	assert.Equal(t, params.ObjectName, partXML)
+}
+
+func TestObjectBaseNameReplacement(t *testing.T) {
+	for name, expected := range map[string]string{
+		"batch1.done": "batch1",
+		"archive":     "archive",
+		"a.tar.gz":    "a.tar",
+		"...done":     "...done",
+		"..done":      "..done",
+		".done":       ".done",
+		"...":         "...",
+		"..a.done":    "..a",
+	} {
+		params := &EventParams{
+			ObjectName: name,
+			Extension:  path.Ext(name),
+		}
+		replacer := strings.NewReplacer(params.getStringReplacements(false, 0)...)
+		assert.Equal(t, expected, replaceWithReplacer("{{.ObjectBaseName}}", replacer), name)
+	}
 }
 
 func TestUserInactivityCheck(t *testing.T) {
@@ -2508,4 +2777,496 @@ func TestUserInactivityCheck(t *testing.T) {
 	assert.Error(t, err)
 	err = dataprovider.DeleteUser(username2, "", "", "")
 	assert.Error(t, err)
+}
+
+func TestCompressSkipsArchiveByIdentity(t *testing.T) {
+	username := "test_compress_archive_identity"
+	homeDir := filepath.Join(os.TempDir(), username)
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username:    username,
+			HomeDir:     homeDir,
+			Status:      1,
+			Permissions: map[string][]string{"/": {dataprovider.PermAny}},
+		},
+	}
+	err := dataprovider.AddUser(&user, "", "", "")
+	require.NoError(t, err)
+	user, err = dataprovider.UserExists(username, "")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err = dataprovider.DeleteUser(username, "", "", "")
+		assert.NoError(t, err)
+		err = os.RemoveAll(homeDir)
+		assert.NoError(t, err)
+	})
+	require.NoError(t, os.MkdirAll(filepath.Join(homeDir, "dir"), os.ModePerm))
+	require.NoError(t, os.WriteFile(filepath.Join(homeDir, "dir", "f.txt"), []byte("content"), 0o666))
+	// the archive is reachable from the compressed directory through a hard link
+	require.NoError(t, os.WriteFile(filepath.Join(homeDir, "out.zip"), nil, 0o666))
+	require.NoError(t, os.Link(filepath.Join(homeDir, "out.zip"), filepath.Join(homeDir, "dir", "link.zip")))
+
+	err = executeCompressFsActionForUser(dataprovider.EventActionFsCompress{
+		Name:  "/out.zip",
+		Paths: []string{"/dir"},
+	}, strings.NewReplacer(), user)
+	require.NoError(t, err)
+
+	r, err := zip.OpenReader(filepath.Join(homeDir, "out.zip"))
+	require.NoError(t, err)
+	defer r.Close()
+	var names []string
+	for _, f := range r.File {
+		names = append(names, f.Name)
+	}
+	assert.ElementsMatch(t, []string{"dir/", "dir/f.txt"}, names)
+}
+
+func TestCheckFsPathConditionPatternsFolded(t *testing.T) {
+	patterns := []dataprovider.ConditionPattern{{Pattern: "/incoming/*.exe"}}
+	assert.False(t, checkFsPathConditionPatterns("/INCOMING/X.EXE", patterns, false))
+	assert.True(t, checkFsPathConditionPatterns("/INCOMING/X.EXE", patterns, true))
+	assert.False(t, checkFsPathConditionPatterns("/outgoing/x.exe", patterns, true))
+	patterns = []dataprovider.ConditionPattern{{Pattern: "/data/**/*.EXE"}}
+	assert.False(t, checkFsPathConditionPatterns("/data/a/x.exe", patterns, false))
+	assert.True(t, checkFsPathConditionPatterns("/DATA/a/x.exe", patterns, true))
+	// an inverse pattern excludes every spelling of what it names
+	patterns = []dataprovider.ConditionPattern{{Pattern: "/public/*", InverseMatch: true}}
+	assert.True(t, checkFsPathConditionPatterns("/PUBLIC/x", patterns, false))
+	assert.False(t, checkFsPathConditionPatterns("/PUBLIC/x", patterns, true))
+	// letters outside ASCII are matched as written
+	patterns = []dataprovider.ConditionPattern{{Pattern: "/dé/*"}}
+	assert.False(t, checkFsPathConditionPatterns("/DÉ/x", patterns, true))
+	assert.True(t, checkFsPathConditionPatterns("/Dé/x", patterns, true))
+	// a malformed pattern matches nothing
+	patterns = []dataprovider.ConditionPattern{{Pattern: "/data/["}}
+	assert.False(t, checkFsPathConditionPatterns("/data/x", patterns, true))
+	// the event carries the decision
+	r := eventRulesContainer{}
+	conditions := dataprovider.EventConditions{
+		FsEvents: []string{operationUpload},
+		Options: dataprovider.ConditionOptions{
+			FsPaths: []dataprovider.ConditionPattern{{Pattern: "/incoming/*.exe"}},
+		},
+	}
+	params := EventParams{Event: operationUpload, VirtualPath: "/INCOMING/X.EXE"}
+	assert.False(t, r.checkFsEventMatch(&conditions, &params))
+	params.foldNames = true
+	assert.True(t, r.checkFsEventMatch(&conditions, &params))
+}
+
+func TestCheckSamePathSameFile(t *testing.T) {
+	homeDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(homeDir, "f1"), []byte("content"), 0666))
+	require.NoError(t, os.WriteFile(filepath.Join(homeDir, "other"), []byte("other"), 0666))
+	require.NoError(t, os.Link(filepath.Join(homeDir, "f1"), filepath.Join(homeDir, "hardlink")))
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username:    util.GenerateUniqueID(),
+			HomeDir:     homeDir,
+			Permissions: map[string][]string{"/": {dataprovider.PermAny}},
+		},
+	}
+	conn := NewBaseConnection("", protocolEventAction, "", "", user)
+	defer conn.CloseFS()
+
+	err := conn.checkSamePath("/f1", "/f1")
+	assert.ErrorIs(t, err, conn.GetOpUnsupportedError())
+	err = conn.checkSamePath("/f1", "/hardlink")
+	assert.ErrorIs(t, err, conn.GetOpUnsupportedError())
+	assert.ErrorContains(t, err, "same file")
+	if err := os.Symlink("f1", filepath.Join(homeDir, "lnk")); err == nil {
+		err = conn.checkSamePath("/f1", "/lnk")
+		assert.ErrorContains(t, err, "same file")
+	}
+	assert.NoError(t, conn.checkSamePath("/f1", "/other"))
+	assert.NoError(t, conn.checkSamePath("/f1", "/missing"))
+	assert.NoError(t, conn.checkSamePath("/missing", "/f1"))
+}
+
+func TestCompressSourceIsArchive(t *testing.T) {
+	username := "test_compress_source_archive"
+	homeDir := filepath.Join(os.TempDir(), username)
+	user := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username:    username,
+			HomeDir:     homeDir,
+			Status:      1,
+			Permissions: map[string][]string{"/": {dataprovider.PermAny}},
+		},
+	}
+	err := dataprovider.AddUser(&user, "", "", "")
+	require.NoError(t, err)
+	user, err = dataprovider.UserExists(username, "")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err = dataprovider.DeleteUser(username, "", "", "")
+		assert.NoError(t, err)
+		err = os.RemoveAll(homeDir)
+		assert.NoError(t, err)
+	})
+	require.NoError(t, os.MkdirAll(homeDir, os.ModePerm))
+	content := []byte("report content")
+	require.NoError(t, os.WriteFile(filepath.Join(homeDir, "report.txt"), content, 0o666))
+	// the archive to create is another name of the file to compress
+	require.NoError(t, os.Link(filepath.Join(homeDir, "report.txt"), filepath.Join(homeDir, "out.zip")))
+
+	err = executeCompressFsActionForUser(dataprovider.EventActionFsCompress{
+		Name:  "/out.zip",
+		Paths: []string{"/report.txt"},
+	}, strings.NewReplacer(), user)
+	assert.ErrorIs(t, err, ErrOpUnsupported)
+	data, err := os.ReadFile(filepath.Join(homeDir, "report.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, content, data)
+}
+
+func TestEventSchedulerRecover(t *testing.T) {
+	startEventScheduler()
+	var ran atomic.Bool
+	id, err := eventScheduler.AddFunc("@every 1s", func() {
+		ran.Store(true)
+		panic("scheduled job panic")
+	})
+	require.NoError(t, err)
+	assert.Eventually(t, ran.Load, 3*time.Second, 50*time.Millisecond)
+	eventScheduler.Remove(id)
+	// the process keeps running and the scheduler keeps working
+	ran.Store(false)
+	id, err = eventScheduler.AddFunc("@every 1s", func() {
+		ran.Store(true)
+	})
+	require.NoError(t, err)
+	assert.Eventually(t, ran.Load, 3*time.Second, 50*time.Millisecond)
+	eventScheduler.Remove(id)
+}
+
+func TestSyncActionStopOnFailureSkipsAsyncActions(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, r.URL.Path)
+		mu.Unlock()
+		if r.URL.Path == "/check" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	getCalls := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(calls)
+	}
+	newAction := func(name, urlPath string, options dataprovider.EventActionOptions) dataprovider.EventAction {
+		action := dataprovider.EventAction{
+			BaseEventAction: dataprovider.BaseEventAction{
+				Name: name,
+				Type: dataprovider.ActionTypeHTTP,
+				Options: dataprovider.BaseEventActionOptions{
+					HTTPConfig: dataprovider.EventActionHTTPConfig{
+						Endpoint: server.URL + urlPath,
+						Method:   http.MethodGet,
+						Timeout:  5,
+					},
+				},
+			},
+			Options: options,
+		}
+		action.BaseEventAction.Options.SetEmptySecretsIfNil()
+		return action
+	}
+	rule := dataprovider.EventRule{
+		Name: "sync stop on failure",
+		Actions: []dataprovider.EventAction{
+			newAction("check", "/check", dataprovider.EventActionOptions{ExecuteSync: true, StopOnFailure: true}),
+			newAction("next", "/next", dataprovider.EventActionOptions{}),
+			newAction("failure", "/failure", dataprovider.EventActionOptions{IsFailureAction: true}),
+		},
+	}
+	err := executeSyncRulesActions([]dataprovider.EventRule{rule}, EventParams{})
+	assert.Error(t, err)
+	// failure actions are executed after the async ones, so once the failure
+	// action is executed the async actions, if any, were already executed
+	assert.Eventually(t, func() bool {
+		return slices.Contains(getCalls(), "/failure")
+	}, 3*time.Second, 50*time.Millisecond)
+	assert.Equal(t, []string{"/check", "/failure"}, getCalls())
+
+	// without "stop on failure" the async action must be executed
+	rule.Actions[0].Options.StopOnFailure = false
+	mu.Lock()
+	calls = nil
+	mu.Unlock()
+	err = executeSyncRulesActions([]dataprovider.EventRule{rule}, EventParams{})
+	assert.Error(t, err)
+	assert.Eventually(t, func() bool {
+		return slices.Contains(getCalls(), "/failure")
+	}, 3*time.Second, 50*time.Millisecond)
+	assert.Equal(t, []string{"/check", "/next", "/failure"}, getCalls())
+}
+
+func TestSyncRulesAsyncActionsConcurrencyLimit(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, r.URL.Path)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	countCalls := func(urlPath string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		count := 0
+		for _, c := range calls {
+			if c == urlPath {
+				count++
+			}
+		}
+		return count
+	}
+	newAction := func(name string, options dataprovider.EventActionOptions) dataprovider.EventAction {
+		action := dataprovider.EventAction{
+			BaseEventAction: dataprovider.BaseEventAction{
+				Name: name,
+				Type: dataprovider.ActionTypeHTTP,
+				Options: dataprovider.BaseEventActionOptions{
+					HTTPConfig: dataprovider.EventActionHTTPConfig{
+						Endpoint: server.URL + "/" + name,
+						Method:   http.MethodGet,
+						Timeout:  5,
+					},
+				},
+			},
+			Options: options,
+		}
+		action.BaseEventAction.Options.SetEmptySecretsIfNil()
+		return action
+	}
+	syncRule := dataprovider.EventRule{
+		Name: "sync only",
+		Actions: []dataprovider.EventAction{
+			newAction("sync", dataprovider.EventActionOptions{ExecuteSync: true}),
+			newAction("failure", dataprovider.EventActionOptions{IsFailureAction: true}),
+		},
+	}
+	rule := dataprovider.EventRule{
+		Name: "sync and async",
+		Actions: []dataprovider.EventAction{
+			newAction("sync", dataprovider.EventActionOptions{ExecuteSync: true}),
+			newAction("async", dataprovider.EventActionOptions{}),
+		},
+	}
+	idpRule := dataprovider.EventRule{
+		Name: "account check and failure",
+		Actions: []dataprovider.EventAction{
+			{
+				BaseEventAction: dataprovider.BaseEventAction{
+					Name: "check",
+					Type: dataprovider.ActionTypeIDPAccountCheck,
+				},
+			},
+			newAction("idpfailure", dataprovider.EventActionOptions{IsFailureAction: true}),
+		},
+	}
+	assert.False(t, hasRuleAsyncActions(&syncRule, nil, false))
+	assert.True(t, hasRuleAsyncActions(&syncRule, []string{"sync"}, true))
+	assert.True(t, hasRuleAsyncActions(&rule, nil, false))
+	assert.False(t, hasRuleAsyncActions(&rule, []string{"sync"}, true))
+
+	// take all the slots for the asynchronous tasks
+	for range cap(eventManager.concurrencyGuard) {
+		eventManager.addAsyncTask()
+	}
+	slotsReleased := false
+	releaseSlots := func() {
+		if !slotsReleased {
+			slotsReleased = true
+			for range cap(eventManager.concurrencyGuard) {
+				eventManager.removeAsyncTask()
+			}
+		}
+	}
+	defer releaseSlots()
+
+	// the sync actions are executed, the async and the failure ones have to
+	// wait for a free slot
+	numEvents := 5
+	for range numEvents {
+		err := executeSyncRulesActions([]dataprovider.EventRule{rule, syncRule}, EventParams{})
+		assert.NoError(t, err)
+	}
+	_, _, err := executeIDPAccountCheckRule(idpRule, EventParams{Event: "invalid"})
+	assert.Error(t, err)
+	time.Sleep(300 * time.Millisecond)
+	assert.Equal(t, 2*numEvents, countCalls("/sync"))
+	assert.Equal(t, 0, countCalls("/async"))
+	assert.Equal(t, 0, countCalls("/idpfailure"))
+
+	releaseSlots()
+	assert.Eventually(t, func() bool {
+		return countCalls("/async") == numEvents && countCalls("/idpfailure") == 1
+	}, 5*time.Second, 50*time.Millisecond)
+	assert.Equal(t, 0, countCalls("/failure"))
+}
+
+func TestVirtualPathBase64Placeholders(t *testing.T) {
+	params := EventParams{
+		Event:             operationRename,
+		VirtualPath:       "/file" + string([]byte{0xff}) + "+.txt",
+		VirtualTargetPath: "/target dir/file.txt",
+	}
+	for _, escapeMode := range []int{0, 1, 2, 3, 4} {
+		replacer := strings.NewReplacer(params.getStringReplacements(false, escapeMode)...)
+		result := replacer.Replace("{{.VirtualPathBase64}}|{{.VirtualTargetPathBase64}}")
+		if escapeMode == 3 {
+			result, _ = url.QueryUnescape(result)
+		}
+		values := strings.Split(result, "|")
+		require.Len(t, values, 2)
+		decoded, err := base64.StdEncoding.DecodeString(values[0])
+		assert.NoError(t, err)
+		assert.Equal(t, params.VirtualPath, string(decoded))
+		decoded, err = base64.StdEncoding.DecodeString(values[1])
+		assert.NoError(t, err)
+		assert.Equal(t, params.VirtualTargetPath, string(decoded))
+	}
+}
+
+func TestZipReadLimits(t *testing.T) {
+	u := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username:  "zip_limits_user",
+			HomeDir:   filepath.Join(os.TempDir(), "zip_limits_user"),
+			Status:    1,
+			QuotaSize: 10 * 1024 * 1024,
+			Permissions: map[string][]string{
+				"/": {dataprovider.PermAny},
+			},
+		},
+	}
+	err := dataprovider.AddUser(&u, "", "", "")
+	require.NoError(t, err)
+	u, err = dataprovider.GetUserWithGroupSettings(u.Username, "")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Join(u.GetHomeDir(), "src"), os.ModePerm))
+	data := make([]byte, 65536)
+	_, err = rand.Read(data)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(u.GetHomeDir(), "src", "a.bin"), data, 0666))
+	conn := NewBaseConnection("", protocolEventAction, "", "", u)
+	modTime := time.Now()
+	// the read budget is enforced
+	wr := &zipWriterWrapper{
+		Name:    "/archive.zip",
+		Writer:  zip.NewWriter(io.Discard),
+		Entries: map[string]bool{},
+		MaxSize: 1000,
+	}
+	err = addFileToZip(wr, conn, "/src/a.bin", "a.bin", modTime, int64(len(data)))
+	assert.ErrorContains(t, err, "exceed")
+	// an entry is read up to its listed size
+	buf := bytes.NewBuffer(nil)
+	wr = &zipWriterWrapper{
+		Name:    "/archive.zip",
+		Writer:  zip.NewWriter(buf),
+		Entries: map[string]bool{},
+		MaxSize: int64(len(data)),
+	}
+	err = addFileToZip(wr, conn, "/src/a.bin", "a.bin", modTime, 100)
+	assert.NoError(t, err)
+	assert.NoError(t, wr.Writer.Close())
+	assert.Equal(t, int64(100), wr.ReadSize)
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if assert.NoError(t, err) && assert.Len(t, zr.File, 1) {
+		assert.Equal(t, uint64(100), zr.File[0].UncompressedSize64)
+	}
+	// the archive itself, renamed into a source path, is read once and the
+	// archive stays within the budget
+	writer, numFiles, truncatedSize, cancelFn, err := getFileWriter(conn, "/src/z.bin", -1)
+	require.NoError(t, err)
+	defer cancelFn()
+	wr = &zipWriterWrapper{
+		Name:    "/archive.zip",
+		Writer:  zip.NewWriter(writer),
+		Entries: map[string]bool{},
+		MaxSize: 3 * int64(len(data)),
+	}
+	err = addZipEntry(wr, conn, "/src/a.bin", "/src", nil, 0)
+	assert.NoError(t, err)
+	assert.NoError(t, wr.Writer.Flush())
+	err = addZipEntry(wr, conn, "/src/z.bin", "/src", nil, 0)
+	assert.NoError(t, err)
+	assert.NoError(t, wr.Writer.Close())
+	err = closeWriterAndUpdateQuota(writer, conn, "/src/z.bin", "", numFiles, truncatedSize, nil, operationUpload, time.Now())
+	assert.NoError(t, err)
+	info, err := os.Stat(filepath.Join(u.GetHomeDir(), "src", "z.bin"))
+	if assert.NoError(t, err) {
+		assert.Less(t, info.Size(), 3*int64(len(data)))
+	}
+	assert.LessOrEqual(t, wr.ReadSize, wr.MaxSize)
+
+	assert.NoError(t, conn.CloseFS())
+	err = dataprovider.DeleteUser(u.Username, "", "", "")
+	assert.NoError(t, err)
+	assert.NoError(t, os.RemoveAll(u.GetHomeDir()))
+}
+
+func TestFileWriterQuota(t *testing.T) {
+	u := dataprovider.User{
+		BaseUser: sdk.BaseUser{
+			Username:  "file_writer_quota_user",
+			HomeDir:   filepath.Join(os.TempDir(), "file_writer_quota_user"),
+			Status:    1,
+			QuotaSize: 10 * 1024 * 1024,
+			Permissions: map[string][]string{
+				"/": {dataprovider.PermAny},
+			},
+		},
+	}
+	err := dataprovider.AddUser(&u, "", "", "")
+	require.NoError(t, err)
+	u, err = dataprovider.GetUserWithGroupSettings(u.Username, "")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(u.GetHomeDir(), os.ModePerm))
+	conn := NewBaseConnection("", protocolEventAction, "", "", u)
+	checkQuota := func(files int, size int64) {
+		usedFiles, usedSize, _, _, err := dataprovider.GetUsedQuota(u.Username)
+		assert.NoError(t, err)
+		assert.Equal(t, files, usedFiles)
+		assert.Equal(t, size, usedSize)
+	}
+	// the written bytes are charged even if the file is renamed before the close
+	writer, numFiles, truncatedSize, cancelFn, err := getFileWriter(conn, "/file.txt", -1)
+	require.NoError(t, err)
+	_, err = io.Copy(writer, bytes.NewReader(make([]byte, 100)))
+	assert.NoError(t, err)
+	err = os.Rename(filepath.Join(u.GetHomeDir(), "file.txt"), filepath.Join(u.GetHomeDir(), "renamed.txt"))
+	assert.NoError(t, err)
+	err = closeWriterAndUpdateQuota(writer, conn, "/file.txt", "", numFiles, truncatedSize, nil, operationUpload, time.Now())
+	assert.NoError(t, err)
+	cancelFn()
+	checkQuota(1, 100)
+	// a partial copy removed after an error is not charged
+	writer, numFiles, truncatedSize, cancelFn, err = getFileWriter(conn, "/copy.txt", -1)
+	require.NoError(t, err)
+	_, err = writer.Write(make([]byte, 50))
+	assert.NoError(t, err)
+	err = closeWriterAndUpdateQuota(writer, conn, "/renamed.txt", "/copy.txt", numFiles, truncatedSize,
+		errors.New("copy error"), operationCopy, time.Now())
+	assert.Error(t, err)
+	cancelFn()
+	assert.NoFileExists(t, filepath.Join(u.GetHomeDir(), "copy.txt"))
+	checkQuota(1, 100)
+
+	assert.NoError(t, conn.CloseFS())
+	err = dataprovider.DeleteUser(u.Username, "", "", "")
+	assert.NoError(t, err)
+	assert.NoError(t, os.RemoveAll(u.GetHomeDir()))
 }

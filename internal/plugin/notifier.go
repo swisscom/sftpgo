@@ -23,6 +23,8 @@ import (
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-plugin"
 	"github.com/sftpgo/sdk/plugin/notifier"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/drakkan/sftpgo/v2/internal/logger"
 )
@@ -80,7 +82,6 @@ func (p *notifierPlugin) cleanup() {
 }
 
 func (p *notifierPlugin) initialize() error {
-	killProcess(p.config.Cmd)
 	logger.Debug(logSender, "", "create new notifier plugin %q", p.config.Cmd)
 	if !p.config.NotifierOptions.hasActions() {
 		return fmt.Errorf("no actions defined for the notifier plugin %q", p.config.Cmd)
@@ -89,10 +90,11 @@ func (p *notifierPlugin) initialize() error {
 	if err != nil {
 		return err
 	}
+	cmd := p.config.getCommand()
 	client := plugin.NewClient(&plugin.ClientConfig{
 		HandshakeConfig: notifier.Handshake,
 		Plugins:         notifier.PluginMap,
-		Cmd:             p.config.getCommand(),
+		Cmd:             cmd,
 		SkipHostEnv:     true,
 		AllowedProtocols: []plugin.Protocol{
 			plugin.ProtocolGRPC,
@@ -113,6 +115,7 @@ func (p *notifierPlugin) initialize() error {
 		logger.Debug(logSender, "", "unable to get rpc client for plugin %q: %v", p.config.Cmd, err)
 		return err
 	}
+	tieToHost(cmd)
 	raw, err := rpcClient.Dispense(notifier.PluginName)
 	if err != nil {
 		logger.Debug(logSender, "", "unable to get plugin %v from rpc client for command %q: %v",
@@ -203,7 +206,7 @@ func (p *notifierPlugin) sendFsEvent(ev *notifier.FsEvent) {
 }
 
 func (p *notifierPlugin) sendProviderEvent(ev *notifier.ProviderEvent, object Renderer) {
-	go func(event *notifier.ProviderEvent) {
+	go func(event notifier.ProviderEvent) {
 		Handler.addTask()
 		defer Handler.removeTask()
 
@@ -216,13 +219,20 @@ func (p *notifierPlugin) sendProviderEvent(ev *notifier.ProviderEvent, object Re
 			}
 		}
 
-		if err := p.notifier.NotifyProviderEvent(event); err != nil {
+		err := p.notifier.NotifyProviderEvent(&event)
+		if status.Code(err) == codes.ResourceExhausted && len(event.ObjectData) > 0 {
+			logger.Warn(logSender, "", "provider event for %s %q refused by plugin %v, size: %d, sending it without the object data: %v",
+				event.ObjectType, event.ObjectName, p.config.Cmd, len(event.ObjectData), err)
+			event.ObjectData = nil
+			err = p.notifier.NotifyProviderEvent(&event)
+		}
+		if err != nil {
 			logger.Warn(logSender, "", "unable to send user action notification to plugin %v: %v", p.config.Cmd, err)
 			if p.canQueueEvent(event.Timestamp) {
-				p.queueProviderEvent(event)
+				p.queueProviderEvent(&event)
 			}
 		}
-	}(ev)
+	}(*ev)
 }
 
 func (p *notifierPlugin) sendLogEvent(ev *notifier.LogEvent) {

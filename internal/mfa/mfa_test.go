@@ -15,6 +15,7 @@
 package mfa
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -94,6 +95,11 @@ func TestMFAConfig(t *testing.T) {
 	match, err = ValidateTOTPPasscode(configName1, passcode, key.Secret())
 	assert.ErrorIs(t, err, errPasscodeUsed)
 	assert.False(t, match)
+	for _, p := range []string{passcode + " ", " " + passcode, passcode + "\u00a0", "\t" + passcode + "\n"} {
+		match, err = ValidateTOTPPasscode(configName1, p, key.Secret())
+		assert.ErrorIs(t, err, errPasscodeUsed)
+		assert.False(t, match)
+	}
 
 	passcode, err = generatePasscode(key.Secret(), otp.AlgorithmSHA256)
 	assert.NoError(t, err)
@@ -118,6 +124,17 @@ func TestValidateTOTPSecret(t *testing.T) {
 	// not a valid base32 string
 	err = ValidateTOTPSecret("not base32 @@@")
 	assert.ErrorContains(t, err, "invalid secret encoding")
+<<<<<<< HEAD
+=======
+}
+
+func TestUsedPasscodeKey(t *testing.T) {
+	key := usedPasscodeKey(strings.Repeat("A", 1024*1024), "123456")
+	assert.Len(t, key, 64)
+	assert.Equal(t, key, usedPasscodeKey(strings.Repeat("A", 1024*1024), "123456"))
+	assert.NotEqual(t, key, usedPasscodeKey(strings.Repeat("A", 1024*1024)+" ", "123456"))
+	assert.NotEqual(t, usedPasscodeKey("AB", "C"), usedPasscodeKey("A", "BC"))
+>>>>>>> refs/upstream-tags/v2.8.0
 }
 
 func TestCleanupPasscodes(t *testing.T) {

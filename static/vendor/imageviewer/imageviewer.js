@@ -1,8 +1,15 @@
 /*
  * Minimal image viewer - zero dependencies, CSP-safe
+<<<<<<< HEAD
  * Usage: ImageViewer.open(items, index)
  *   items: [{src: 'url', name: 'filename'}, ...]
  *   index: starting index
+=======
+ * Usage: ImageViewer.open(items, index, options)
+ *   items: [{src: 'url', name: 'filename'}, ...]
+ *   index: starting index
+ *   options.labels: button names {zoomIn, zoomOut, close, previous, next}, English by default
+>>>>>>> refs/upstream-tags/v2.8.0
  *
  * While open, exposes --iv-scrollbar-width on <html>. Fixed elements that
  * would otherwise jump when the page scrollbar is hidden can compensate via:
@@ -13,6 +20,11 @@
 
     var overlay, imgEl, captionEl, counterEl, zoomInBtn, zoomOutBtn;
     var prevBtn, nextBtn, closeBtn, container, spinnerEl;
+<<<<<<< HEAD
+=======
+    var labels = { zoomIn: 'Zoom in', zoomOut: 'Zoom out', close: 'Close', previous: 'Previous', next: 'Next' };
+    var returnFocus = null;
+>>>>>>> refs/upstream-tags/v2.8.0
     var items = [];
     var currentIndex = 0;
     var scale = 1;
@@ -57,14 +69,35 @@
     function createElement(tag, className, parent) {
         var el = document.createElement(tag);
         if (className) el.className = className;
+<<<<<<< HEAD
+=======
+        if (tag === 'button') el.type = 'button';
+>>>>>>> refs/upstream-tags/v2.8.0
         if (parent) parent.appendChild(el);
         return el;
     }
 
+<<<<<<< HEAD
+=======
+    function applyLabels() {
+        zoomInBtn.setAttribute('aria-label', labels.zoomIn);
+        zoomOutBtn.setAttribute('aria-label', labels.zoomOut);
+        closeBtn.setAttribute('aria-label', labels.close);
+        prevBtn.setAttribute('aria-label', labels.previous);
+        nextBtn.setAttribute('aria-label', labels.next);
+    }
+
+>>>>>>> refs/upstream-tags/v2.8.0
     function buildDOM() {
         if (overlay) return;
 
         overlay = createElement('div', 'iv-overlay');
+<<<<<<< HEAD
+=======
+        overlay.setAttribute('role', 'dialog');
+        overlay.setAttribute('aria-modal', 'true');
+        overlay.setAttribute('aria-labelledby', 'iv-caption');
+>>>>>>> refs/upstream-tags/v2.8.0
 
         var toolbar = createElement('div', 'iv-toolbar', overlay);
         counterEl = createElement('span', 'iv-counter', toolbar);
@@ -72,17 +105,26 @@
         spacer.style.flex = '1';
 
         zoomInBtn = createElement('button', 'iv-btn iv-btn-zoom', toolbar);
+<<<<<<< HEAD
         zoomInBtn.setAttribute('aria-label', 'Zoom in');
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
         zoomInBtn.innerHTML = '&#x2b;';
         zoomInBtn.addEventListener('click', function() { zoomBy(zoomStep); });
 
         zoomOutBtn = createElement('button', 'iv-btn iv-btn-zoom', toolbar);
+<<<<<<< HEAD
         zoomOutBtn.setAttribute('aria-label', 'Zoom out');
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
         zoomOutBtn.innerHTML = '&#x2212;';
         zoomOutBtn.addEventListener('click', function() { zoomBy(1 / zoomStep); });
 
         closeBtn = createElement('button', 'iv-btn iv-btn-close', toolbar);
+<<<<<<< HEAD
         closeBtn.setAttribute('aria-label', 'Close');
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
         closeBtn.innerHTML = '&#x2715;';
         closeBtn.addEventListener('click', close);
 
@@ -92,16 +134,26 @@
         imgEl.setAttribute('draggable', 'false');
 
         prevBtn = createElement('button', 'iv-btn iv-btn-prev', overlay);
+<<<<<<< HEAD
         prevBtn.setAttribute('aria-label', 'Previous');
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
         prevBtn.innerHTML = '&#x276E;';
         prevBtn.addEventListener('click', function() { navigate(-1); });
 
         nextBtn = createElement('button', 'iv-btn iv-btn-next', overlay);
+<<<<<<< HEAD
         nextBtn.setAttribute('aria-label', 'Next');
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
         nextBtn.innerHTML = '&#x276F;';
         nextBtn.addEventListener('click', function() { navigate(1); });
 
         captionEl = createElement('div', 'iv-caption', overlay);
+<<<<<<< HEAD
+=======
+        captionEl.id = 'iv-caption';
+>>>>>>> refs/upstream-tags/v2.8.0
 
         overlay.addEventListener('click', function(e) {
             if (Date.now() < suppressClickUntil) return;
@@ -427,6 +479,10 @@
             imgEl.style.opacity = '1';
             spinnerEl.style.display = 'none';
         };
+<<<<<<< HEAD
+=======
+        imgEl.alt = item.name || '';
+>>>>>>> refs/upstream-tags/v2.8.0
         imgEl.src = item.src;
         if (imgEl.complete && imgEl.naturalWidth > 0) {
             imgEl.style.opacity = '1';
@@ -448,11 +504,33 @@
         showItem(newIndex);
     }
 
+<<<<<<< HEAD
+=======
+    // Tab cycles through the visible buttons: the page behind the overlay is unreachable
+    function trapFocus(e) {
+        var buttons = Array.prototype.filter.call(overlay.querySelectorAll('button'), function(b) {
+            return b.offsetParent !== null && !b.disabled;
+        });
+        if (!buttons.length) return;
+        var idx = buttons.indexOf(document.activeElement);
+        var next = e.shiftKey ? idx - 1 : idx + 1;
+        if (idx === -1) next = 0;
+        if (next < 0) next = buttons.length - 1;
+        if (next >= buttons.length) next = 0;
+        e.preventDefault();
+        buttons[next].focus();
+    }
+
+>>>>>>> refs/upstream-tags/v2.8.0
     function onKeyDown(e) {
         switch (e.key) {
             case 'Escape': close(); break;
             case 'ArrowLeft': navigate(-1); break;
             case 'ArrowRight': navigate(1); break;
+<<<<<<< HEAD
+=======
+            case 'Tab': trapFocus(e); break;
+>>>>>>> refs/upstream-tags/v2.8.0
         }
     }
 
@@ -460,12 +538,26 @@
         return window.innerWidth - document.documentElement.clientWidth;
     }
 
+<<<<<<< HEAD
     function open(itemList, startIndex) {
         buildDOM();
         items = itemList || [];
         if (!items.length) return;
 
         if (!isOpen) {
+=======
+    function open(itemList, startIndex, options) {
+        buildDOM();
+        items = itemList || [];
+        if (!items.length) return;
+        if (options && options.labels) {
+            Object.assign(labels, options.labels);
+        }
+        applyLabels();
+
+        if (!isOpen) {
+            returnFocus = document.activeElement;
+>>>>>>> refs/upstream-tags/v2.8.0
             savedBodyOverflow = document.body.style.overflow;
             savedBodyPaddingRight = document.body.style.paddingRight;
             scrollbarWidth = getScrollbarWidth();
@@ -482,6 +574,10 @@
         }
         overlay.classList.add('iv-visible');
         showItem(clamp(startIndex || 0, 0, items.length - 1));
+<<<<<<< HEAD
+=======
+        closeBtn.focus();
+>>>>>>> refs/upstream-tags/v2.8.0
     }
 
     function close() {
@@ -511,6 +607,13 @@
         lastTapTime = 0;
         suppressClickUntil = 0;
         isOpen = false;
+<<<<<<< HEAD
+=======
+        if (returnFocus && returnFocus.isConnected) {
+            returnFocus.focus();
+        }
+        returnFocus = null;
+>>>>>>> refs/upstream-tags/v2.8.0
     }
 
     window.ImageViewer = {

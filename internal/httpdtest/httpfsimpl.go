@@ -31,7 +31,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/render"
-	"github.com/shirou/gopsutil/v3/disk"
+	"github.com/shirou/gopsutil/v4/disk"
 
 	"github.com/drakkan/sftpgo/v2/internal/util"
 )
@@ -478,7 +478,7 @@ func (fs *httpFsImpl) configureRouter() {
 	fs.router = chi.NewRouter()
 	fs.router.Use(middleware.Recoverer)
 
-	fs.router.Get(statPath+"/{name}", fs.stat) //nolint:goconst
+	fs.router.Get(statPath+"/{name}", fs.stat)
 	fs.router.Get(openPath+"/{name}", fs.open)
 	fs.router.Post(createPath+"/{name}", fs.create)
 	fs.router.Patch(renamePath+"/{name}", fs.rename)

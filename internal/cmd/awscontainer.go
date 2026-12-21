@@ -23,11 +23,19 @@ import (
 
 func addAWSContainerFlags(cmd *cobra.Command) {
 	viper.SetDefault("disable_aws_installation_code", false)
+<<<<<<< HEAD
 	_ = viper.BindEnv("disable_aws_installation_code", "SFTPGO_DISABLE_AWS_INSTALLATION_CODE")
+=======
+	viper.BindEnv("disable_aws_installation_code", "SFTPGO_DISABLE_AWS_INSTALLATION_CODE") //nolint:errcheck
+>>>>>>> refs/upstream-tags/v2.8.0
 	cmd.Flags().BoolVar(&disableAWSInstallationCode, "disable-aws-installation-code", viper.GetBool("disable_aws_installation_code"),
 		`Disable installation code for the AWS container.
 This flag can be set using
 SFTPGO_DISABLE_AWS_INSTALLATION_CODE env var too.
 `)
+<<<<<<< HEAD
 	_ = viper.BindPFlag("disable_aws_installation_code", cmd.Flags().Lookup("disable-aws-installation-code"))
+=======
+	viper.BindPFlag("disable_aws_installation_code", cmd.Flags().Lookup("disable-aws-installation-code")) //nolint:errcheck
+>>>>>>> refs/upstream-tags/v2.8.0
 }

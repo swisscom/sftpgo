@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -192,6 +193,7 @@ const (
 		"CREATE INDEX `{{prefix}}ip_lists_updated_at_idx` ON `{{ip_lists}}` (`updated_at`);" +
 		"CREATE INDEX `{{prefix}}ip_lists_deleted_at_idx` ON `{{ip_lists}}` (`deleted_at`);" +
 		"CREATE INDEX `{{prefix}}ip_lists_first_last_idx` ON `{{ip_lists}}` (`first`, `last`);" +
+<<<<<<< HEAD
 		"INSERT INTO {{schema_version}} (version) VALUES (29);"
 	mysqlV30SQL     = "ALTER TABLE `{{shares}}` ADD COLUMN `options` longtext NULL;"
 	mysqlV30DownSQL = "ALTER TABLE `{{shares}}` DROP COLUMN `options`;"
@@ -221,6 +223,79 @@ const (
 		"ALTER TABLE `{{users_folders_mapping}}` DROP COLUMN `sort_order`; " +
 		"ALTER TABLE `{{groups_folders_mapping}}` DROP COLUMN `sort_order`; " +
 		"ALTER TABLE `{{admins_groups_mapping}}` DROP COLUMN `sort_order`; "
+=======
+		"INSERT INTO {{schema_version}} (version) VALUES (33);"
+	mysqlV34SQL = "CREATE TABLE `{{shares_groups_mapping}}` (`id` integer AUTO_INCREMENT NOT NULL PRIMARY KEY," +
+		"`share_id` integer NOT NULL, `group_id` integer NOT NULL, `permissions` integer NOT NULL," +
+		"`sort_order` integer NOT NULL," +
+		"CONSTRAINT `{{prefix}}unique_share_group_mapping` UNIQUE (`share_id`, `group_id`)," +
+		"CONSTRAINT `{{prefix}}shares_groups_mapping_share_id_fk` FOREIGN KEY (`share_id`) REFERENCES `{{shares}}` (`id`) ON DELETE CASCADE," +
+		"CONSTRAINT `{{prefix}}shares_groups_mapping_group_id_fk` FOREIGN KEY (`group_id`) REFERENCES `{{groups}}` (`id`) ON DELETE CASCADE); " +
+		"CREATE INDEX `{{prefix}}shares_groups_mapping_sort_order_idx` ON `{{shares_groups_mapping}}` (`sort_order`); " +
+		"CREATE INDEX `{{prefix}}shares_groups_mapping_share_id_idx` ON `{{shares_groups_mapping}}` (`share_id`); " +
+		"CREATE INDEX `{{prefix}}shares_groups_mapping_group_id_idx` ON `{{shares_groups_mapping}}` (`group_id`);"
+	mysqlV34DownSQL = "DROP TABLE IF EXISTS `{{shares_groups_mapping}}`;"
+	mysqlV35SQL     = "ALTER TABLE `{{users_folders_mapping}}` ADD COLUMN `exposed_subpaths` longtext NULL, " +
+		"ADD COLUMN `subpath` varchar(191) DEFAULT '' NOT NULL, " +
+		"DROP INDEX `{{prefix}}unique_user_folder_mapping`, " +
+		"ADD CONSTRAINT `{{prefix}}unique_user_folder_mapping` UNIQUE (`user_id`, `folder_id`, `subpath`);" +
+		"ALTER TABLE `{{groups_folders_mapping}}` ADD COLUMN `exposed_subpaths` longtext NULL, " +
+		"ADD COLUMN `subpath` varchar(191) DEFAULT '' NOT NULL, " +
+		"DROP INDEX `{{prefix}}unique_group_folder_mapping`, " +
+		"ADD CONSTRAINT `{{prefix}}unique_group_folder_mapping` UNIQUE (`group_id`, `folder_id`, `subpath`);"
+	mysqlV35DownSQL = "ALTER TABLE `{{users_folders_mapping}}` DROP INDEX `{{prefix}}unique_user_folder_mapping`, " +
+		"ADD CONSTRAINT `{{prefix}}unique_user_folder_mapping` UNIQUE (`user_id`, `folder_id`), " +
+		"DROP COLUMN `subpath`, DROP COLUMN `exposed_subpaths`;" +
+		"ALTER TABLE `{{groups_folders_mapping}}` DROP INDEX `{{prefix}}unique_group_folder_mapping`, " +
+		"ADD CONSTRAINT `{{prefix}}unique_group_folder_mapping` UNIQUE (`group_id`, `folder_id`), " +
+		"DROP COLUMN `subpath`, DROP COLUMN `exposed_subpaths`;"
+	mysqlV36SQL = "ALTER TABLE `{{groups}}` ADD COLUMN `role_id` integer NULL;" +
+		"ALTER TABLE `{{folders}}` ADD COLUMN `role_id` integer NULL;" +
+		"ALTER TABLE `{{groups}}` ADD CONSTRAINT `{{prefix}}groups_role_id_fk_roles_id` " +
+		"FOREIGN KEY (`role_id`) REFERENCES `{{roles}}`(`id`) ON DELETE NO ACTION;" +
+		"ALTER TABLE `{{folders}}` ADD CONSTRAINT `{{prefix}}folders_role_id_fk_roles_id` " +
+		"FOREIGN KEY (`role_id`) REFERENCES `{{roles}}`(`id`) ON DELETE NO ACTION;" +
+		"ALTER TABLE `{{roles}}` ADD COLUMN `resource_isolation` integer DEFAULT 0 NOT NULL;" +
+		"ALTER TABLE `{{roles}}` ADD COLUMN `settings` longtext NULL;" +
+		"ALTER TABLE `{{users_folders_mapping}}` DROP FOREIGN KEY `{{prefix}}users_folders_mapping_folder_id_fk_folders_id`;" +
+		"ALTER TABLE `{{users_folders_mapping}}` ADD CONSTRAINT `{{prefix}}users_folders_mapping_folder_id_fk_folders_id` " +
+		"FOREIGN KEY (`folder_id`) REFERENCES `{{folders}}` (`id`) ON DELETE NO ACTION;" +
+		"ALTER TABLE `{{groups_folders_mapping}}` DROP FOREIGN KEY `{{prefix}}groups_folders_mapping_folder_id_fk_folders_id`;" +
+		"ALTER TABLE `{{groups_folders_mapping}}` ADD CONSTRAINT `{{prefix}}groups_folders_mapping_folder_id_fk_folders_id` " +
+		"FOREIGN KEY (`folder_id`) REFERENCES `{{folders}}` (`id`) ON DELETE NO ACTION;" +
+		"ALTER TABLE `{{admins_groups_mapping}}` DROP FOREIGN KEY `{{prefix}}admins_groups_mapping_group_id_fk_groups_id`;" +
+		"ALTER TABLE `{{admins_groups_mapping}}` ADD CONSTRAINT `{{prefix}}admins_groups_mapping_group_id_fk_groups_id` " +
+		"FOREIGN KEY (`group_id`) REFERENCES `{{groups}}` (`id`) ON DELETE NO ACTION;" +
+		"ALTER TABLE `{{users}}` DROP FOREIGN KEY `{{prefix}}users_role_id_fk_roles_id`;" +
+		"ALTER TABLE `{{users}}` ADD CONSTRAINT `{{prefix}}users_role_id_fk_roles_id` " +
+		"FOREIGN KEY (`role_id`) REFERENCES `{{roles}}` (`id`) ON DELETE NO ACTION;"
+	mysqlV37SQL = "ALTER TABLE `{{users}}` ADD COLUMN `idp_identity` varchar(255) NULL;" +
+		"ALTER TABLE `{{admins}}` ADD COLUMN `idp_identity` varchar(255) NULL;" +
+		"CREATE UNIQUE INDEX `{{prefix}}users_idp_identity_idx` ON `{{users}}` (`idp_identity`);" +
+		"CREATE UNIQUE INDEX `{{prefix}}admins_idp_identity_idx` ON `{{admins}}` (`idp_identity`);"
+	mysqlV37DownSQL = "DROP INDEX `{{prefix}}users_idp_identity_idx` ON `{{users}}`;" +
+		"DROP INDEX `{{prefix}}admins_idp_identity_idx` ON `{{admins}}`;" +
+		"ALTER TABLE `{{users}}` DROP COLUMN `idp_identity`;" +
+		"ALTER TABLE `{{admins}}` DROP COLUMN `idp_identity`;"
+	mysqlV36DownSQL = "ALTER TABLE `{{groups}}` DROP FOREIGN KEY `{{prefix}}groups_role_id_fk_roles_id`;" +
+		"ALTER TABLE `{{folders}}` DROP FOREIGN KEY `{{prefix}}folders_role_id_fk_roles_id`;" +
+		"ALTER TABLE `{{groups}}` DROP COLUMN `role_id`;" +
+		"ALTER TABLE `{{folders}}` DROP COLUMN `role_id`;" +
+		"ALTER TABLE `{{roles}}` DROP COLUMN `settings`;" +
+		"ALTER TABLE `{{roles}}` DROP COLUMN `resource_isolation`;" +
+		"ALTER TABLE `{{users_folders_mapping}}` DROP FOREIGN KEY `{{prefix}}users_folders_mapping_folder_id_fk_folders_id`;" +
+		"ALTER TABLE `{{users_folders_mapping}}` ADD CONSTRAINT `{{prefix}}users_folders_mapping_folder_id_fk_folders_id` " +
+		"FOREIGN KEY (`folder_id`) REFERENCES `{{folders}}` (`id`) ON DELETE CASCADE;" +
+		"ALTER TABLE `{{groups_folders_mapping}}` DROP FOREIGN KEY `{{prefix}}groups_folders_mapping_folder_id_fk_folders_id`;" +
+		"ALTER TABLE `{{groups_folders_mapping}}` ADD CONSTRAINT `{{prefix}}groups_folders_mapping_folder_id_fk_folders_id` " +
+		"FOREIGN KEY (`folder_id`) REFERENCES `{{folders}}` (`id`) ON DELETE CASCADE;" +
+		"ALTER TABLE `{{admins_groups_mapping}}` DROP FOREIGN KEY `{{prefix}}admins_groups_mapping_group_id_fk_groups_id`;" +
+		"ALTER TABLE `{{admins_groups_mapping}}` ADD CONSTRAINT `{{prefix}}admins_groups_mapping_group_id_fk_groups_id` " +
+		"FOREIGN KEY (`group_id`) REFERENCES `{{groups}}` (`id`) ON DELETE CASCADE;" +
+		"ALTER TABLE `{{users}}` DROP FOREIGN KEY `{{prefix}}users_role_id_fk_roles_id`;" +
+		"ALTER TABLE `{{users}}` ADD CONSTRAINT `{{prefix}}users_role_id_fk_roles_id` " +
+		"FOREIGN KEY (`role_id`) REFERENCES `{{roles}}` (`id`) ON DELETE SET NULL;"
+>>>>>>> refs/upstream-tags/v2.8.0
 )
 
 // MySQLProvider defines the auth provider for MySQL/MariaDB database
@@ -406,6 +481,10 @@ func (p *MySQLProvider) getUsers(limit int, offset int, order, role string) ([]U
 
 func (p *MySQLProvider) getUsersForQuotaCheck(toFetch map[string]bool) ([]User, error) {
 	return sqlCommonGetUsersForQuotaCheck(toFetch, p.dbHandle)
+}
+
+func (p *MySQLProvider) getUsersAccountState(usernames []string) ([]User, error) {
+	return sqlCommonGetUsersAccountState(usernames, p.dbHandle)
 }
 
 func (p *MySQLProvider) dumpFolders() ([]vfs.BaseVirtualFolder, error) {
@@ -614,6 +693,10 @@ func (p *MySQLProvider) addSharedSession(session Session) error {
 	return sqlCommonAddSession(session, p.dbHandle)
 }
 
+func (p *MySQLProvider) addUniqueSharedSession(session Session) error {
+	return p.normalizeError(sqlCommonAddUniqueSession(session, p.dbHandle), -1)
+}
+
 func (p *MySQLProvider) deleteSharedSession(key string, sessionType SessionType) error {
 	return sqlCommonDeleteSession(key, sessionType, p.dbHandle)
 }
@@ -811,7 +894,11 @@ func (p *MySQLProvider) initializeDatabase() error {
 	providerLog(logger.LevelInfo, "creating initial database schema, version 29")
 	initialSQL := sqlReplaceAll(mysqlInitialSQL)
 
+<<<<<<< HEAD
 	return sqlCommonExecSQLAndUpdateDBVersion(p.dbHandle, strings.Split(initialSQL, ";"), 29, true)
+=======
+	return mysqlExecSQLAndUpdateDBVersion(p.dbHandle, strings.Split(initialSQL, ";"), 33, true)
+>>>>>>> refs/upstream-tags/v2.8.0
 }
 
 func (p *MySQLProvider) migrateDatabase() error {
@@ -829,6 +916,7 @@ func (p *MySQLProvider) migrateDatabase() error {
 		providerLog(logger.LevelError, "%v", err)
 		logger.ErrorToConsole("%v", err)
 		return err
+<<<<<<< HEAD
 	case version == 29:
 		return updateMySQLDatabaseFromV29(p.dbHandle)
 	case version == 30:
@@ -837,6 +925,16 @@ func (p *MySQLProvider) migrateDatabase() error {
 		return updateMySQLDatabaseFromV31(p.dbHandle)
 	case version == 32:
 		return updateMySQLDatabaseFromV32(p.dbHandle)
+=======
+	case version == 33:
+		return updateMySQLDatabaseFromV33(p.dbHandle)
+	case version == 34:
+		return updateMySQLDatabaseFromV34(p.dbHandle)
+	case version == 35:
+		return updateMySQLDatabaseFromV35(p.dbHandle)
+	case version == 36:
+		return updateMySQLDatabaseFromV36(p.dbHandle)
+>>>>>>> refs/upstream-tags/v2.8.0
 	default:
 		if version > sqlDatabaseVersion {
 			providerLog(logger.LevelError, "database schema version %d is newer than the supported one: %d", version,
@@ -859,6 +957,7 @@ func (p *MySQLProvider) revertDatabase(targetVersion int) error {
 	}
 
 	switch dbVersion.Version {
+<<<<<<< HEAD
 	case 30:
 		return downgradeMySQLDatabaseFromV30(p.dbHandle)
 	case 31:
@@ -867,22 +966,44 @@ func (p *MySQLProvider) revertDatabase(targetVersion int) error {
 		return downgradeMySQLDatabaseFromV32(p.dbHandle)
 	case 33:
 		return downgradeMySQLDatabaseFromV33(p.dbHandle)
+=======
+	case 34:
+		return downgradeMySQLDatabaseFromV34(p.dbHandle)
+	case 35:
+		return downgradeMySQLDatabaseFromV35(p.dbHandle)
+	case 36:
+		return downgradeMySQLDatabaseFromV36(p.dbHandle)
+	case 37:
+		return downgradeMySQLDatabaseFromV37(p.dbHandle)
+>>>>>>> refs/upstream-tags/v2.8.0
 	default:
 		return fmt.Errorf("database schema version not handled: %d", dbVersion.Version)
 	}
 }
 
+var mysqlAlreadyAppliedErrors = []uint16{1050, 1060, 1061, 1826, 1091}
+
+func isMySQLAlreadyApplied(err error) bool {
+	if mysqlErr, ok := errors.AsType[*mysql.MySQLError](err); ok {
+		return slices.Contains(mysqlAlreadyAppliedErrors, mysqlErr.Number)
+	}
+	return false
+}
+
+func mysqlExecSQLAndUpdateDBVersion(dbHandle *sql.DB, sqlQueries []string, newVersion int, isUp bool) error {
+	return sqlCommonExecMigration(dbHandle, sqlQueries, newVersion, isUp, isMySQLAlreadyApplied)
+}
+
 func (p *MySQLProvider) resetDatabase() error {
 	sql := sqlReplaceAll(mysqlResetSQL)
-	return sqlCommonExecSQLAndUpdateDBVersion(p.dbHandle, strings.Split(sql, ";"), 0, false)
+	return mysqlExecSQLAndUpdateDBVersion(p.dbHandle, strings.Split(sql, ";"), 0, false)
 }
 
 func (p *MySQLProvider) normalizeError(err error, fieldType int) error {
 	if err == nil {
 		return nil
 	}
-	var mysqlErr *mysql.MySQLError
-	if errors.As(err, &mysqlErr) {
+	if mysqlErr, ok := errors.AsType[*mysql.MySQLError](err); ok {
 		switch mysqlErr.Number {
 		case 1062:
 			var message string
@@ -905,11 +1026,60 @@ func (p *MySQLProvider) normalizeError(err error, fieldType int) error {
 	return err
 }
 
+<<<<<<< HEAD
 func updateMySQLDatabaseFromV29(dbHandle *sql.DB) error {
 	if err := updateMySQLDatabaseFrom29To30(dbHandle); err != nil {
 		return err
 	}
 	return updateMySQLDatabaseFromV30(dbHandle)
+=======
+func updateMySQLDatabaseFromV33(dbHandle *sql.DB) error {
+	if err := updateMySQLDatabaseFrom33To34(dbHandle); err != nil {
+		return err
+	}
+	return updateMySQLDatabaseFromV34(dbHandle)
+}
+
+func updateMySQLDatabaseFromV34(dbHandle *sql.DB) error {
+	if err := updateMySQLDatabaseFrom34To35(dbHandle); err != nil {
+		return err
+	}
+	return updateMySQLDatabaseFromV35(dbHandle)
+}
+
+func updateMySQLDatabaseFromV35(dbHandle *sql.DB) error {
+	if err := updateMySQLDatabaseFrom35To36(dbHandle); err != nil {
+		return err
+	}
+	return updateMySQLDatabaseFromV36(dbHandle)
+}
+
+func updateMySQLDatabaseFromV36(dbHandle *sql.DB) error {
+	return updateMySQLDatabaseFrom36To37(dbHandle)
+}
+
+func downgradeMySQLDatabaseFromV37(dbHandle *sql.DB) error {
+	if err := downgradeMySQLDatabaseFrom37To36(dbHandle); err != nil {
+		return err
+	}
+	return downgradeMySQLDatabaseFromV36(dbHandle)
+}
+
+func updateMySQLDatabaseFrom36To37(dbHandle *sql.DB) error {
+	logger.InfoToConsole("updating database schema version: 36 -> 37")
+	providerLog(logger.LevelInfo, "updating database schema version: 36 -> 37")
+
+	sql := sqlReplaceAll(mysqlV37SQL)
+	return mysqlExecSQLAndUpdateDBVersion(dbHandle, strings.Split(sql, ";"), 37, true)
+}
+
+func downgradeMySQLDatabaseFrom37To36(dbHandle *sql.DB) error {
+	logger.InfoToConsole("downgrading database schema version: 37 -> 36")
+	providerLog(logger.LevelInfo, "downgrading database schema version: 37 -> 36")
+
+	sql := sqlReplaceAll(mysqlV37DownSQL)
+	return mysqlExecSQLAndUpdateDBVersion(dbHandle, strings.Split(sql, ";"), 36, false)
+>>>>>>> refs/upstream-tags/v2.8.0
 }
 
 func updateMySQLDatabaseFromV30(dbHandle *sql.DB) error {
@@ -919,17 +1089,44 @@ func updateMySQLDatabaseFromV30(dbHandle *sql.DB) error {
 	return updateMySQLDatabaseFromV31(dbHandle)
 }
 
+<<<<<<< HEAD
 func updateMySQLDatabaseFromV31(dbHandle *sql.DB) error {
 	if err := updateSQLDatabaseFrom31To32(dbHandle); err != nil {
 		return err
 	}
 	return updateMySQLDatabaseFromV32(dbHandle)
+=======
+func downgradeMySQLDatabaseFromV35(dbHandle *sql.DB) error {
+	if err := downgradeMySQLDatabaseFrom35To34(dbHandle); err != nil {
+		return err
+	}
+	return downgradeMySQLDatabaseFromV34(dbHandle)
+}
+
+func downgradeMySQLDatabaseFromV36(dbHandle *sql.DB) error {
+	if err := downgradeMySQLDatabaseFrom36To35(dbHandle); err != nil {
+		return err
+	}
+	return downgradeMySQLDatabaseFromV35(dbHandle)
+}
+
+func updateMySQLDatabaseFrom33To34(dbHandle *sql.DB) error {
+	logger.InfoToConsole("updating database schema version: 33 -> 34")
+	providerLog(logger.LevelInfo, "updating database schema version: 33 -> 34")
+
+	sql := strings.ReplaceAll(mysqlV34SQL, "{{prefix}}", config.SQLTablesPrefix)
+	sql = strings.ReplaceAll(sql, "{{shares}}", sqlTableShares)
+	sql = strings.ReplaceAll(sql, "{{shares_groups_mapping}}", sqlTableSharesGroupsMapping)
+	sql = strings.ReplaceAll(sql, "{{groups}}", sqlTableGroups)
+	return mysqlExecSQLAndUpdateDBVersion(dbHandle, strings.Split(sql, ";"), 34, true)
+>>>>>>> refs/upstream-tags/v2.8.0
 }
 
 func updateMySQLDatabaseFromV32(dbHandle *sql.DB) error {
 	return updateMySQLDatabaseFrom32To33(dbHandle)
 }
 
+<<<<<<< HEAD
 func downgradeMySQLDatabaseFromV30(dbHandle *sql.DB) error {
 	return downgradeMySQLDatabaseFrom30To29(dbHandle)
 }
@@ -1012,4 +1209,44 @@ func downgradeMySQLDatabaseFrom33To32(dbHandle *sql.DB) error {
 	sql = strings.ReplaceAll(sql, "{{admins_groups_mapping}}", sqlTableAdminsGroupsMapping)
 	sql = strings.ReplaceAll(sql, "{{groups_folders_mapping}}", sqlTableGroupsFoldersMapping)
 	return sqlCommonExecSQLAndUpdateDBVersion(dbHandle, strings.Split(sql, ";"), 32, false)
+=======
+	sql := strings.ReplaceAll(mysqlV34DownSQL, "{{shares_groups_mapping}}", sqlTableSharesGroupsMapping)
+	return mysqlExecSQLAndUpdateDBVersion(dbHandle, strings.Split(sql, ";"), 33, false)
+}
+
+func updateMySQLDatabaseFrom34To35(dbHandle *sql.DB) error {
+	logger.InfoToConsole("updating database schema version: 34 -> 35")
+	providerLog(logger.LevelInfo, "updating database schema version: 34 -> 35")
+
+	sql := strings.ReplaceAll(mysqlV35SQL, "{{prefix}}", config.SQLTablesPrefix)
+	sql = strings.ReplaceAll(sql, "{{users_folders_mapping}}", sqlTableUsersFoldersMapping)
+	sql = strings.ReplaceAll(sql, "{{groups_folders_mapping}}", sqlTableGroupsFoldersMapping)
+	return mysqlExecSQLAndUpdateDBVersion(dbHandle, strings.Split(sql, ";"), 35, true)
+}
+
+func downgradeMySQLDatabaseFrom35To34(dbHandle *sql.DB) error {
+	logger.InfoToConsole("downgrading database schema version: 35 -> 34")
+	providerLog(logger.LevelInfo, "downgrading database schema version: 35 -> 34")
+
+	sql := strings.ReplaceAll(mysqlV35DownSQL, "{{prefix}}", config.SQLTablesPrefix)
+	sql = strings.ReplaceAll(sql, "{{users_folders_mapping}}", sqlTableUsersFoldersMapping)
+	sql = strings.ReplaceAll(sql, "{{groups_folders_mapping}}", sqlTableGroupsFoldersMapping)
+	return mysqlExecSQLAndUpdateDBVersion(dbHandle, strings.Split(sql, ";"), 34, false)
+}
+
+func updateMySQLDatabaseFrom35To36(dbHandle *sql.DB) error {
+	logger.InfoToConsole("updating database schema version: 35 -> 36")
+	providerLog(logger.LevelInfo, "updating database schema version: 35 -> 36")
+
+	sql := sqlReplaceAll(mysqlV36SQL)
+	return mysqlExecSQLAndUpdateDBVersion(dbHandle, strings.Split(sql, ";"), 36, true)
+}
+
+func downgradeMySQLDatabaseFrom36To35(dbHandle *sql.DB) error {
+	logger.InfoToConsole("downgrading database schema version: 36 -> 35")
+	providerLog(logger.LevelInfo, "downgrading database schema version: 36 -> 35")
+
+	sql := sqlReplaceAll(mysqlV36DownSQL)
+	return mysqlExecSQLAndUpdateDBVersion(dbHandle, strings.Split(sql, ";"), 35, false)
+>>>>>>> refs/upstream-tags/v2.8.0
 }

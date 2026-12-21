@@ -25,6 +25,9 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/sftpgo/sdk"
 
 	"github.com/sftpgo/sdk"
 
@@ -226,7 +229,7 @@ func (c *scpCommand) getUploadFileData(sizeToRead int64, transfer *transfer) err
 }
 
 func (c *scpCommand) handleUploadFile(fs vfs.Fs, resolvedPath, filePath string, sizeToRead int64, isNewFile bool, fileSize int64, requestPath string) error {
-	if err := common.Connections.IsNewTransferAllowed(c.connection.User.Username); err != nil {
+	if err := common.Connections.IsNewTransferAllowed(c.connection.BaseConnection); err != nil {
 		err := fmt.Errorf("denying file write due to transfer count limits")
 		c.connection.Log(logger.LevelInfo, "denying file write due to transfer count limits")
 		c.sendErrorMessage(nil, err)
@@ -259,7 +262,7 @@ func (c *scpCommand) handleUploadFile(fs vfs.Fs, resolvedPath, filePath string, 
 
 	initialSize := int64(0)
 	truncatedSize := int64(0) // bytes truncated and not included in quota
-	if !isNewFile {
+	if !isNewFile && filePath == resolvedPath {
 		if vfs.HasTruncateSupport(fs) {
 			vfolder, err := c.connection.User.GetVirtualFolderForPath(path.Dir(requestPath))
 			if err == nil {
@@ -271,15 +274,17 @@ func (c *scpCommand) handleUploadFile(fs vfs.Fs, resolvedPath, filePath string, 
 			initialSize = fileSize
 			truncatedSize = initialSize
 		}
-		if maxWriteSize > 0 {
-			maxWriteSize += fileSize
-		}
+	} else if !isNewFile {
+		truncatedSize = fileSize
 	}
 
 	vfs.SetPathPermissions(fs, filePath, c.connection.User.GetUID(), c.connection.User.GetGID())
 
 	baseTransfer := common.NewBaseTransfer(file, c.connection.BaseConnection, cancelFn, resolvedPath, filePath, requestPath,
 		common.TransferUpload, 0, initialSize, maxWriteSize, truncatedSize, isNewFile, fs, transferQuota)
+	if !isNewFile && filePath != resolvedPath {
+		baseTransfer.SetFreshTemp()
+	}
 	t := newTransfer(baseTransfer, w, nil, nil)
 
 	return c.getUploadFileData(sizeToRead, t)
@@ -328,20 +333,10 @@ func (c *scpCommand) handleUpload(uploadFilePath string, sizeToRead int64) error
 		return err
 	}
 
-	if !c.connection.User.HasPerm(dataprovider.PermOverwrite, uploadFilePath) {
+	if !c.connection.User.HasPerm(dataprovider.PermOverwrite, path.Dir(uploadFilePath)) {
 		c.connection.Log(logger.LevelWarn, "cannot overwrite file: %q, permission denied", uploadFilePath)
 		c.sendErrorMessage(fs, common.ErrPermissionDenied)
 		return common.ErrPermissionDenied
-	}
-
-	if common.Config.IsAtomicUploadEnabled() && fs.IsAtomicUploadSupported() {
-		_, _, err = fs.Rename(p, filePath, 0)
-		if err != nil {
-			c.connection.Log(logger.LevelError, "error renaming existing file for atomic upload, source: %q, dest: %q, err: %v",
-				p, filePath, err)
-			c.sendErrorMessage(fs, err)
-			return err
-		}
 	}
 
 	return c.handleUploadFile(fs, p, filePath, sizeToRead, false, stat.Size(), uploadFilePath)
@@ -350,9 +345,7 @@ func (c *scpCommand) handleUpload(uploadFilePath string, sizeToRead int64) error
 func (c *scpCommand) sendDownloadProtocolMessages(virtualDirPath string, stat os.FileInfo) error {
 	var err error
 	if c.sendFileTime() {
-		modTime := stat.ModTime().UnixNano() / 1000000000
-		tCommand := fmt.Sprintf("T%d 0 %d 0\n", modTime, modTime)
-		err = c.sendProtocolMessage(tCommand)
+		err = c.sendProtocolMessage(getSCPTimeMessage(stat.ModTime()))
 		if err != nil {
 			return err
 		}
@@ -367,7 +360,7 @@ func (c *scpCommand) sendDownloadProtocolMessages(virtualDirPath string, stat os
 		dirName = c.connection.User.Username
 	}
 
-	fileMode := fmt.Sprintf("D%v 0 %v\n", getFileModeAsString(stat.Mode(), stat.IsDir()), dirName)
+	fileMode := fmt.Sprintf("D%v 0 %v\n", getFileModeAsString(stat.Mode(), stat.IsDir()), encodeSCPName(dirName))
 	err = c.sendProtocolMessage(fileMode)
 	if err != nil {
 		return err
@@ -447,9 +440,7 @@ func (c *scpCommand) downloadDirs(dirs []string, recursion int) error {
 func (c *scpCommand) sendDownloadFileData(fs vfs.Fs, filePath string, stat os.FileInfo, transfer *transfer) error {
 	var err error
 	if c.sendFileTime() {
-		modTime := stat.ModTime().UnixNano() / 1000000000
-		tCommand := fmt.Sprintf("T%d 0 %d 0\n", modTime, modTime)
-		err = c.sendProtocolMessage(tCommand)
+		err = c.sendProtocolMessage(getSCPTimeMessage(stat.ModTime()))
 		if err != nil {
 			return err
 		}
@@ -464,7 +455,8 @@ func (c *scpCommand) sendDownloadFileData(fs vfs.Fs, filePath string, stat os.Fi
 
 	fileSize := stat.Size()
 	readed := int64(0)
-	fileMode := fmt.Sprintf("C%v %v %v\n", getFileModeAsString(stat.Mode(), stat.IsDir()), fileSize, filepath.Base(filePath))
+	fileMode := fmt.Sprintf("C%v %v %v\n", getFileModeAsString(stat.Mode(), stat.IsDir()), fileSize,
+		encodeSCPName(filepath.Base(filePath)))
 	err = c.sendProtocolMessage(fileMode)
 	if err != nil {
 		return err
@@ -474,11 +466,10 @@ func (c *scpCommand) sendDownloadFileData(fs vfs.Fs, filePath string, stat os.Fi
 		return err
 	}
 
-	// we could replace this method with io.CopyN implementing "Read" method in transfer struct
 	buf := make([]byte, 32768)
 	var n int
-	for {
-		n, err = transfer.ReadAt(buf, readed)
+	for readed < fileSize {
+		n, err = transfer.ReadAt(buf[:min(int64(len(buf)), fileSize-readed)], readed)
 		if err == nil || err == io.EOF {
 			if n > 0 {
 				_, err = c.connection.channel.Write(buf[:n])
@@ -489,7 +480,10 @@ func (c *scpCommand) sendDownloadFileData(fs vfs.Fs, filePath string, stat os.Fi
 			break
 		}
 	}
-	if err != io.EOF {
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	if err != nil {
 		c.sendErrorMessage(fs, err)
 		return err
 	}
@@ -507,7 +501,7 @@ func (c *scpCommand) handleDownload(filePath string, recursion int) error {
 	c.connection.UpdateLastActivity()
 	filePath = path.Clean(filePath)
 
-	if err := common.Connections.IsNewTransferAllowed(c.connection.User.Username); err != nil {
+	if err := common.Connections.IsNewTransferAllowed(c.connection.BaseConnection); err != nil {
 		err := fmt.Errorf("denying file read due to transfer count limits")
 		c.connection.Log(logger.LevelInfo, "denying file read due to transfer count limits")
 		c.sendErrorMessage(nil, err)
@@ -750,6 +744,9 @@ func (c *scpCommand) parseUploadMessage(fs vfs.Fs, command string) (int64, strin
 	parts := strings.SplitN(command, " ", 3)
 	if len(parts) == 3 {
 		size, err = strconv.ParseInt(parts[1], 10, 64)
+		if err == nil && size < 0 {
+			err = fmt.Errorf("invalid size in upload message: %d", size)
+		}
 		if err != nil {
 			c.connection.Log(logger.LevelError, "error getting size from upload message: %v", err)
 			c.sendErrorMessage(fs, err)
@@ -771,6 +768,18 @@ func (c *scpCommand) parseUploadMessage(fs vfs.Fs, command string) (int64, strin
 	return size, name, err
 }
 
+<<<<<<< HEAD
+=======
+func getSCPTimeMessage(modTime time.Time) string {
+	t := max(modTime.Unix(), 0)
+	return fmt.Sprintf("T%d 0 %d 0\n", t, t)
+}
+
+func encodeSCPName(name string) string {
+	return strings.ReplaceAll(name, "\n", `\^J`)
+}
+
+>>>>>>> refs/upstream-tags/v2.8.0
 func isValidSCPName(name string) bool {
 	if name == "" || name == "." || name == ".." {
 		return false

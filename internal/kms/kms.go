@@ -19,6 +19,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+<<<<<<< HEAD
+=======
+	"slices"
+>>>>>>> refs/upstream-tags/v2.8.0
 	"strings"
 	"sync"
 
@@ -107,15 +111,11 @@ func NewPlainSecret(payload string) *Secret {
 
 // Initialize configures the KMS support
 func (c *Configuration) Initialize() error {
-	if c.Secrets.MasterKeyPath != "" {
-		mKey, err := util.ReadConfigFromFile(c.Secrets.MasterKeyPath, "")
-		if err != nil {
-			return err
-		}
-		c.Secrets.masterKey = mKey
-	} else if c.Secrets.MasterKeyString != "" {
-		c.Secrets.masterKey = c.Secrets.MasterKeyString
+	masterKey, err := util.ResolveConfigValue(c.Secrets.MasterKeyString, c.Secrets.MasterKeyPath, "")
+	if err != nil {
+		return err
 	}
+	c.Secrets.masterKey = masterKey
 	config = *c
 	if config.Secrets.URL == "" {
 		config.Secrets.URL = sdkkms.SchemeLocal + "://"
@@ -256,6 +256,10 @@ func (s *Secret) IsPlain() bool {
 	s.RLock()
 	defer s.RUnlock()
 
+	return s.isPlain()
+}
+
+func (s *Secret) isPlain() bool {
 	return s.provider.GetStatus() == sdkkms.SecretStatusPlain
 }
 
@@ -266,7 +270,7 @@ func (s *Secret) IsNotPlainAndNotEmpty() bool {
 	s.RLock()
 	defer s.RUnlock()
 
-	return !s.IsPlain() && !s.IsEmpty()
+	return !s.isPlain() && !s.isEmpty()
 }
 
 // IsRedacted returns true if the secret is redacted
@@ -346,6 +350,10 @@ func (s *Secret) IsEmpty() bool {
 	s.RLock()
 	defer s.RUnlock()
 
+	return s.isEmpty()
+}
+
+func (s *Secret) isEmpty() bool {
 	if s.provider.GetStatus() != "" {
 		return false
 	}
@@ -366,7 +374,7 @@ func (s *Secret) IsValid() bool {
 	s.RLock()
 	defer s.RUnlock()
 
-	if !s.IsValidInput() {
+	if !s.isValidInput() {
 		return false
 	}
 	switch s.provider.GetStatus() {
@@ -388,6 +396,10 @@ func (s *Secret) IsValidInput() bool {
 	s.RLock()
 	defer s.RUnlock()
 
+	return s.isValidInput()
+}
+
+func (s *Secret) isValidInput() bool {
 	if !isSecretStatusValid(s.provider.GetStatus()) {
 		return false
 	}
@@ -402,6 +414,10 @@ func (s *Secret) Hide() {
 	s.Lock()
 	defer s.Unlock()
 
+	if s.provider.GetStatus() == sdkkms.SecretStatusPlain {
+		s.provider = NewSecret(sdkkms.SecretStatusRedacted, "", "", "").provider
+		return
+	}
 	s.provider.SetKey("")
 	s.provider.SetAdditionalData("")
 }
@@ -435,10 +451,5 @@ func (s *Secret) TryDecrypt() error {
 }
 
 func isSecretStatusValid(status string) bool {
-	for idx := range validSecretStatuses {
-		if validSecretStatuses[idx] == status {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(validSecretStatuses, status)
 }

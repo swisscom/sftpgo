@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -142,6 +143,10 @@ func TestMain(m *testing.M) {
 
 	os.Setenv("SFTPGO_DATA_PROVIDER__CREATE_DEFAULT_ADMIN", "1")
 	os.Setenv("SFTPGO_COMMON__ALLOW_SELF_CONNECTIONS", "1")
+<<<<<<< HEAD
+=======
+	// symlink_mode is ignored: a value other than 0 logs the startup warning
+>>>>>>> refs/upstream-tags/v2.8.0
 	os.Setenv("SFTPGO_COMMON__SYMLINK_MODE", "3")
 	os.Setenv("SFTPGO_DEFAULT_ADMIN_USERNAME", "admin")
 	os.Setenv("SFTPGO_DEFAULT_ADMIN_PASSWORD", "password")
@@ -335,15 +340,13 @@ func TestBaseConnection(t *testing.T) {
 		assert.NoError(t, err)
 		err = f.Close()
 		assert.NoError(t, err)
-		linkName := testFileName + ".link" //nolint:goconst
+		linkName := testFileName + ".link"
 		err = client.Rename(testFileName, testFileName)
 		if assert.Error(t, err) {
 			assert.Contains(t, err.Error(), "the rename source and target cannot be the same")
 		}
-		err = client.Symlink(testFileName, linkName)
+		err = os.Symlink(testFileName, filepath.Join(user.GetHomeDir(), linkName))
 		assert.NoError(t, err)
-		err = client.Symlink(testFileName, testFileName)
-		assert.Error(t, err)
 		info, err = client.Stat(testFileName)
 		if assert.NoError(t, err) {
 			assert.Equal(t, int64(len(testFileContent)), info.Size())
@@ -429,71 +432,6 @@ func TestRemoveAll(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestRelativeSymlinks(t *testing.T) {
-	u := getTestUser()
-	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
-	assert.NoError(t, err)
-	err = os.RemoveAll(user.GetHomeDir())
-	assert.NoError(t, err)
-	conn, client, err := getSftpClient(user)
-	if assert.NoError(t, err) {
-		defer conn.Close()
-		defer client.Close()
-
-		linkName := testFileName + "_link" //nolint:goconst
-		err = client.Symlink("non-existent-file", linkName)
-		assert.NoError(t, err)
-		err = client.Remove(linkName)
-		assert.NoError(t, err)
-		testDir := "sub"
-		err = client.Mkdir(testDir)
-		assert.NoError(t, err)
-		f, err := client.Create(path.Join(testDir, testFileName))
-		assert.NoError(t, err)
-		_, err = f.Write(testFileContent)
-		assert.NoError(t, err)
-		err = f.Close()
-		assert.NoError(t, err)
-		err = client.Symlink(path.Join(testDir, testFileName), linkName)
-		assert.NoError(t, err)
-		_, err = client.Stat(linkName)
-		assert.NoError(t, err)
-		p, err := client.ReadLink(linkName)
-		assert.NoError(t, err)
-		assert.Equal(t, path.Join("/", testDir, testFileName), p)
-		err = client.Remove(linkName)
-		assert.NoError(t, err)
-
-		err = client.Symlink(testFileName, path.Join(testDir, linkName))
-		assert.NoError(t, err)
-		_, err = client.Stat(path.Join(testDir, linkName))
-		assert.NoError(t, err)
-		p, err = client.ReadLink(path.Join(testDir, linkName))
-		assert.NoError(t, err)
-		assert.Equal(t, path.Join("/", testDir, testFileName), p)
-
-		f, err = client.Create(testFileName)
-		assert.NoError(t, err)
-		_, err = f.Write(testFileContent)
-		assert.NoError(t, err)
-		err = f.Close()
-		assert.NoError(t, err)
-
-		err = client.Symlink(testFileName, linkName)
-		assert.NoError(t, err)
-		_, err = client.Stat(linkName)
-		assert.NoError(t, err)
-		p, err = client.ReadLink(linkName)
-		assert.NoError(t, err)
-		assert.Equal(t, path.Join("/", testFileName), p)
-	}
-
-	_, err = httpdtest.RemoveUser(user, http.StatusOK)
-	assert.NoError(t, err)
-	err = os.RemoveAll(user.GetHomeDir())
-	assert.NoError(t, err)
-}
-
 func TestCheckFsAfterUpdate(t *testing.T) {
 	u := getTestUser()
 	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
@@ -504,7 +442,14 @@ func TestCheckFsAfterUpdate(t *testing.T) {
 		defer client.Close()
 		err = checkBasicSFTP(client)
 		assert.NoError(t, err)
+		err = client.Close()
+		assert.NoError(t, err)
+		err = conn.Close()
+		assert.NoError(t, err)
 	}
+	// the user still exists, so wait for the connection holding the fs root
+	// to go away before removing the home dir
+	waitNoActiveConnections(t)
 	// remove the home dir, it will not be re-created
 	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
@@ -530,6 +475,7 @@ func TestCheckFsAfterUpdate(t *testing.T) {
 
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
+	waitNoActiveConnections(t)
 	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 }
@@ -639,7 +585,7 @@ func TestCryptFsUserUploadErrorOverwrite(t *testing.T) {
 	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
 	assert.NoError(t, err)
 	var buf []byte
-	for i := 0; i < 4000; i++ {
+	for range 4000 {
 		buf = append(buf, []byte("a")...)
 	}
 	bufSize := int64(len(buf))
@@ -741,9 +687,10 @@ func TestChtimesOpenHandle(t *testing.T) {
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveUser(localUser, http.StatusOK)
 	assert.NoError(t, err)
-	err = os.RemoveAll(localUser.GetHomeDir())
-	assert.NoError(t, err)
 	_, err = httpdtest.RemoveUser(cryptFsUser, http.StatusOK)
+	assert.NoError(t, err)
+	waitNoActiveConnections(t)
+	err = os.RemoveAll(localUser.GetHomeDir())
 	assert.NoError(t, err)
 	err = os.RemoveAll(cryptFsUser.GetHomeDir())
 	assert.NoError(t, err)
@@ -765,15 +712,12 @@ func TestWaitForConnections(t *testing.T) {
 		assert.NoError(t, err)
 
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-
+		wg.Go(func() {
 			time.Sleep(1 * time.Second)
 			common.WaitForTransfers(10)
 			common.WaitForTransfers(0)
 			common.WaitForTransfers(10)
-		}()
+		})
 
 		err = writeSFTPFileNoCheck(testFileName, testFileSize, client)
 		assert.NoError(t, err)
@@ -807,13 +751,10 @@ func TestWaitForConnections(t *testing.T) {
 		assert.NoError(t, err)
 
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-
+		wg.Go(func() {
 			time.Sleep(1 * time.Second)
 			common.WaitForTransfers(1)
-		}()
+		})
 
 		err = writeSFTPFileNoCheck(testFileName, testFileSize, client)
 		// we don't have an error here because the service won't really stop
@@ -854,9 +795,12 @@ func TestCheckParentDirs(t *testing.T) {
 		assert.NoError(t, err)
 		err = c.CheckParentDirs(testDir)
 		assert.NoError(t, err)
+		err = c.CloseFS()
+		assert.NoError(t, err)
 	}
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
+	waitNoActiveConnections(t)
 	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 
@@ -872,10 +816,13 @@ func TestCheckParentDirs(t *testing.T) {
 		c := common.NewBaseConnection(xid.New().String(), common.ProtocolSFTP, "", "", user)
 		err = c.CheckParentDirs(testDir)
 		assert.ErrorIs(t, err, sftp.ErrSSHFxPermissionDenied)
+		err = c.CloseFS()
+		assert.NoError(t, err)
 	}
 
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
+	waitNoActiveConnections(t)
 	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 }
@@ -913,8 +860,6 @@ func TestPermissionErrors(t *testing.T) {
 		assert.ErrorIs(t, err, os.ErrPermission)
 		err = client.RemoveDirectory(path.Join(subDir, subDir))
 		assert.ErrorIs(t, err, os.ErrPermission)
-		err = client.Symlink("test", path.Join(subDir, subDir))
-		assert.ErrorIs(t, err, os.ErrPermission)
 		err = client.Chmod(path.Join(subDir, subDir), os.ModePerm)
 		assert.ErrorIs(t, err, os.ErrPermission)
 		err = client.Chown(path.Join(subDir, subDir), os.Getuid(), os.Getgid())
@@ -930,6 +875,7 @@ func TestPermissionErrors(t *testing.T) {
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
+	waitNoActiveConnections(t)
 	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 }
@@ -989,12 +935,8 @@ func TestHiddenPatternFilter(t *testing.T) {
 		assert.ErrorIs(t, err, os.ErrPermission)
 		_, err = client.Open(path.Join(deniedDir, dirName, subDirName, filepath.Base(testHiddenFile)))
 		assert.ErrorIs(t, err, os.ErrNotExist)
-		err = client.Symlink(path.Join(deniedDir, dirName), dirName)
-		assert.ErrorIs(t, err, os.ErrNotExist)
 		err = writeSFTPFile(path.Join(deniedDir, testFileName), 1024, client)
 		assert.NoError(t, err)
-		err = client.Symlink(path.Join(deniedDir, testFileName), path.Join(deniedDir, "symlink.txt"))
-		assert.ErrorIs(t, err, os.ErrPermission)
 		files, err = client.ReadDir(deniedDir)
 		assert.NoError(t, err)
 		assert.Len(t, files, 1)
@@ -1026,8 +968,6 @@ func TestHiddenPatternFilter(t *testing.T) {
 		assert.ErrorIs(t, err, os.ErrPermission)
 		err = writeSFTPFile(path.Join(deniedDir, "afile2.txt"), 1024, client)
 		assert.ErrorIs(t, err, os.ErrPermission)
-		err = client.Symlink(path.Join(deniedDir, testFileName), path.Join(deniedDir, "link.txt"))
-		assert.ErrorIs(t, err, os.ErrPermission)
 		err = writeSFTPFile(path.Join(deniedDir, dirName, subDirName, "afile.jpg"), 1024, client)
 		assert.NoError(t, err)
 		f, err := client.Open(path.Join(deniedDir, dirName, subDirName, filepath.Base(testHiddenFile)))
@@ -1038,6 +978,7 @@ func TestHiddenPatternFilter(t *testing.T) {
 
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
+	waitNoActiveConnections(t)
 	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 }
@@ -1060,7 +1001,7 @@ func TestHiddenRoot(t *testing.T) {
 	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
 	assert.NoError(t, err)
 
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		err = os.MkdirAll(filepath.Join(user.HomeDir, fmt.Sprintf("ftp%d", i)), os.ModePerm)
 		assert.NoError(t, err)
 	}
@@ -1086,7 +1027,7 @@ func TestHiddenRoot(t *testing.T) {
 			_, err = client.Stat(name)
 			assert.ErrorIs(t, err, os.ErrNotExist)
 		}
-		for i := 0; i < 10; i++ {
+		for i := range 10 {
 			_, err = client.Stat(fmt.Sprintf("ftp%d", i))
 			assert.ErrorIs(t, err, os.ErrNotExist)
 		}
@@ -1094,7 +1035,11 @@ func TestHiddenRoot(t *testing.T) {
 		assert.ErrorIs(t, err, os.ErrPermission)
 		err = writeSFTPFile("ftp123", 4096, client)
 		assert.ErrorIs(t, err, os.ErrPermission)
+<<<<<<< HEAD
 		err = client.Rename(testFileName, testFileName+"_rename") //nolint:goconst
+=======
+		err = client.Rename(testFileName, testFileName+"_rename")
+>>>>>>> refs/upstream-tags/v2.8.0
 		assert.ErrorIs(t, err, os.ErrNotExist)
 		err = writeSFTPFile(path.Join("/ftp", testFileName), 4096, client)
 		assert.NoError(t, err)
@@ -1106,6 +1051,7 @@ func TestHiddenRoot(t *testing.T) {
 
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
+	waitNoActiveConnections(t)
 	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 }
@@ -1138,6 +1084,7 @@ func TestFileNotAllowedErrors(t *testing.T) {
 
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
+	waitNoActiveConnections(t)
 	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 }
@@ -1243,6 +1190,7 @@ func TestRootDirVirtualFolder(t *testing.T) {
 
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
+	waitNoActiveConnections(t)
 	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveFolder(vfs.BaseVirtualFolder{Name: folder1.Name}, http.StatusOK)
@@ -1475,12 +1423,16 @@ func TestTruncateQuotaLimits(t *testing.T) {
 					assert.Equal(t, expectedQuotaSize, user.UsedQuotaSize)
 				}
 
-				// cleanup
-				err = os.RemoveAll(user.GetHomeDir())
-				assert.NoError(t, err)
+				// cleanup, remove the user before the home dir so the
+				// connection holding the fs root is closed
 				if user.Username == defaultUsername {
 					_, err = httpdtest.RemoveUser(user, http.StatusOK)
 					assert.NoError(t, err)
+				}
+				waitNoActiveConnections(t)
+				err = os.RemoveAll(user.GetHomeDir())
+				assert.NoError(t, err)
+				if user.Username == defaultUsername {
 					user.Password = defaultPassword
 					user.QuotaSize = 0
 					user.ID = 0
@@ -1495,6 +1447,7 @@ func TestTruncateQuotaLimits(t *testing.T) {
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveUser(localUser, http.StatusOK)
 	assert.NoError(t, err)
+	waitNoActiveConnections(t)
 	err = os.RemoveAll(localUser.GetHomeDir())
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveFolder(folder1, http.StatusOK)
@@ -1507,19 +1460,178 @@ func TestTruncateQuotaLimits(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestTruncateGrowLimits(t *testing.T) {
+	u := getTestUser()
+	u.QuotaSize = 100
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	conn, client, err := getSftpClient(user)
+	if assert.NoError(t, err) {
+		defer conn.Close()
+		defer client.Close()
+		// open handle
+		f, err := client.OpenFile(testFileName, os.O_WRONLY|os.O_CREATE)
+		if assert.NoError(t, err) {
+			err = f.Truncate(101)
+			assert.Error(t, err)
+			err = f.Truncate(100)
+			assert.NoError(t, err)
+			_, err = f.WriteAt([]byte("a"), 100)
+			assert.Error(t, err)
+			_, err = f.WriteAt([]byte("a"), 0)
+			assert.Error(t, err)
+			_ = f.Close()
+		}
+		// by path
+		_ = client.Remove(testFileName)
+		err = writeSFTPFile(testFileName, 10, client)
+		assert.NoError(t, err)
+		err = client.Truncate(testFileName, 101)
+		assert.Error(t, err)
+		err = client.Truncate(testFileName, 100)
+		assert.Error(t, err)
+		info, err := client.Stat(testFileName)
+		if assert.NoError(t, err) {
+			assert.Equal(t, int64(10), info.Size())
+		}
+		err = client.Truncate(testFileName, 5)
+		assert.NoError(t, err)
+		err = client.Remove(testFileName)
+		assert.NoError(t, err)
+	}
+	// the data transfer limit is not reset by a truncate
+	user.QuotaSize = 10 * 1024 * 1024
+	user.UploadDataTransfer = 1
+	user, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
+	assert.NoError(t, err)
+	conn, client, err = getSftpClient(user)
+	if assert.NoError(t, err) {
+		defer conn.Close()
+		defer client.Close()
+		f, err := client.OpenFile(testFileName, os.O_WRONLY|os.O_CREATE)
+		if assert.NoError(t, err) {
+			data := make([]byte, 600*1024)
+			_, err = f.WriteAt(data, 0)
+			assert.NoError(t, err)
+			err = f.Truncate(int64(len(data)))
+			assert.NoError(t, err)
+			_, err = f.WriteAt(data, int64(len(data)))
+			assert.Error(t, err)
+			_ = f.Close()
+		}
+	}
+	// the downloaded bytes are not reset by a truncate and are not counted twice
+	user.UploadDataTransfer = 0
+	user.DownloadDataTransfer = 1
+	user.UsedUploadDataTransfer = 0
+	user.UsedDownloadDataTransfer = 0
+	user, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
+	assert.NoError(t, err)
+	_, err = httpdtest.UpdateTransferQuotaUsage(user, "", http.StatusOK)
+	assert.NoError(t, err)
+	conn, client, err = getSftpClient(user)
+	if assert.NoError(t, err) {
+		defer conn.Close()
+		defer client.Close()
+		fileSize := int64(1200 * 1024)
+		err = writeSFTPFile(testFileName, fileSize, client)
+		assert.NoError(t, err)
+		f, err := client.OpenFile(testFileName, os.O_RDWR)
+		if assert.NoError(t, err) {
+			buf := make([]byte, 100*1024)
+			_, err = f.ReadAt(buf, 0)
+			assert.NoError(t, err)
+			err = f.Truncate(fileSize)
+			assert.NoError(t, err)
+			err = f.Close()
+			assert.NoError(t, err)
+		}
+		assert.Eventually(t, func() bool {
+			u, _, err := httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+			return err == nil && u.UsedDownloadDataTransfer == 100*1024
+		}, 2*time.Second, 50*time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
+		user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+		assert.NoError(t, err)
+		assert.Equal(t, int64(100*1024), user.UsedDownloadDataTransfer)
+
+		f, err = client.OpenFile(testFileName, os.O_RDWR)
+		if assert.NoError(t, err) {
+			buf := make([]byte, 600*1024)
+			_, err = f.ReadAt(buf, 0)
+			assert.NoError(t, err)
+			err = f.Truncate(fileSize)
+			assert.NoError(t, err)
+			_, err = f.ReadAt(buf, int64(len(buf)))
+			assert.Error(t, err)
+			_ = f.Close()
+		}
+	}
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
+func TestUploadAfterFailedWrite(t *testing.T) {
+	u := getTestUser()
+	u.UploadDataTransfer = 1
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	conn, client, err := getSftpClient(user)
+	if assert.NoError(t, err) {
+		defer conn.Close()
+		defer client.Close()
+		f, err := client.OpenFile(testFileName, os.O_WRONLY|os.O_CREATE)
+		if assert.NoError(t, err) {
+			// the first error is not a quota error
+			_, err = f.WriteAt([]byte("a"), math.MaxInt64)
+			assert.Error(t, err)
+			// the transfer failed, no more data is accepted
+			_, err = f.WriteAt(make([]byte, 1536*1024), 0)
+			assert.Error(t, err)
+			_ = f.Close()
+		}
+		info, err := client.Stat(testFileName)
+		if err == nil {
+			assert.Equal(t, int64(0), info.Size())
+		}
+		// a client that ignores the errors cannot store more data than allowed
+		_ = client.Remove(testFileName)
+		f, err = client.OpenFile(testFileName, os.O_WRONLY|os.O_CREATE)
+		if assert.NoError(t, err) {
+			data := make([]byte, 256*1024)
+			for i := range 8 {
+				_, _ = f.WriteAt(data, int64(i*len(data)))
+			}
+			info, err := os.Stat(filepath.Join(user.GetHomeDir(), testFileName))
+			if assert.NoError(t, err) {
+				assert.Less(t, info.Size(), int64(1024*1024+len(data)))
+			}
+			_ = f.Close()
+		}
+	}
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
 func TestVirtualFoldersQuotaRenameOverwrite(t *testing.T) {
 	testFileSize := int64(131072)
 	testFileSize1 := int64(65537)
-	testFileName1 := "test_file1.dat" //nolint:goconst
+	testFileName1 := "test_file1.dat"
 	u := getTestUser()
 	u.QuotaFiles = 0
 	u.QuotaSize = 0
 	mappedPath1 := filepath.Join(os.TempDir(), "vdir1")
 	folderName1 := filepath.Base(mappedPath1)
-	vdirPath1 := "/vdir1" //nolint:goconst
+	vdirPath1 := "/vdir1"
 	mappedPath2 := filepath.Join(os.TempDir(), "vdir2")
 	folderName2 := filepath.Base(mappedPath2)
-	vdirPath2 := "/vdir2" //nolint:goconst
+	vdirPath2 := "/vdir2"
 	mappedPath3 := filepath.Join(os.TempDir(), "vdir3")
 	folderName3 := filepath.Base(mappedPath3)
 	vdirPath3 := "/vdir3"
@@ -1594,7 +1706,7 @@ func TestVirtualFoldersQuotaRenameOverwrite(t *testing.T) {
 		assert.NoError(t, err)
 		err = writeSFTPFile(path.Join(vdirPath3, testFileName+"1"), testFileSize, client)
 		assert.NoError(t, err)
-		err = client.Rename(testFileName, path.Join(vdirPath1, testFileName+".rename")) //nolint:goconst
+		err = client.Rename(testFileName, path.Join(vdirPath1, testFileName+".rename"))
 		assert.Error(t, err)
 		// we overwrite an existing file and we have unlimited size
 		err = client.Rename(testFileName, path.Join(vdirPath1, testFileName))
@@ -1863,8 +1975,8 @@ func TestQuotaRenameInsideSameVirtualFolder(t *testing.T) {
 		testFileName1 := "test_file1.dat"
 		testFileSize := int64(131072)
 		testFileSize1 := int64(65535)
-		dir1 := "dir1" //nolint:goconst
-		dir2 := "dir2" //nolint:goconst
+		dir1 := "dir1"
+		dir2 := "dir2"
 		assert.NoError(t, err)
 		err = client.Mkdir(path.Join(vdirPath1, dir1))
 		assert.NoError(t, err)
@@ -2779,59 +2891,40 @@ func TestVirtualFoldersLink(t *testing.T) {
 		assert.NoError(t, err)
 		err = client.Mkdir(path.Join(vdirPath2, testDir))
 		assert.NoError(t, err)
-		err = client.Symlink(testFileName, testFileName+".link")
-		assert.NoError(t, err)
-		err = client.Symlink(path.Join(vdirPath1, testFileName), path.Join(vdirPath1, testFileName+".link"))
-		assert.NoError(t, err)
-		err = client.Symlink(path.Join(vdirPath1, testFileName), path.Join(vdirPath1, testDir, testFileName+".link"))
-		assert.NoError(t, err)
-		err = client.Symlink(path.Join(vdirPath2, testFileName), path.Join(vdirPath2, testFileName+".link"))
-		assert.NoError(t, err)
-		err = client.Symlink(path.Join(vdirPath2, testFileName), path.Join(vdirPath2, testDir, testFileName+".link"))
-		assert.NoError(t, err)
-		err = client.Symlink(path.Join("/", testFileName), path.Join(vdirPath1, testFileName+".link1")) //nolint:goconst
-		if assert.Error(t, err) {
-			assert.Contains(t, err.Error(), "SSH_FX_OP_UNSUPPORTED")
+		// links stored inside a folder are followed within that folder
+		for _, tc := range []struct{ link, target, fsPath string }{
+			{path.Join("/", testFileName+".link"), testFileName, filepath.Join(user.GetHomeDir(), testFileName+".link")},
+			{path.Join(vdirPath1, testFileName+".link"), testFileName, filepath.Join(mappedPath1, testFileName+".link")},
+			{path.Join(vdirPath1, testDir, testFileName+".link"), path.Join("..", testFileName),
+				filepath.Join(mappedPath1, testDir, testFileName+".link")},
+			{path.Join(vdirPath2, testFileName+".link"), testFileName, filepath.Join(mappedPath2, testFileName+".link")},
+			{path.Join(vdirPath2, testDir, testFileName+".link"), path.Join("..", testFileName),
+				filepath.Join(mappedPath2, testDir, testFileName+".link")},
+		} {
+			err = os.Symlink(tc.target, tc.fsPath)
+			assert.NoError(t, err)
+			info, err := client.Stat(tc.link)
+			if assert.NoError(t, err, tc.link) {
+				assert.Equal(t, testFileSize, info.Size())
+			}
+			p, err := client.ReadLink(tc.link)
+			if assert.NoError(t, err, tc.link) {
+				assert.Equal(t, path.Join(path.Dir(tc.link), tc.target), p)
+			}
 		}
-		err = client.Symlink(path.Join("/", testFileName), path.Join(vdirPath1, testDir, testFileName+".link1"))
-		if assert.Error(t, err) {
-			assert.Contains(t, err.Error(), "SSH_FX_OP_UNSUPPORTED")
-		}
-		err = client.Symlink(path.Join("/", testFileName), path.Join(vdirPath2, testFileName+".link1"))
-		if assert.Error(t, err) {
-			assert.Contains(t, err.Error(), "SSH_FX_OP_UNSUPPORTED")
-		}
-		err = client.Symlink(path.Join("/", testFileName), path.Join(vdirPath2, testDir, testFileName+".link1"))
-		if assert.Error(t, err) {
-			assert.Contains(t, err.Error(), "SSH_FX_OP_UNSUPPORTED")
-		}
-		err = client.Symlink(path.Join(vdirPath1, testFileName), testFileName+".link1")
-		if assert.Error(t, err) {
-			assert.Contains(t, err.Error(), "SSH_FX_OP_UNSUPPORTED")
-		}
-		err = client.Symlink(path.Join(vdirPath2, testFileName), testFileName+".link1")
-		if assert.Error(t, err) {
-			assert.Contains(t, err.Error(), "SSH_FX_OP_UNSUPPORTED")
-		}
-		err = client.Symlink(path.Join(vdirPath1, testFileName), path.Join(vdirPath2, testDir, testFileName+".link1"))
-		if assert.Error(t, err) {
-			assert.Contains(t, err.Error(), "SSH_FX_OP_UNSUPPORTED")
-		}
-		err = client.Symlink(path.Join(vdirPath2, testFileName), path.Join(vdirPath1, testFileName+".link1"))
-		if assert.Error(t, err) {
-			assert.Contains(t, err.Error(), "SSH_FX_OP_UNSUPPORTED")
-		}
-		err = client.Symlink("/", "/roolink")
-		assert.ErrorIs(t, err, os.ErrPermission)
-		err = client.Symlink(testFileName, "/")
-		assert.ErrorIs(t, err, os.ErrPermission)
-		err = client.Symlink(testFileName, vdirPath1)
-		if assert.Error(t, err) {
-			assert.Contains(t, err.Error(), "SSH_FX_OP_UNSUPPORTED")
-		}
-		err = client.Symlink(vdirPath1, testFileName+".link2")
-		if assert.Error(t, err) {
-			assert.Contains(t, err.Error(), "SSH_FX_OP_UNSUPPORTED")
+		// a link resolving outside the folder it is stored in, into another
+		// folder or above the folder root, cannot be followed
+		for _, tc := range []struct{ link, target, fsPath string }{
+			{path.Join(vdirPath1, testFileName+".link1"), path.Join("..", folderName2, testFileName),
+				filepath.Join(mappedPath1, testFileName+".link1")},
+			{path.Join(vdirPath2, testDir, testFileName+".link1"), path.Join("..", "..", folderName1, testFileName),
+				filepath.Join(mappedPath2, testDir, testFileName+".link1")},
+			{path.Join(vdirPath2, testFileName+".link1"), "..", filepath.Join(mappedPath2, testFileName+".link1")},
+		} {
+			err = os.Symlink(tc.target, tc.fsPath)
+			assert.NoError(t, err)
+			_, err = client.Stat(tc.link)
+			assert.Error(t, err, tc.link)
 		}
 	}
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
@@ -2856,8 +2949,21 @@ func TestCrossFolderRename(t *testing.T) {
 	folder5 := "folder5"
 	folder6 := "folder6"
 	folder7 := "folder7"
+	folder8 := "folder8"
+	folder9 := "folder9"
+	folder10 := "folder10"
 
 	baseUser, resp, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
+	assert.NoError(t, err, string(resp))
+	u2 := getTestUser()
+	u2.Username += "_2"
+	u2.HomeDir += "_2"
+	baseUser2, resp, err := httpdtest.AddUser(u2, http.StatusCreated)
+	assert.NoError(t, err, string(resp))
+	// another account sharing the home directory of baseUser
+	u3 := getTestUser()
+	u3.Username += "_3"
+	baseUser3, resp, err := httpdtest.AddUser(u3, http.StatusCreated)
 	assert.NoError(t, err, string(resp))
 
 	f1 := vfs.BaseVirtualFolder{
@@ -2964,6 +3070,36 @@ func TestCrossFolderRename(t *testing.T) {
 	}
 	_, _, err = httpdtest.AddFolder(f7, http.StatusCreated)
 	assert.NoError(t, err)
+	// folder8 uses an account of the same SFTP server with its own home directory,
+	// folder9 and folder10 two accounts sharing the home directory of folder4 with
+	// the relaxed equality check
+	for _, cfg := range []struct {
+		name     string
+		username string
+		mode     int
+	}{
+		{folder8, baseUser2.Username, 0},
+		{folder9, baseUser3.Username, 1},
+		{folder10, baseUser.Username, 1},
+	} {
+		f := vfs.BaseVirtualFolder{
+			Name: cfg.name,
+			FsConfig: vfs.Filesystem{
+				Provider: sdk.SFTPFilesystemProvider,
+				SFTPConfig: vfs.SFTPFsConfig{
+					BaseSFTPFsConfig: sdk.BaseSFTPFsConfig{
+						Endpoint:          sftpServerAddr,
+						Username:          cfg.username,
+						Prefix:            path.Join("/", cfg.name),
+						EqualityCheckMode: cfg.mode,
+					},
+					Password: kms.NewPlainSecret(defaultPassword),
+				},
+			},
+		}
+		_, _, err = httpdtest.AddFolder(f, http.StatusCreated)
+		assert.NoError(t, err)
+	}
 
 	u := getCryptFsUser()
 	u.VirtualFolders = []vfs.VirtualFolder{
@@ -3024,6 +3160,16 @@ func TestCrossFolderRename(t *testing.T) {
 			QuotaFiles:  -1,
 		},
 	}
+	for _, folderName := range []string{folder8, folder9, folder10} {
+		u.VirtualFolders = append(u.VirtualFolders, vfs.VirtualFolder{
+			BaseVirtualFolder: vfs.BaseVirtualFolder{
+				Name: folderName,
+			},
+			VirtualPath: path.Join("/", folderName),
+			QuotaSize:   -1,
+			QuotaFiles:  -1,
+		})
+	}
 
 	user, resp, err := httpdtest.AddUser(u, http.StatusCreated)
 	assert.NoError(t, err, string(resp))
@@ -3073,24 +3219,196 @@ func TestCrossFolderRename(t *testing.T) {
 		assert.NoError(t, err)
 		_, err = client.Stat(path.Join("/", folder7, "afile.bin"))
 		assert.NoError(t, err)
+		// folder7 aliases folder4's backend path: source and target resolve
+		// to the same file, the rename is rejected like the copy path does
+		// and the file stays reachable through both mounts
 		err = client.Rename(path.Join("/", folder4, "afile.bin"), path.Join("/", folder7, "afile.bin"))
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "SSH_FX_OP_UNSUPPORTED")
+		}
+		_, err = client.Stat(path.Join("/", folder4, "afile.bin"))
 		assert.NoError(t, err)
+		_, err = client.Stat(path.Join("/", folder7, "afile.bin"))
+		assert.NoError(t, err)
+		// the source path is resolved by the account of folder4 and the rename is
+		// executed by the account of the target: a file at the same path of the
+		// other account must not be moved in place of the authorized one
+		otherFile := filepath.Join(baseUser2.GetHomeDir(), folder4, "afile.bin")
+		err = os.MkdirAll(filepath.Dir(otherFile), 0777)
+		assert.NoError(t, err)
+		err = os.WriteFile(otherFile, []byte("other account"), 0666)
+		assert.NoError(t, err)
+		err = client.Rename(path.Join("/", folder4, "afile.bin"), path.Join("/", folder8, "afile.bin"))
+		assert.ErrorIs(t, err, os.ErrPermission)
+		_, err = client.Stat(path.Join("/", folder8, "afile.bin"))
+		assert.ErrorIs(t, err, os.ErrNotExist)
+		assert.FileExists(t, otherFile)
+		_, err = client.Stat(path.Join("/", folder4, "afile.bin"))
+		assert.NoError(t, err)
+		// the relaxed equality check is applied only if both folders enable it
+		err = client.Rename(path.Join("/", folder4, "afile.bin"), path.Join("/", folder9, "afile.bin"))
+		assert.ErrorIs(t, err, os.ErrPermission)
+		err = writeSFTPFile(path.Join("/", folder10, "afile.bin"), 64, client)
+		assert.NoError(t, err)
+		err = client.Rename(path.Join("/", folder10, "afile.bin"), path.Join("/", folder8, "afile.bin"))
+		assert.ErrorIs(t, err, os.ErrPermission)
+		err = client.Rename(path.Join("/", folder10, "afile.bin"), path.Join("/", folder9, "afile.bin"))
+		assert.NoError(t, err)
+		_, err = client.Stat(path.Join("/", folder9, "afile.bin"))
+		assert.NoError(t, err)
+		assert.FileExists(t, filepath.Join(baseUser.GetHomeDir(), folder9, "afile.bin"))
+	}
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveUser(baseUser, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveUser(baseUser2, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveUser(baseUser3, http.StatusOK)
+	assert.NoError(t, err)
+	waitNoActiveConnections(t)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+	err = os.RemoveAll(baseUser.GetHomeDir())
+	assert.NoError(t, err)
+	err = os.RemoveAll(baseUser2.GetHomeDir())
+	assert.NoError(t, err)
+	for _, folderName := range []string{folder1, folder2, folder3, folder4, folder5, folder6, folder7, folder8, folder9, folder10} {
+		_, err = httpdtest.RemoveFolder(vfs.BaseVirtualFolder{Name: folderName}, http.StatusOK)
+		assert.NoError(t, err)
+		err = os.RemoveAll(filepath.Join(os.TempDir(), folderName))
+		assert.NoError(t, err)
+	}
+}
+
+func TestCryptFsCrossDomainRenameQuota(t *testing.T) {
+	mappedPath := filepath.Join(os.TempDir(), "vdir_crypt_quota")
+	folderName := filepath.Base(mappedPath)
+	vdirPath := "/vdir_crypt_quota"
+	f := vfs.BaseVirtualFolder{
+		Name:       folderName,
+		MappedPath: mappedPath,
+	}
+	f.FsConfig.Provider = sdk.CryptedFilesystemProvider
+	f.FsConfig.CryptConfig.Passphrase = kms.NewPlainSecret(defaultPassword)
+	_, _, err := httpdtest.AddFolder(f, http.StatusCreated)
+	assert.NoError(t, err)
+
+	u := getCryptFsUser()
+	// the user must have quota restrictions so home uploads are tracked (per-user
+	// quota tracking skips unrestricted users)
+	u.QuotaFiles = 100
+	u.QuotaSize = 1 << 20
+	u.VirtualFolders = append(u.VirtualFolders, vfs.VirtualFolder{
+		BaseVirtualFolder: vfs.BaseVirtualFolder{
+			Name: folderName,
+		},
+		VirtualPath: vdirPath,
+		// separate quota domain (not included in the user quota) with room to spare
+		QuotaFiles: 100,
+		QuotaSize:  1 << 20,
+	})
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+
+	testFileSize := int64(len(testFileContent))
+	encryptedSize, err := getEncryptedFileSize(testFileSize)
+	assert.NoError(t, err)
+
+	conn, client, err := getSftpClient(user)
+	if assert.NoError(t, err) {
+		defer conn.Close()
+		defer client.Close()
+
+		subDir := "cryptdir"
+		err = client.Mkdir(subDir)
+		assert.NoError(t, err)
+		err = writeSFTPFile(path.Join(subDir, testFileName), testFileSize, client)
+		assert.NoError(t, err)
+		// the encrypted size is charged to the user quota domain
+		user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+		assert.NoError(t, err)
+		assert.Equal(t, 1, user.UsedQuotaFiles)
+		assert.Equal(t, encryptedSize, user.UsedQuotaSize)
+
+		// cross-root rename of the directory into the CryptFs virtual folder domain
+		err = client.Rename(subDir, path.Join(vdirPath, subDir))
+		assert.NoError(t, err)
+
+		// the whole encrypted size must move to the folder, leaving the user empty
+		user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+		assert.NoError(t, err)
+		assert.Equal(t, 0, user.UsedQuotaFiles)
+		assert.Equal(t, int64(0), user.UsedQuotaSize)
+		folder, _, err := httpdtest.GetFolderByName(folderName, http.StatusOK)
+		assert.NoError(t, err)
+		assert.Equal(t, 1, folder.UsedQuotaFiles)
+		assert.Equal(t, encryptedSize, folder.UsedQuotaSize)
 	}
 
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
 	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
-	_, err = httpdtest.RemoveUser(baseUser, http.StatusOK)
+	_, err = httpdtest.RemoveFolder(vfs.BaseVirtualFolder{Name: folderName}, http.StatusOK)
 	assert.NoError(t, err)
-	err = os.RemoveAll(baseUser.GetHomeDir())
+	err = os.RemoveAll(mappedPath)
 	assert.NoError(t, err)
-	for _, folderName := range []string{folder1, folder2, folder3, folder4, folder5, folder6, folder7} {
-		_, err = httpdtest.RemoveFolder(vfs.BaseVirtualFolder{Name: folderName}, http.StatusOK)
-		assert.NoError(t, err)
-		err = os.RemoveAll(filepath.Join(os.TempDir(), folderName))
-		assert.NoError(t, err)
+}
+
+func TestCrossRootRenamePreservesFileModTime(t *testing.T) {
+	u := getTestUser()
+	mappedPath := filepath.Join(os.TempDir(), "vdir_mtime")
+	folderName := filepath.Base(mappedPath)
+	vdirPath := "/vdir_mtime"
+	f := vfs.BaseVirtualFolder{
+		Name:       folderName,
+		MappedPath: mappedPath,
 	}
+	_, _, err := httpdtest.AddFolder(f, http.StatusCreated)
+	assert.NoError(t, err)
+	u.VirtualFolders = append(u.VirtualFolders, vfs.VirtualFolder{
+		BaseVirtualFolder: vfs.BaseVirtualFolder{
+			Name: folderName,
+		},
+		VirtualPath: vdirPath,
+		QuotaFiles:  -1,
+		QuotaSize:   -1,
+	})
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+
+	conn, client, err := getSftpClient(user)
+	if assert.NoError(t, err) {
+		defer conn.Close()
+		defer client.Close()
+
+		err = writeSFTPFile(testFileName, 32, client)
+		assert.NoError(t, err)
+		// stamp a known modification time in the past
+		mtime := time.Now().Add(-72 * time.Hour).Truncate(time.Second)
+		err = client.Chtimes(testFileName, mtime, mtime)
+		assert.NoError(t, err)
+		// cross-root rename into the virtual folder (home and folder are different
+		// os.Root confinements, so this goes through the copy+delete fallback)
+		err = client.Rename(testFileName, path.Join(vdirPath, testFileName))
+		assert.NoError(t, err)
+		fi, err := client.Stat(path.Join(vdirPath, testFileName))
+		if assert.NoError(t, err) {
+			assert.WithinDuration(t, mtime, fi.ModTime(), time.Second,
+				"the cross-root rename must preserve the file modification time")
+		}
+	}
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveFolder(vfs.BaseVirtualFolder{Name: folderName}, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(mappedPath)
+	assert.NoError(t, err)
 }
 
 func TestDirs(t *testing.T) {
@@ -3230,16 +3548,71 @@ func TestFsPermissionErrors(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestRenameErrorOutsideHomeDir(t *testing.T) {
+func TestAtomicUploadOverwritePermission(t *testing.T) {
+	oldUploadMode := common.Config.UploadMode
+	defer func() {
+		common.Config.UploadMode = oldUploadMode
+	}()
+
+	u := getTestUser()
+	u.QuotaFiles = 1000
+	u.Permissions["/"] = []string{dataprovider.PermListItems, dataprovider.PermDownload, dataprovider.PermUpload}
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	for _, uploadMode := range []int{common.UploadModeAtomic, common.UploadModeAtomicWithResume} {
+		common.Config.UploadMode = uploadMode
+		conn, client, err := getSftpClient(user)
+		if assert.NoError(t, err) {
+			conn1, client1, err := getSftpClient(user)
+			if assert.NoError(t, err) {
+				f, err := client.OpenFile(testFileName, os.O_WRONLY|os.O_CREATE)
+				assert.NoError(t, err)
+				_, err = f.Write([]byte("first"))
+				assert.NoError(t, err)
+				f1, err := client1.OpenFile(testFileName, os.O_WRONLY|os.O_CREATE)
+				assert.NoError(t, err)
+				_, err = f1.Write([]byte("second"))
+				assert.NoError(t, err)
+				assert.NoError(t, f1.Close())
+				assert.Error(t, f.Close())
+				content, err := os.ReadFile(filepath.Join(user.GetHomeDir(), testFileName))
+				assert.NoError(t, err)
+				assert.Equal(t, []byte("second"), content)
+				entries, err := os.ReadDir(user.GetHomeDir())
+				assert.NoError(t, err)
+				assert.Len(t, entries, 1)
+				user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+				assert.NoError(t, err)
+				assert.Equal(t, 1, user.UsedQuotaFiles)
+				assert.Equal(t, int64(6), user.UsedQuotaSize)
+				_, err = client1.OpenFile(testFileName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+				assert.Error(t, err)
+				err = os.Remove(filepath.Join(user.GetHomeDir(), testFileName))
+				assert.NoError(t, err)
+				user.UsedQuotaFiles = 0
+				user.UsedQuotaSize = 0
+				_, err = httpdtest.UpdateQuotaUsage(user, "", http.StatusOK)
+				assert.NoError(t, err)
+				conn1.Close()
+				client1.Close()
+			}
+			conn.Close()
+			client.Close()
+		}
+	}
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
+func TestAtomicUploadErrorReadOnlyHomeDir(t *testing.T) {
 	if runtime.GOOS == osWindows {
 		t.Skip("this test is not available on Windows")
 	}
 	oldUploadMode := common.Config.UploadMode
-	oldTempPath := common.Config.TempPath
 
 	common.Config.UploadMode = common.UploadModeAtomicWithResume
-	common.Config.TempPath = filepath.Clean(os.TempDir())
-	vfs.SetTempPath(common.Config.TempPath)
 
 	u := getTestUser()
 	u.QuotaFiles = 1000
@@ -3253,14 +3626,19 @@ func TestRenameErrorOutsideHomeDir(t *testing.T) {
 
 		err = os.Chmod(user.GetHomeDir(), 0555)
 		assert.NoError(t, err)
+		defer os.Chmod(user.GetHomeDir(), os.ModePerm)
 
 		err = checkBasicSFTP(client)
 		assert.NoError(t, err)
+		// the atomic temp file lives in the home directory: with the home
+		// read-only the upload fails (create or close) and the quota is not
+		// updated
 		f, err := client.Create(testFileName)
-		assert.NoError(t, err)
-		_, err = f.Write(testFileContent)
-		assert.NoError(t, err)
-		err = f.Close()
+		if err == nil {
+			if _, err = f.Write(testFileContent); err == nil {
+				err = f.Close()
+			}
+		}
 		assert.ErrorIs(t, err, os.ErrPermission)
 
 		user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
@@ -3268,7 +3646,7 @@ func TestRenameErrorOutsideHomeDir(t *testing.T) {
 		assert.Equal(t, 0, user.UsedQuotaFiles)
 		assert.Equal(t, int64(0), user.UsedQuotaSize)
 
-		err = os.Chmod(user.GetHomeDir(), os.ModeDir)
+		err = os.Chmod(user.GetHomeDir(), os.ModePerm)
 		assert.NoError(t, err)
 	}
 
@@ -3278,8 +3656,6 @@ func TestRenameErrorOutsideHomeDir(t *testing.T) {
 	assert.NoError(t, err)
 
 	common.Config.UploadMode = oldUploadMode
-	common.Config.TempPath = oldTempPath
-	vfs.SetTempPath(oldTempPath)
 }
 
 func TestResolvePathError(t *testing.T) {
@@ -3294,8 +3670,6 @@ func TestResolvePathError(t *testing.T) {
 	err = conn.RemoveDir(testPath)
 	assert.Error(t, err)
 	err = conn.Rename(testPath, testPath+"1")
-	assert.Error(t, err)
-	err = conn.CreateSymlink(testPath, testPath+".sym")
 	assert.Error(t, err)
 	_, err = conn.DoStat(testPath, 0, false)
 	assert.Error(t, err)
@@ -3320,19 +3694,9 @@ func TestResolvePathError(t *testing.T) {
 	err = conn.Rename(testPath, "/vpath/subpath")
 	assert.Error(t, err)
 
-	outHomePath := filepath.Join(os.TempDir(), testFileName)
-	err = os.WriteFile(outHomePath, testFileContent, os.ModePerm)
+	err = conn.CloseFS()
 	assert.NoError(t, err)
-	err = os.Symlink(outHomePath, filepath.Join(u.HomeDir, testFileName+".link"))
-	assert.NoError(t, err)
-	err = os.WriteFile(filepath.Join(u.HomeDir, testFileName), testFileContent, os.ModePerm)
-	assert.NoError(t, err)
-	err = conn.CreateSymlink(testFileName, testFileName+".link")
-	assert.Error(t, err)
-
 	err = os.RemoveAll(u.GetHomeDir())
-	assert.NoError(t, err)
-	err = os.Remove(outHomePath)
 	assert.NoError(t, err)
 }
 
@@ -3566,6 +3930,19 @@ func TestDelayedQuotaUpdater(t *testing.T) {
 	assert.Equal(t, int64(0), userGet.UsedQuotaSize)
 	assert.Equal(t, int64(0), userGet.UsedUploadDataTransfer)
 	assert.Equal(t, int64(0), userGet.UsedDownloadDataTransfer)
+	dataprovider.StorePendingQuotaUpdates()
+	userGet, err = dataprovider.UserExists(user.Username, "")
+	assert.NoError(t, err)
+	assert.Equal(t, 10, userGet.UsedQuotaFiles)
+	assert.Equal(t, int64(6000), userGet.UsedQuotaSize)
+	assert.Equal(t, int64(100), userGet.UsedUploadDataTransfer)
+	assert.Equal(t, int64(200), userGet.UsedDownloadDataTransfer)
+	files, size, ulSize, dlSize, err = dataprovider.GetUsedQuota(user.Username)
+	assert.NoError(t, err)
+	assert.Equal(t, 10, files)
+	assert.Equal(t, int64(6000), size)
+	assert.Equal(t, int64(100), ulSize)
+	assert.Equal(t, int64(200), dlSize)
 
 	err = dataprovider.UpdateUserQuota(&user, 10, 6000, true)
 	assert.NoError(t, err)
@@ -3584,6 +3961,20 @@ func TestDelayedQuotaUpdater(t *testing.T) {
 	assert.Equal(t, int64(6000), userGet.UsedQuotaSize)
 	assert.Equal(t, int64(100), userGet.UsedUploadDataTransfer)
 	assert.Equal(t, int64(200), userGet.UsedDownloadDataTransfer)
+	err = dataprovider.UpdateUserQuota(&user, 10, 6000, false)
+	assert.NoError(t, err)
+	err = dataprovider.UpdateUserTransferQuota(&user, 100, 200, false)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	user, _, err = httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	files, size, ulSize, dlSize, err = dataprovider.GetUsedQuota(user.Username)
+	assert.NoError(t, err)
+	assert.Equal(t, 0, files)
+	assert.Equal(t, int64(0), size)
+	assert.Equal(t, int64(0), ulSize)
+	assert.Equal(t, int64(0), dlSize)
 
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
@@ -3608,6 +3999,11 @@ func TestDelayedQuotaUpdater(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, 0, folderGet.UsedQuotaFiles)
 	assert.Equal(t, int64(0), folderGet.UsedQuotaSize)
+	dataprovider.StorePendingQuotaUpdates()
+	folderGet, err = dataprovider.GetFolderByName(folder.Name)
+	assert.NoError(t, err)
+	assert.Equal(t, 10, folderGet.UsedQuotaFiles)
+	assert.Equal(t, int64(6000), folderGet.UsedQuotaSize)
 
 	err = dataprovider.UpdateVirtualFolderQuota(&folder, 10, 6000, true)
 	assert.NoError(t, err)
@@ -4757,7 +5153,7 @@ func TestEventRuleFsActions(t *testing.T) {
 		assert.NoError(t, err)
 		_, err = client.Stat(path.Join("basedir", testFileName))
 		assert.Error(t, err)
-		info, err := client.Stat(testFileName + "_renamed") //nolint:goconst
+		info, err := client.Stat(testFileName + "_renamed")
 		if assert.NoError(t, err) {
 			assert.Equal(t, size, info.Size())
 		}
@@ -4770,7 +5166,7 @@ func TestEventRuleFsActions(t *testing.T) {
 			return userGet.UsedQuotaFiles == 1 && userGet.UsedQuotaSize == size
 		}, 2*time.Second, 100*time.Millisecond)
 
-		for i := 0; i < 2; i++ {
+		for range 2 {
 			err = client.Mkdir(testFileName)
 			assert.NoError(t, err)
 			assert.Eventually(t, func() bool {
@@ -5167,6 +5563,13 @@ func TestEventRulePreDelete(t *testing.T) {
 				assert.NoError(t, err)
 				assert.Equal(t, 1, folder.UsedQuotaFiles)
 				assert.Equal(t, int64(100), folder.UsedQuotaSize)
+				// close the connection before removing the home dir, the open
+				// fs root would prevent the removal on Windows
+				err = client.Close()
+				assert.NoError(t, err)
+				err = conn.Close()
+				assert.NoError(t, err)
+				waitNoActiveConnections(t)
 				err = os.RemoveAll(user.GetHomeDir())
 				assert.NoError(t, err)
 			}
@@ -5181,6 +5584,7 @@ func TestEventRulePreDelete(t *testing.T) {
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveUser(localUser, http.StatusOK)
 	assert.NoError(t, err)
+	waitNoActiveConnections(t)
 	err = os.RemoveAll(localUser.GetHomeDir())
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveFolder(vfs.BaseVirtualFolder{Name: movePath}, http.StatusOK)
@@ -6020,7 +6424,7 @@ func TestEventActionCompress(t *testing.T) {
 			assert.NoError(t, err)
 			err = f.Close()
 			assert.NoError(t, err)
-			info, err := client.Stat(testFileName + ".zip") //nolint:goconst
+			info, err := client.Stat(testFileName + ".zip")
 			if assert.NoError(t, err) {
 				assert.Greater(t, info.Size(), int64(0))
 				// check quota
@@ -6060,6 +6464,18 @@ func TestEventActionCompress(t *testing.T) {
 				assert.Equal(t, expectedQuotaSize+archiveSize, user.UsedQuotaSize,
 					"quota size after overwrite does no match for user %q", user.Username)
 			}
+			// the users share the same home dir, close the connection before
+			// the next iteration removes it: the open fs root would prevent
+			// the removal on Windows. The cached SFTP connection to the local
+			// user must be closed too, it keeps the home dir root open
+			err = client.Close()
+			assert.NoError(t, err)
+			err = conn.Close()
+			assert.NoError(t, err)
+			for _, stat := range common.Connections.GetStats("") {
+				common.Connections.Close(stat.ConnectionID, "")
+			}
+			waitNoActiveConnections(t)
 		}
 		if user.Username == localUser.Username {
 			err = os.RemoveAll(user.GetHomeDir())
@@ -6168,7 +6584,7 @@ func TestEventActionCompressQuotaErrors(t *testing.T) {
 		assert.NoError(t, err)
 		err = writeSFTPFile(path.Join(testDir, "2", testFileName), fileSize, client)
 		assert.NoError(t, err)
-		err = client.Symlink(path.Join(testDir, "2", testFileName), path.Join(testDir, "2", testFileName+"_link"))
+		err = os.Symlink(testFileName, filepath.Join(user.GetHomeDir(), testDir, "2", testFileName+"_link"))
 		assert.NoError(t, err)
 		// trigger the compress action
 		err = client.Mkdir("a")
@@ -6176,8 +6592,8 @@ func TestEventActionCompressQuotaErrors(t *testing.T) {
 		err = client.Rename("a", "b")
 		assert.NoError(t, err)
 		assert.Eventually(t, func() bool {
-			_, err := client.Stat(zipPath)
-			return err == nil
+			userGet, _, err := httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+			return err == nil && userGet.UsedQuotaFiles == 3
 		}, 3*time.Second, 100*time.Millisecond)
 		err = client.Remove(zipPath)
 		assert.NoError(t, err)
@@ -6320,7 +6736,7 @@ func TestEventActionCompressQuotaFolder(t *testing.T) {
 		assert.NoError(t, err)
 		expectedQuotaSize := int64(len(testFileContent))
 		expectedQuotaFiles := 1
-		err = client.Symlink(path.Join(testDir, testFileName), path.Join(testDir, testFileName+"_link"))
+		err = os.Symlink(testFileName, filepath.Join(user.GetHomeDir(), testDir, testFileName+"_link"))
 		assert.NoError(t, err)
 		f, err := client.Create(path.Join(testDir, testFileName))
 		assert.NoError(t, err)
@@ -6584,9 +7000,10 @@ func TestEventActionEmailAttachments(t *testing.T) {
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveUser(localUser, http.StatusOK)
 	assert.NoError(t, err)
-	err = os.RemoveAll(localUser.GetHomeDir())
-	assert.NoError(t, err)
 	_, err = httpdtest.RemoveUser(cryptFsUser, http.StatusOK)
+	assert.NoError(t, err)
+	waitNoActiveConnections(t)
+	err = os.RemoveAll(localUser.GetHomeDir())
 	assert.NoError(t, err)
 	err = os.RemoveAll(cryptFsUser.GetHomeDir())
 	assert.NoError(t, err)
@@ -7245,6 +7662,7 @@ func TestEventRuleIDPLogin(t *testing.T) {
 	admin.Status = 0
 	_, _, err = httpdtest.UpdateAdmin(*admin, http.StatusOK)
 	assert.NoError(t, err)
+	lastReceivedEmail.reset()
 	user, admin, err = common.HandleIDPLoginEvent(common.EventParams{
 		Name:   username,
 		Event:  common.IDPLoginAdmin,
@@ -7255,9 +7673,13 @@ func TestEventRuleIDPLogin(t *testing.T) {
 		assert.Equal(t, 0, admin.Status)
 	}
 	assert.NoError(t, err)
+	assert.Eventually(t, func() bool {
+		return lastReceivedEmail.get().From != ""
+	}, 3000*time.Millisecond, 100*time.Millisecond)
 	action1.Options.IDPConfig.Mode = 0
 	action1, _, err = httpdtest.UpdateEventAction(action1, http.StatusOK)
 	assert.NoError(t, err)
+	lastReceivedEmail.reset()
 	user, admin, err = common.HandleIDPLoginEvent(common.EventParams{
 		Name:   username,
 		Event:  common.IDPLoginAdmin,
@@ -7268,6 +7690,9 @@ func TestEventRuleIDPLogin(t *testing.T) {
 		assert.Equal(t, 1, admin.Status)
 	}
 	assert.NoError(t, err)
+	assert.Eventually(t, func() bool {
+		return lastReceivedEmail.get().From != ""
+	}, 3000*time.Millisecond, 100*time.Millisecond)
 	_, err = httpdtest.RemoveAdmin(*admin, http.StatusOK)
 	assert.NoError(t, err)
 
@@ -7309,16 +7734,21 @@ func TestEventRuleIDPLogin(t *testing.T) {
 	action1.Options.IDPConfig.TemplateAdmin = `{}`
 	action1, _, err = httpdtest.UpdateEventAction(action1, http.StatusOK)
 	assert.NoError(t, err)
+	lastReceivedEmail.reset()
 	_, _, err = common.HandleIDPLoginEvent(common.EventParams{
 		Name:   username,
 		Event:  common.IDPLoginAdmin,
 		Status: 1,
 	}, &customFields)
 	assert.ErrorIs(t, err, util.ErrValidation)
+	assert.Eventually(t, func() bool {
+		return lastReceivedEmail.get().From != ""
+	}, 3000*time.Millisecond, 100*time.Millisecond)
 
 	_, err = httpdtest.RemoveEventRule(rule1, http.StatusOK)
 	assert.NoError(t, err)
 
+	lastReceivedEmail.reset()
 	user, admin, err = common.HandleIDPLoginEvent(common.EventParams{
 		Name:   username,
 		Event:  common.IDPLoginAdmin,
@@ -7327,6 +7757,9 @@ func TestEventRuleIDPLogin(t *testing.T) {
 	assert.Nil(t, user)
 	assert.Nil(t, admin)
 	assert.NoError(t, err)
+	assert.Eventually(t, func() bool {
+		return lastReceivedEmail.get().From != ""
+	}, 3000*time.Millisecond, 100*time.Millisecond)
 
 	_, err = httpdtest.RemoveEventRule(rule2, http.StatusOK)
 	assert.NoError(t, err)
@@ -7338,6 +7771,144 @@ func TestEventRuleIDPLogin(t *testing.T) {
 	smtpCfg = smtp.Config{}
 	err = smtpCfg.Initialize(configDir, true)
 	require.NoError(t, err)
+}
+
+func TestEventRuleIDPLoginUserActions(t *testing.T) {
+	u := getTestUser()
+	user1, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	u = getTestUser()
+	u.Username += "_2"
+	u.HomeDir += "_2"
+	user2, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	a1 := dataprovider.BaseEventAction{
+		Name: "a1",
+		Type: dataprovider.ActionTypeFilesystem,
+		Options: dataprovider.BaseEventActionOptions{
+			FsConfig: dataprovider.EventActionFilesystemConfig{
+				Type:   dataprovider.FilesystemActionMkdirs,
+				MkDirs: []string{"/idp_{{.Name}}"},
+			},
+		},
+	}
+	action1, _, err := httpdtest.AddEventAction(a1, http.StatusCreated)
+	assert.NoError(t, err)
+	userTmpl, err := json.Marshal(map[string]any{
+		"username": "{{.Name}}",
+		"status":   1,
+		"home_dir": filepath.Join(os.TempDir(), "{{.Name}}"),
+		"permissions": map[string][]string{
+			"/": {dataprovider.PermAny},
+		},
+	})
+	require.NoError(t, err)
+	adminTmpl, err := json.Marshal(map[string]any{
+		"username":    "{{.Name}}",
+		"status":      1,
+		"permissions": []string{dataprovider.PermAdminAny},
+	})
+	require.NoError(t, err)
+	a2 := dataprovider.BaseEventAction{
+		Name: "a2",
+		Type: dataprovider.ActionTypeIDPAccountCheck,
+		Options: dataprovider.BaseEventActionOptions{
+			IDPConfig: dataprovider.EventActionIDPAccountCheck{
+				Mode:          1,
+				TemplateUser:  string(userTmpl),
+				TemplateAdmin: string(adminTmpl),
+			},
+		},
+	}
+	action2, _, err := httpdtest.AddEventAction(a2, http.StatusCreated)
+	assert.NoError(t, err)
+	r1 := dataprovider.EventRule{
+		Name:    "test rule IDP login user actions",
+		Status:  1,
+		Trigger: dataprovider.EventTriggerIDPLogin,
+		Conditions: dataprovider.EventConditions{
+			IDPLoginEvent: dataprovider.IDPLoginAny,
+		},
+		Actions: []dataprovider.EventAction{
+			{
+				BaseEventAction: dataprovider.BaseEventAction{
+					Name: action2.Name,
+				},
+				Order: 1,
+				Options: dataprovider.EventActionOptions{
+					ExecuteSync: true,
+				},
+			},
+			{
+				BaseEventAction: dataprovider.BaseEventAction{
+					Name: action1.Name,
+				},
+				Order: 2,
+			},
+		},
+	}
+	rule1, resp, err := httpdtest.AddEventRule(r1, http.StatusCreated)
+	assert.NoError(t, err, string(resp))
+	// the actions are executed only for the user logging in
+	_, _, err = common.HandleIDPLoginEvent(common.EventParams{
+		Name:   user1.Username,
+		Event:  common.IDPLoginUser,
+		Status: 1,
+	}, nil)
+	assert.NoError(t, err)
+	dirName := "idp_" + user1.Username
+	assert.Eventually(t, func() bool {
+		_, err := os.Stat(filepath.Join(user1.GetHomeDir(), dirName))
+		return err == nil
+	}, 2*time.Second, 50*time.Millisecond)
+	// user specific actions are not executed for admins, the other actions are
+	_, admin, err := common.HandleIDPLoginEvent(common.EventParams{
+		Name:   user2.Username,
+		Event:  common.IDPLoginAdmin,
+		Status: 1,
+	}, nil)
+	assert.NoError(t, err)
+	if assert.NotNil(t, admin) {
+		assert.Equal(t, user2.Username, admin.Username)
+		_, err = httpdtest.RemoveAdmin(*admin, http.StatusOK)
+		assert.NoError(t, err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	assert.NoDirExists(t, filepath.Join(user2.GetHomeDir(), dirName))
+	assert.NoDirExists(t, filepath.Join(user2.GetHomeDir(), "idp_"+user2.Username))
+	// the cached rule is not modified
+	_, _, err = common.HandleIDPLoginEvent(common.EventParams{
+		Name:   user2.Username,
+		Event:  common.IDPLoginUser,
+		Status: 1,
+	}, nil)
+	assert.NoError(t, err)
+	assert.Eventually(t, func() bool {
+		_, err := os.Stat(filepath.Join(user2.GetHomeDir(), "idp_"+user2.Username))
+		return err == nil
+	}, 2*time.Second, 50*time.Millisecond)
+	// reserved usernames are not allowed
+	_, _, err = common.HandleIDPLoginEvent(common.EventParams{
+		Name:   dataprovider.ActionExecutorSystem,
+		Event:  common.IDPLoginUser,
+		Status: 1,
+	}, nil)
+	assert.Error(t, err)
+	time.Sleep(300 * time.Millisecond)
+	assert.NoDirExists(t, filepath.Join(dataprovider.GetBackupsPath(), "idp_"+dataprovider.ActionExecutorSystem))
+
+	_, err = httpdtest.RemoveEventRule(rule1, http.StatusOK)
+	assert.NoError(t, err)
+	for _, action := range []dataprovider.BaseEventAction{action1, action2} {
+		_, err = httpdtest.RemoveEventAction(action, http.StatusOK)
+		assert.NoError(t, err)
+	}
+	for _, user := range []dataprovider.User{user1, user2} {
+		_, err = httpdtest.RemoveUser(user, http.StatusOK)
+		assert.NoError(t, err)
+		err = os.RemoveAll(user.GetHomeDir())
+		assert.NoError(t, err)
+	}
 }
 
 func TestEventRuleEmailField(t *testing.T) {
@@ -7704,7 +8275,7 @@ func TestEventRuleIPBlocked(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	assert.Empty(t, lastReceivedEmail.get().From, lastReceivedEmail.get().Data)
 
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		user.Password = "wrong_pwd"
 		_, _, err = getSftpClient(user)
 		assert.Error(t, err)
@@ -7733,6 +8304,7 @@ func TestEventRuleIPBlocked(t *testing.T) {
 	assert.NoError(t, err)
 	err = dataprovider.DeleteUser(user.Username, "", "", "")
 	assert.NoError(t, err)
+	waitNoActiveConnections(t)
 	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 
@@ -8614,29 +9186,31 @@ func TestMaxSessionsSameConnection(t *testing.T) {
 		defer conn.Close()
 		defer client.Close()
 
+		// keep this connection busy with a slow transfer; an active transfer
+		// must still count as a single session.
 		var wg sync.WaitGroup
-		numErrors := 0
-		for i := 0; i <= 2; i++ {
-			wg.Add(1)
-			go func(counter int) {
-				defer wg.Done()
+		var writeErr error
+		wg.Go(func() {
+			writeErr = writeSFTPFile(testFileName, 64*1024, client)
+		})
+		// wait for the transfer to start
+		time.Sleep(100 * time.Millisecond)
 
-				var err error
-				if counter < 2 {
-					err = writeSFTPFile(fmt.Sprintf("%s_%d", testFileName, counter), 64*1024, client)
-				} else {
-					// wait for the transfers to start
-					time.Sleep(50 * time.Millisecond)
-					_, _, err = getSftpClient(user)
-				}
-				if err != nil {
-					numErrors++
-				}
-			}(i)
+		// a second connection is allowed: two concurrent sessions == MaxSessions
+		conn1, client1, err := getSftpClient(user)
+		assert.NoError(t, err)
+		// a third connection exceeds MaxSessions and is rejected
+		_, _, err = getSftpClient(user)
+		assert.Error(t, err)
+
+		if client1 != nil {
+			client1.Close()
 		}
-
+		if conn1 != nil {
+			conn1.Close()
+		}
 		wg.Wait()
-		assert.Equal(t, 1, numErrors)
+		assert.NoError(t, writeErr)
 	}
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
@@ -8793,6 +9367,37 @@ func TestMultiStepBuiltinKeyboardAuth(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestRenameOntoHardLink(t *testing.T) {
+	if runtime.GOOS == osWindows {
+		t.Skip("this test is not available on Windows")
+	}
+	u := getTestUser()
+	u.QuotaFiles = 100
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	require.NoError(t, err)
+
+	conn, client, err := getSftpClient(user)
+	if assert.NoError(t, err) {
+		defer conn.Close()
+		defer client.Close()
+
+		assert.NoError(t, writeSFTPFile(testFileName, 100, client))
+		assert.NoError(t, os.Link(filepath.Join(user.GetHomeDir(), testFileName),
+			filepath.Join(user.GetHomeDir(), "hard.txt")))
+		assert.NoError(t, client.Rename(testFileName, "hard.txt"))
+		// POSIX rename between two links to one file leaves both
+		assert.FileExists(t, filepath.Join(user.GetHomeDir(), "hard.txt"))
+		user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+		assert.NoError(t, err)
+		assert.Equal(t, 1, user.UsedQuotaFiles)
+		assert.Equal(t, int64(100), user.UsedQuotaSize)
+	}
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	assert.NoError(t, os.RemoveAll(user.GetHomeDir()))
+}
+
 func TestRenameSymlink(t *testing.T) {
 	u := getTestUser()
 	testDir := "/dir-no-create-links"
@@ -8807,7 +9412,7 @@ func TestRenameSymlink(t *testing.T) {
 		defer client.Close()
 		err = client.Mkdir(otherDir)
 		assert.NoError(t, err)
-		err = client.Symlink(otherDir, otherDir+".link")
+		err = os.Symlink(otherDir, filepath.Join(user.GetHomeDir(), otherDir+".link"))
 		assert.NoError(t, err)
 		err = client.Rename(otherDir+".link", path.Join(testDir, "symlink"))
 		assert.ErrorIs(t, err, os.ErrPermission)
@@ -8859,6 +9464,85 @@ func TestSplittedDeletePerms(t *testing.T) {
 	}
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
+func TestRenameDirFilterScope(t *testing.T) {
+	u := getTestUser()
+	u.Filters.FilePatterns = []sdk.PatternsFilter{
+		{
+			Path:           "/alpha",
+			DeniedPatterns: []string{"*.bin"},
+		},
+	}
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	conn, client, err := getSftpClient(user)
+	if assert.NoError(t, err) {
+		defer conn.Close()
+		defer client.Close()
+		err = client.Mkdir("/alpha")
+		assert.NoError(t, err)
+		err = writeSFTPFile(path.Join("/alpha", testFileName), 32, client)
+		assert.NoError(t, err)
+		err = client.Rename("/alpha", "/beta")
+		assert.ErrorIs(t, err, os.ErrPermission)
+		_, err = client.Stat("/beta")
+		assert.ErrorIs(t, err, os.ErrNotExist)
+		_, err = client.Stat(path.Join("/alpha", testFileName))
+		assert.NoError(t, err)
+		err = client.Rename(path.Join("/alpha", testFileName), path.Join("/alpha", testFileName+"_renamed"))
+		assert.NoError(t, err)
+		err = client.Mkdir(testDir)
+		assert.NoError(t, err)
+		err = writeSFTPFile(path.Join(testDir, testFileName), 32, client)
+		assert.NoError(t, err)
+		err = client.Rename(testDir, testDir+"_renamed")
+		assert.NoError(t, err)
+		_, err = client.Stat(path.Join(testDir+"_renamed", testFileName))
+		assert.NoError(t, err)
+	}
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	waitNoActiveConnections(t)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+func TestRenameDirRestrictionInsideTree(t *testing.T) {
+	u := getTestUser()
+	u.Permissions["/source/sub"] = []string{dataprovider.PermListItems, dataprovider.PermDownload}
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	conn, client, err := getSftpClient(user)
+	if assert.NoError(t, err) {
+		defer conn.Close()
+		defer client.Close()
+		err = client.MkdirAll("/source/sub")
+		assert.NoError(t, err)
+		err = client.Rename("/source", "/target")
+		assert.ErrorIs(t, err, os.ErrPermission)
+		_, err = client.Stat("/target")
+		assert.ErrorIs(t, err, os.ErrNotExist)
+		_, err = client.Stat("/source/sub")
+		assert.NoError(t, err)
+	}
+	u.Permissions["/source/sub"] = []string{dataprovider.PermListItems, dataprovider.PermRename}
+	_, _, err = httpdtest.UpdateUser(u, http.StatusOK, "")
+	assert.NoError(t, err)
+
+	conn, client, err = getSftpClient(user)
+	if assert.NoError(t, err) {
+		defer conn.Close()
+		defer client.Close()
+		err = client.Rename("/source", "/target")
+		assert.NoError(t, err)
+		_, err = client.Stat("/target/sub")
+		assert.NoError(t, err)
+	}
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	waitNoActiveConnections(t)
 	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 }
@@ -9279,6 +9963,30 @@ func TestNonLocalCrossRenameNonLocalBaseUser(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestCopyMergeHiddenTargetDir(t *testing.T) {
+	u := getTestUser()
+	u.Filters.FilePatterns = []sdk.PatternsFilter{
+		{Path: "/dst/src", DeniedPatterns: []string{"hid*"}, DenyPolicy: sdk.DenyPolicyHide},
+	}
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	for _, dir := range []string{"src/hid", "dst/src"} {
+		assert.NoError(t, os.MkdirAll(filepath.Join(user.GetHomeDir(), dir), os.ModePerm))
+	}
+	// copying an empty directory onto a hidden name fails the same way whether
+	// the target exists or not
+	out, err := runSSHCommand("sftpgo-copy /src /dst", user)
+	assert.Error(t, err, string(out))
+	assert.NoError(t, os.Mkdir(filepath.Join(user.GetHomeDir(), "dst", "src", "hid"), os.ModePerm))
+	out, err = runSSHCommand("sftpgo-copy /src /dst", user)
+	assert.Error(t, err, string(out))
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
 func TestCopyAndRemoveSSHCommands(t *testing.T) {
 	u := getTestUser()
 	u.QuotaFiles = 1000
@@ -9345,8 +10053,8 @@ func TestCopyAndRemoveSSHCommands(t *testing.T) {
 			err = writeSFTPFile(p, fileSize, client)
 			assert.NoError(t, err)
 		}
-		// create a symlink, copying a symlink is not supported
-		err = client.Symlink(path.Join("/", dir1, testFileName), path.Join("/", dir1, testFileName+"_link"))
+		// copying a symlink is not supported
+		err = os.Symlink(testFileName, filepath.Join(user.GetHomeDir(), dir1, testFileName+"_link"))
 		assert.NoError(t, err)
 		out, err = runSSHCommand(fmt.Sprintf("sftpgo-copy %s %s", path.Join("/", dir1, testFileName+"_link"),
 			path.Join("/", testFileName+"_link")), user)
@@ -9428,6 +10136,75 @@ func TestCopyAndRemoveSSHCommands(t *testing.T) {
 	assert.NoError(t, err)
 	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
+}
+
+func TestCopyIntoItselfOnSFTPFs(t *testing.T) {
+	// user1 is a local account with a folder inside "/src" that reaches its "/dst"
+	// through a link, user2 has user1 as SFTP storage: on user2 the folder is a
+	// directory of the remote server, compared by listing
+	// usernames of their own: user2 must not reuse a cached SFTP session that
+	// another test opened as a user with the same name
+	user1 := getTestUser()
+	user1.Username += "_itself1"
+	user1.HomeDir = filepath.Join(homeBasePath, user1.Username)
+	user2 := getTestUser()
+	user2.Username += "_itself2"
+	user2.HomeDir = filepath.Join(homeBasePath, user2.Username)
+	mappedPath := filepath.Join(os.TempDir(), "alias_"+xid.New().String())
+	require.NoError(t, os.MkdirAll(filepath.Join(user1.GetHomeDir(), "dst"), os.ModePerm))
+	require.NoError(t, os.MkdirAll(filepath.Join(user1.GetHomeDir(), "src"), os.ModePerm))
+	require.NoError(t, os.WriteFile(filepath.Join(user1.GetHomeDir(), "src", "f.txt"), []byte("content"), 0o666))
+	require.NoError(t, os.MkdirAll(filepath.Join(user1.GetHomeDir(), "tree", "a", "a"), os.ModePerm))
+	if err := os.Symlink(filepath.Join(user1.GetHomeDir(), "dst"), mappedPath); err != nil {
+		t.Skipf("unable to create a symlink: %v", err)
+	}
+	folder, _, err := httpdtest.AddFolder(vfs.BaseVirtualFolder{
+		Name:       filepath.Base(mappedPath),
+		MappedPath: mappedPath,
+	}, http.StatusCreated)
+	require.NoError(t, err)
+	user1.VirtualFolders = append(user1.VirtualFolders, vfs.VirtualFolder{
+		BaseVirtualFolder: vfs.BaseVirtualFolder{
+			Name: folder.Name,
+		},
+		VirtualPath: "/src/m",
+	})
+	user2.FsConfig.Provider = sdk.SFTPFilesystemProvider
+	user2.FsConfig.SFTPConfig = vfs.SFTPFsConfig{
+		BaseSFTPFsConfig: sdk.BaseSFTPFsConfig{
+			Endpoint: sftpServerAddr,
+			Username: user1.Username,
+		},
+		Password: kms.NewPlainSecret(defaultPassword),
+	}
+	user1, resp, err := httpdtest.AddUser(user1, http.StatusCreated)
+	require.NoError(t, err, string(resp))
+	user2, resp, err = httpdtest.AddUser(user2, http.StatusCreated)
+	require.NoError(t, err, string(resp))
+
+	out, err := runSSHCommand("sftpgo-copy /src /dst", user2)
+	assert.Error(t, err, string(out))
+	// "/src/m" is the parent of the target "/dst/src": the walk stops when it
+	// reaches the target, after creating the empty directory it would copy into
+	entries, err := os.ReadDir(filepath.Join(user1.GetHomeDir(), "dst", "src", "m", "src"))
+	assert.NoError(t, err)
+	assert.Empty(t, entries)
+	// a directory holding one with the same name, created in the same second as
+	// the copy target directories, is copied
+	out, err = runSSHCommand("sftpgo-copy /tree /tree_copy", user2)
+	assert.NoError(t, err, string(out))
+	_, err = os.Stat(filepath.Join(user1.GetHomeDir(), "tree_copy", "a", "a"))
+	assert.NoError(t, err)
+
+	_, err = httpdtest.RemoveUser(user2, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveUser(user1, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveFolder(folder, http.StatusOK)
+	assert.NoError(t, err)
+	assert.NoError(t, os.Remove(mappedPath))
+	assert.NoError(t, os.RemoveAll(user1.GetHomeDir()))
+	assert.NoError(t, os.RemoveAll(user2.GetHomeDir()))
 }
 
 func TestCopyAndRemovePermissions(t *testing.T) {
@@ -9816,6 +10593,21 @@ func getWebDavClient(user dataprovider.User) *gowebdav.Client {
 	return client
 }
 
+// waitNoActiveConnections waits for the active connections to be removed.
+// The filesystems of a connection are closed when the connection is removed
+// from the active ones, this happens after the client disconnects or the
+// user is deleted. On Windows an open filesystem root prevents the removal
+// of the home directory, so tests must wait before cleaning up.
+func waitNoActiveConnections(t *testing.T) {
+	t.Helper()
+	if !assert.Eventually(t, func() bool { return len(common.Connections.GetStats("")) == 0 },
+		2*time.Second, 100*time.Millisecond) {
+		for _, st := range common.Connections.GetStats("") {
+			t.Logf("leftover connection: user %q proto %q id %q", st.Username, st.Protocol, st.ConnectionID)
+		}
+	}
+}
+
 func getTestUser() dataprovider.User {
 	user := dataprovider.User{
 		BaseUser: sdk.BaseUser{
@@ -9896,7 +10688,7 @@ func writeSFTPFileNoCheck(name string, size int64, client *sftp.Client) error {
 
 func getUploadScriptEnvContent(envVar string) []byte {
 	content := []byte("#!/bin/sh\n\n")
-	content = append(content, []byte(fmt.Sprintf("if [ -z \"$%s\" ]\n", envVar))...)
+	content = append(content, fmt.Appendf(nil, "if [ -z \"$%s\" ]\n", envVar)...)
 	content = append(content, []byte("then\n")...)
 	content = append(content, []byte("    exit 1\n")...)
 	content = append(content, []byte("else\n")...)
@@ -9909,17 +10701,17 @@ func getUploadScriptContent(movedPath, logFilePath string, exitStatus int) []byt
 	content := []byte("#!/bin/sh\n\n")
 	content = append(content, []byte("sleep 1\n")...)
 	if logFilePath != "" {
-		content = append(content, []byte(fmt.Sprintf("echo $@ > %v\n", logFilePath))...)
+		content = append(content, fmt.Appendf(nil, "echo $@ > %v\n", logFilePath)...)
 	}
-	content = append(content, []byte(fmt.Sprintf("mv ${SFTPGO_ACTION_PATH} %v\n", movedPath))...)
-	content = append(content, []byte(fmt.Sprintf("exit %d", exitStatus))...)
+	content = append(content, fmt.Appendf(nil, "mv ${SFTPGO_ACTION_PATH} %v\n", movedPath)...)
+	content = append(content, fmt.Appendf(nil, "exit %d", exitStatus)...)
 	return content
 }
 
 func getSaveProviderObjectScriptContent(outFilePath string, exitStatus int) []byte {
 	content := []byte("#!/bin/sh\n\n")
-	content = append(content, []byte(fmt.Sprintf("echo ${SFTPGO_OBJECT_DATA} > %v\n", outFilePath))...)
-	content = append(content, []byte(fmt.Sprintf("exit %d", exitStatus))...)
+	content = append(content, fmt.Appendf(nil, "echo ${SFTPGO_OBJECT_DATA} > %v\n", outFilePath)...)
+	content = append(content, fmt.Appendf(nil, "exit %d", exitStatus)...)
 	return content
 }
 
@@ -10025,4 +10817,518 @@ func startHTTPFs() {
 		}
 	}()
 	waitTCPListening(fmt.Sprintf(":%d", httpFsPort))
+}
+
+func hasShortName(t *testing.T, dir, shortName string) bool {
+	t.Helper()
+	p := filepath.Join(filepath.Dir(dir), shortName)
+	if _, err := os.Stat(p); err == nil {
+		t.Logf("%q is a short name generated by the volume", p)
+		return true
+	}
+	if out, err := exec.Command("fsutil", "file", "setshortname", dir, shortName).CombinedOutput(); err != nil {
+		t.Logf("short names are not available on this volume, skipping their checks: %v, %s", err, out)
+		return false
+	}
+	if _, err := os.Stat(p); err != nil {
+		t.Logf("%q was assigned but does not resolve, skipping the short name checks: %v", p, err)
+		return false
+	}
+	t.Logf("%q is a short name assigned with fsutil", p)
+	return true
+}
+
+func TestKeyPathWildcardKeys(t *testing.T) {
+	if runtime.GOOS != osWindows && runtime.GOOS != "darwin" {
+		t.Skip("this test is only available on Windows and macOS")
+	}
+	u := getTestUser()
+	u.Permissions["/arch*"] = readOnlyPerms
+	u.Permissions["/log[a-c]"] = readOnlyPerms
+	u.Permissions["/DOC[A-C]"] = readOnlyPerms
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	require.NoError(t, err)
+	for _, dir := range []string{"archive", "logb", "logd", "docb", "docd"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(user.GetHomeDir(), dir), os.ModePerm))
+	}
+
+	conn, client, err := getSftpClient(user)
+	if assert.NoError(t, err) {
+		defer conn.Close()
+		defer client.Close()
+
+		// wildcard keys and ranges written with letters of one case match every
+		// ASCII case of the name
+		for _, tc := range []struct{ request, key string }{
+			{"/archive/f1", "archive"},
+			{"/ARCHIVE/f1", "archive"},
+			{"/Archive/f1", "archive"},
+			{"/LOGB/f1", "logb"},
+			{"/docb/f1", "docb"},
+			{"/DocB/f1", "docb"},
+		} {
+			assertKeySpellingDenied(t, client, user.GetHomeDir(), tc.request, tc.key)
+		}
+		// outside the range
+		assert.NoError(t, writeSFTPFile("/LOGD/f1", 10, client), "/LOGD/f1")
+		assert.NoError(t, writeSFTPFile("/docd/f1", 10, client), "/docd/f1")
+		closeSFTPClient(t, conn, client)
+	}
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	assert.NoError(t, os.RemoveAll(user.GetHomeDir()))
+}
+
+var readOnlyPerms = []string{dataprovider.PermListItems, dataprovider.PermDownload}
+
+// closeSFTPClient closes the client and waits until the server closes the connection
+// and the storage it holds open: Windows refuses to remove an open directory.
+func closeSFTPClient(t *testing.T, conn *ssh.Client, client *sftp.Client) {
+	t.Helper()
+	assert.NoError(t, client.Close())
+	assert.NoError(t, conn.Close())
+	waitNoActiveConnections(t)
+}
+
+// assertKeySpellingDenied writes below request and expects a permission error when
+// the storage resolves its directory to keyDir or the two differ only in the case of
+// ASCII letters, which get the key's settings on any volume, a not found error
+// otherwise. The log records which one applied.
+func assertKeySpellingDenied(t *testing.T, client *sftp.Client, homeDir, request, keyDir string) {
+	t.Helper()
+	keyInfo, err := os.Stat(filepath.Join(homeDir, keyDir))
+	require.NoError(t, err)
+	err = writeSFTPFile(request, 10, client)
+	dir := filepath.Join(homeDir, filepath.FromSlash(path.Dir(request)))
+	if info, statErr := os.Stat(dir); statErr == nil && os.SameFile(info, keyInfo) {
+		t.Logf("%q reaches the key directory %q", request, keyDir)
+		assert.ErrorIs(t, err, os.ErrPermission, request)
+		return
+	}
+	if util.EqualFoldASCII(path.Dir(request), "/"+filepath.ToSlash(keyDir)) {
+		t.Logf("%q is another directory than %q, the key applies by ASCII case", request, keyDir)
+		assert.ErrorIs(t, err, os.ErrPermission, request)
+		return
+	}
+	t.Logf("%q is another directory than %q", request, keyDir)
+	assert.ErrorIs(t, err, os.ErrNotExist, request)
+}
+
+func TestKeyPathWindowsProtocol(t *testing.T) {
+	if runtime.GOOS != osWindows {
+		t.Skip("this test is only available on Windows")
+	}
+	mappedPath := filepath.Join(os.TempDir(), "keypath_vf")
+	folder, _, err := httpdtest.AddFolder(vfs.BaseVirtualFolder{
+		Name:       filepath.Base(mappedPath),
+		MappedPath: mappedPath,
+	}, http.StatusCreated)
+	require.NoError(t, err)
+
+	u := getTestUser()
+	u.Permissions["/private"] = readOnlyPerms
+	u.Permissions["/étude"] = readOnlyPerms
+	u.Permissions["/étude2"] = readOnlyPerms
+	u.Permissions["/aaa/étude/bbb"] = readOnlyPerms
+	u.Permissions["/vf/private"] = readOnlyPerms
+	u.Permissions["/privatedirectory"] = readOnlyPerms
+	u.Filters.FilePatterns = []sdk.PatternsFilter{
+		{Path: "/upl", DeniedPatterns: []string{"*.exe"}},
+	}
+	u.VirtualFolders = append(u.VirtualFolders, vfs.VirtualFolder{
+		BaseVirtualFolder: vfs.BaseVirtualFolder{Name: folder.Name},
+		VirtualPath:       "/vf",
+	})
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	require.NoError(t, err)
+	for _, dir := range []string{"private", "étude", filepath.Join("aaa", "étude", "bbb"), "upl", "privatedirectory"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(user.GetHomeDir(), dir), os.ModePerm))
+	}
+	require.NoError(t, os.MkdirAll(filepath.Join(mappedPath, "private"), os.ModePerm))
+	require.NoError(t, os.WriteFile(filepath.Join(user.GetHomeDir(), "private", "f.txt"), []byte("data"), 0666))
+
+	conn, client, err := getSftpClient(user)
+	if assert.NoError(t, err) {
+		defer conn.Close()
+		defer client.Close()
+
+		// ASCII spellings of a key
+		for _, p := range []string{"/private/f1", "/PRIVATE/f1", "/Private/f1"} {
+			assert.Error(t, writeSFTPFile(p, 10, client), p)
+		}
+		f, err := client.Open("/PRIVATE/f.txt")
+		if assert.NoError(t, err) {
+			assert.NoError(t, f.Close())
+		}
+		// names ending with a dot or a space are not allowed, short names do not exist
+		for _, p := range []string{"/private./f1", "/private /f1", "/private../f1"} {
+			assert.ErrorIs(t, writeSFTPFile(p, 10, client), os.ErrPermission, p)
+		}
+		_, err = client.Stat("/private.")
+		assert.ErrorIs(t, err, os.ErrPermission, "stat /private.")
+		if hasShortName(t, filepath.Join(user.GetHomeDir(), "privatedirectory"), "PRIVAT~1") {
+			assert.ErrorIs(t, writeSFTPFile("/PRIVAT~1/f1", 10, client), os.ErrNotExist, "upload /PRIVAT~1/f1")
+			_, err = client.Stat("/PRIVAT~1")
+			assert.ErrorIs(t, err, os.ErrNotExist, "stat /PRIVAT~1")
+			_, err = client.ReadDir("/privat~1")
+			assert.ErrorIs(t, err, os.ErrNotExist, "readdir /privat~1")
+			assert.NoFileExists(t, filepath.Join(user.GetHomeDir(), "privatedirectory", "f1"))
+		}
+		// spellings outside ASCII, compared by identity, at several depths
+		for _, p := range []string{"/ÉTUDE/f1", "/Étude/f1", "/AAA/ÉTUDE/BBB/f1", "/aaa/Étude/Bbb/f1"} {
+			assert.Error(t, writeSFTPFile(p, 10, client), p)
+		}
+		_, err = client.ReadDir("/ÉTUDE")
+		assert.NoError(t, err)
+		// a directory without a key below a keyed spelling keeps the parent's settings
+		assert.NoError(t, client.Mkdir("/AAA/ÉTUDE/other"))
+		assert.NoError(t, writeSFTPFile("/AAA/ÉTUDE/other/f1", 10, client))
+		// file pattern filters keyed by a directory
+		assert.Error(t, writeSFTPFile("/UPL/f1.exe", 10, client))
+		assert.Error(t, writeSFTPFile("/Upl/f1.EXE", 10, client))
+		assert.NoError(t, writeSFTPFile("/UPL/f1.txt", 10, client))
+		// keys below a mount point: the mount is reached by its exact name only
+		assert.Error(t, writeSFTPFile("/vf/PRIVATE/f1", 10, client))
+		_, err = client.Stat("/VF/private")
+		assert.Error(t, err)
+		_, err = client.ReadDir("/VF/private")
+		assert.Error(t, err)
+		// a directory rename onto a missing name the storage would have to compare
+		// with the keys is refused
+		assert.NoError(t, client.Mkdir("/x"))
+		assert.NoError(t, writeSFTPFile("/x/f1.exe", 10, client))
+		assert.Error(t, client.Rename("/x", "/ÉTUDE2"))
+		assert.NoDirExists(t, filepath.Join(user.GetHomeDir(), "étude2"))
+		assert.Error(t, client.Rename("/x", "/ünïcode"))
+		assert.NoError(t, client.Rename("/x", "/new"))
+		assert.DirExists(t, filepath.Join(user.GetHomeDir(), "new"))
+		closeSFTPClient(t, conn, client)
+	}
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	assert.NoError(t, os.RemoveAll(user.GetHomeDir()))
+	_, err = httpdtest.RemoveFolder(folder, http.StatusOK)
+	assert.NoError(t, err)
+	assert.NoError(t, os.RemoveAll(mappedPath))
+}
+
+func TestKeyPathDarwinProtocol(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("this test is only available on macOS")
+	}
+	u := getTestUser()
+	u.Permissions["/étude"] = readOnlyPerms
+	u.Permissions["/secret"] = readOnlyPerms
+	u.Permissions["/aaa/étude/bbb"] = readOnlyPerms
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	require.NoError(t, err)
+	for _, dir := range []string{"étude", "secret", filepath.Join("aaa", "étude", "bbb"), "sub"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(user.GetHomeDir(), dir), os.ModePerm))
+	}
+
+	conn, client, err := getSftpClient(user)
+	if assert.NoError(t, err) {
+		defer conn.Close()
+		defer client.Close()
+
+		// NFD and case spellings of an NFC key, at several depths, and spellings of an
+		// ASCII key: denied where the storage resolves them to the key directory
+		for _, tc := range []struct{ request, key string }{
+			{"/étude/f1", "étude"},
+			{"/ÉTUDE/f1", "étude"},
+			{"/AAA/ÉTUDE/BBB/f1", filepath.Join("aaa", "étude", "bbb")},
+			{"/SECRET/f1", "secret"},
+			{"/ſecret/f1", "secret"},
+		} {
+			assertKeySpellingDenied(t, client, user.GetHomeDir(), tc.request, tc.key)
+		}
+		_, err = client.ReadDir("/étude")
+		assert.NoError(t, err)
+		// a directory rename next to a key outside ASCII is refused, also for an
+		// ASCII name; below a directory without keys it works
+		assert.NoError(t, client.Mkdir("/x"))
+		assert.ErrorIs(t, client.Rename("/x", "/ÉTUDE2"), os.ErrPermission)
+		assert.ErrorIs(t, client.Rename("/x", "/new"), os.ErrPermission)
+		assert.NoError(t, client.Rename("/x", "/sub/new"))
+		closeSFTPClient(t, conn, client)
+	}
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	assert.NoError(t, os.RemoveAll(user.GetHomeDir()))
+}
+
+func TestKeyPathEventRules(t *testing.T) {
+	if runtime.GOOS != osWindows && runtime.GOOS != "darwin" {
+		t.Skip("this test is only available on Windows and macOS")
+	}
+	// re-applies common.Config: earlier tests of the package leave its derived state changed
+	require.NoError(t, common.Initialize(common.Config, 0))
+	u := getTestUser()
+	u.Username = "keypath_events"
+	u.HomeDir = filepath.Join(homeBasePath, u.Username)
+	conditionNames := []dataprovider.ConditionPattern{{Pattern: u.Username}}
+
+	copyAction, _, err := httpdtest.AddEventAction(dataprovider.BaseEventAction{
+		Name: "keypath_copy",
+		Type: dataprovider.ActionTypeFilesystem,
+		Options: dataprovider.BaseEventActionOptions{
+			FsConfig: dataprovider.EventActionFilesystemConfig{
+				Type: dataprovider.FilesystemActionCopy,
+				Copy: []dataprovider.KeyValue{{
+					Key:   "/{{.VirtualPath}}",
+					Value: "/copied/{{.VirtualPath}}",
+				}},
+			},
+		},
+	}, http.StatusCreated)
+	require.NoError(t, err)
+	retentionAction, _, err := httpdtest.AddEventAction(dataprovider.BaseEventAction{
+		Name: "keypath_retention",
+		Type: dataprovider.ActionTypeDataRetentionCheck,
+		Options: dataprovider.BaseEventActionOptions{
+			RetentionConfig: dataprovider.EventActionDataRetentionConfig{
+				Folders: []dataprovider.FolderRetention{
+					{Path: "/data", Retention: 1},
+					{Path: "/data/keep", Retention: 0},
+				},
+			},
+		},
+	}, http.StatusCreated)
+	require.NoError(t, err)
+	copyRule, _, err := httpdtest.AddEventRule(dataprovider.EventRule{
+		Name:    "keypath_copy_rule",
+		Status:  1,
+		Trigger: dataprovider.EventTriggerFsEvent,
+		Conditions: dataprovider.EventConditions{
+			FsEvents: []string{"upload"},
+			Options: dataprovider.ConditionOptions{
+				Names:   conditionNames,
+				FsPaths: []dataprovider.ConditionPattern{{Pattern: "/incoming/*.txt"}},
+			},
+		},
+		Actions: []dataprovider.EventAction{{
+			BaseEventAction: dataprovider.BaseEventAction{Name: copyAction.Name},
+			Order:           1,
+			Options:         dataprovider.EventActionOptions{ExecuteSync: true},
+		}},
+	}, http.StatusCreated)
+	require.NoError(t, err)
+	retentionRule, _, err := httpdtest.AddEventRule(dataprovider.EventRule{
+		Name:    "keypath_retention_rule",
+		Status:  1,
+		Trigger: dataprovider.EventTriggerFsEvent,
+		Conditions: dataprovider.EventConditions{
+			FsEvents: []string{"upload"},
+			Options: dataprovider.ConditionOptions{
+				Names:   conditionNames,
+				FsPaths: []dataprovider.ConditionPattern{{Pattern: "/trigger.txt"}},
+			},
+		},
+		Actions: []dataprovider.EventAction{{
+			BaseEventAction: dataprovider.BaseEventAction{Name: retentionAction.Name},
+			Order:           1,
+			Options:         dataprovider.EventActionOptions{ExecuteSync: true},
+		}},
+	}, http.StatusCreated)
+	require.NoError(t, err)
+
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	require.NoError(t, err)
+	for _, dir := range []string{"incoming", "other", filepath.Join("data", "Keep")} {
+		require.NoError(t, os.MkdirAll(filepath.Join(user.GetHomeDir(), dir), os.ModePerm))
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	for _, name := range []string{filepath.Join("data", "old.txt"), filepath.Join("data", "Keep", "old.txt")} {
+		p := filepath.Join(user.GetHomeDir(), name)
+		require.NoError(t, os.WriteFile(p, []byte("data"), 0666))
+		require.NoError(t, os.Chtimes(p, old, old))
+	}
+
+	conn, client, err := getSftpClient(user)
+	if assert.NoError(t, err) {
+		defer conn.Close()
+		defer client.Close()
+
+		// a path condition matches every spelling of the path it names
+		assert.NoError(t, writeSFTPFile("/INCOMING/X.TXT", 10, client))
+		assert.FileExists(t, filepath.Join(user.GetHomeDir(), "copied", "incoming", "x.txt"))
+		assert.NoError(t, writeSFTPFile("/other/x.txt", 10, client))
+		assert.NoDirExists(t, filepath.Join(user.GetHomeDir(), "copied", "other"))
+		// a retention folder applies to the directory stored in another spelling
+		assert.NoError(t, writeSFTPFile("/trigger.txt", 10, client))
+		assert.NoFileExists(t, filepath.Join(user.GetHomeDir(), "data", "old.txt"))
+		assert.FileExists(t, filepath.Join(user.GetHomeDir(), "data", "Keep", "old.txt"))
+		closeSFTPClient(t, conn, client)
+	}
+
+	_, err = httpdtest.RemoveEventRule(copyRule, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveEventRule(retentionRule, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveEventAction(copyAction, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveEventAction(retentionAction, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	assert.NoError(t, os.RemoveAll(user.GetHomeDir()))
+}
+
+func TestCaseOnlyRename(t *testing.T) {
+	if runtime.GOOS != osWindows && runtime.GOOS != "darwin" {
+		t.Skip("this test is only available on Windows and macOS")
+	}
+	u := getTestUser()
+	u.Username = "case_only_rename"
+	u.HomeDir = filepath.Join(homeBasePath, u.Username)
+	u.QuotaFiles = 100
+	u.Permissions["/"] = []string{dataprovider.PermListItems, dataprovider.PermDownload, dataprovider.PermUpload,
+		dataprovider.PermCreateDirs, dataprovider.PermRename}
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	require.NoError(t, err)
+
+	conn, client, err := getSftpClient(user)
+	if assert.NoError(t, err) {
+		defer conn.Close()
+		defer client.Close()
+
+		assert.NoError(t, writeSFTPFile("/f1.txt", 100, client))
+		assert.NoError(t, client.Mkdir("/docs"))
+		assert.NoError(t, client.Rename("/f1.txt", "/F1.txt"))
+		assert.NoError(t, client.Rename("/docs", "/Docs"))
+		entries, err := client.ReadDir("/")
+		if assert.NoError(t, err) {
+			var names []string
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			assert.ElementsMatch(t, []string{"F1.txt", "Docs"}, names)
+		}
+		user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+		assert.NoError(t, err)
+		assert.Equal(t, 1, user.UsedQuotaFiles)
+		assert.Equal(t, int64(100), user.UsedQuotaSize)
+		closeSFTPClient(t, conn, client)
+	}
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	assert.NoError(t, os.RemoveAll(user.GetHomeDir()))
+}
+
+func TestMountSpellingListing(t *testing.T) {
+	mappedPath := filepath.Join(os.TempDir(), "keypath_mount_spelling")
+	require.NoError(t, os.MkdirAll(mappedPath, os.ModePerm))
+	require.NoError(t, os.WriteFile(filepath.Join(mappedPath, "mount.txt"), []byte("mount"), 0666))
+	folder, _, err := httpdtest.AddFolder(vfs.BaseVirtualFolder{
+		Name:       filepath.Base(mappedPath),
+		MappedPath: mappedPath,
+	}, http.StatusCreated)
+	require.NoError(t, err)
+	u := getTestUser()
+	u.Username = "keypath_mount_spelling"
+	u.HomeDir = filepath.Join(homeBasePath, u.Username)
+	u.VirtualFolders = append(u.VirtualFolders, vfs.VirtualFolder{
+		BaseVirtualFolder: vfs.BaseVirtualFolder{Name: folder.Name},
+		VirtualPath:       "/data",
+	})
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Join(user.GetHomeDir(), "Data"), os.ModePerm))
+	require.NoError(t, os.WriteFile(filepath.Join(user.GetHomeDir(), "Data", "home.txt"), []byte("home"), 0666))
+
+	conn, client, err := getSftpClient(user)
+	if assert.NoError(t, err) {
+		defer conn.Close()
+		defer client.Close()
+
+		entries, err := client.ReadDir("/")
+		if assert.NoError(t, err) {
+			var names []string
+			for _, entry := range entries {
+				names = append(names, entry.Name())
+			}
+			assert.Contains(t, names, "data")
+			assert.Contains(t, names, "Data")
+		}
+		_, err = client.Stat("/data/mount.txt")
+		assert.NoError(t, err)
+		_, err = client.Stat("/Data/home.txt")
+		assert.NoError(t, err)
+		_, err = client.Stat("/Data/mount.txt")
+		assert.Error(t, err)
+		_, err = client.Stat("/data/home.txt")
+		assert.Error(t, err)
+		closeSFTPClient(t, conn, client)
+	}
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	assert.NoError(t, os.RemoveAll(user.GetHomeDir()))
+	_, err = httpdtest.RemoveFolder(folder, http.StatusOK)
+	assert.NoError(t, err)
+	assert.NoError(t, os.RemoveAll(mappedPath))
+}
+
+func TestMountSpellingShadowedDir(t *testing.T) {
+	if runtime.GOOS != osWindows && runtime.GOOS != "darwin" {
+		t.Skip("this test is only available on Windows and macOS")
+	}
+	mappedPath := filepath.Join(os.TempDir(), "keypath_mount_shadowed")
+	require.NoError(t, os.MkdirAll(mappedPath, os.ModePerm))
+	require.NoError(t, os.WriteFile(filepath.Join(mappedPath, "mount.txt"), []byte("mount"), 0666))
+	folder, _, err := httpdtest.AddFolder(vfs.BaseVirtualFolder{
+		Name:       filepath.Base(mappedPath),
+		MappedPath: mappedPath,
+	}, http.StatusCreated)
+	require.NoError(t, err)
+	u := getTestUser()
+	u.Username = "keypath_mount_shadowed"
+	u.HomeDir = filepath.Join(homeBasePath, u.Username)
+	u.VirtualFolders = append(u.VirtualFolders, vfs.VirtualFolder{
+		BaseVirtualFolder: vfs.BaseVirtualFolder{Name: folder.Name},
+		VirtualPath:       "/data",
+	})
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Join(user.GetHomeDir(), "data"), os.ModePerm))
+	require.NoError(t, os.WriteFile(filepath.Join(user.GetHomeDir(), "data", "shadowed.txt"), []byte("home"), 0666))
+
+	conn, client, err := getSftpClient(user)
+	if assert.NoError(t, err) {
+		defer conn.Close()
+		defer client.Close()
+
+		entries, err := client.ReadDir("/")
+		if assert.NoError(t, err) {
+			var found []string
+			for _, entry := range entries {
+				if strings.EqualFold(entry.Name(), "data") {
+					found = append(found, entry.Name())
+				}
+			}
+			assert.Equal(t, []string{"data"}, found)
+		}
+		// the exact name is the mount
+		_, err = client.Stat("/data/mount.txt")
+		assert.NoError(t, err)
+		_, err = client.Stat("/data/shadowed.txt")
+		assert.Error(t, err)
+		// another spelling reaches the home directory beneath the mount point
+		_, err = client.Stat("/DATA/shadowed.txt")
+		assert.NoError(t, err)
+		_, err = client.Stat("/DATA/mount.txt")
+		assert.Error(t, err)
+		closeSFTPClient(t, conn, client)
+	}
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	assert.NoError(t, os.RemoveAll(user.GetHomeDir()))
+	_, err = httpdtest.RemoveFolder(folder, http.StatusOK)
+	assert.NoError(t, err)
+	assert.NoError(t, os.RemoveAll(mappedPath))
 }

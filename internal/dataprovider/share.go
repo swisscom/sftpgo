@@ -76,6 +76,9 @@ type Share struct {
 	// otherwise we fail to restore existing shares and we have to insert
 	// all the previous values with no modifications
 	IsRestore bool `json:"-"`
+	// plainPassword is true if the password is chosen by the share owner and so
+	// it is plain text, even if it looks like a hash
+	plainPassword bool
 }
 
 // IsExpired returns true if the share is expired
@@ -132,8 +135,9 @@ func (s *Share) RenderAsJSON(reload bool) ([]byte, error) {
 		share.HideConfidentialData()
 		return json.Marshal(share)
 	}
-	s.HideConfidentialData()
-	return json.Marshal(s)
+	share := s.getACopy()
+	share.HideConfidentialData()
+	return json.Marshal(share)
 }
 
 // HideConfidentialData hides share confidential data
@@ -148,33 +152,48 @@ func (s *Share) HasRedactedPassword() bool {
 	return s.Password == redactedPassword
 }
 
+// SetPlainPassword sets a password chosen by the share owner: it is always
+// treated as plain text and hashed, even if it looks like a hash
+func (s *Share) SetPlainPassword(password string) {
+	s.Password = password
+	s.plainPassword = true
+}
+
 func (s *Share) hashPassword() error {
-	if s.Password != "" && !util.IsStringPrefixInSlice(s.Password, internalHashPwdPrefixes) {
-		user, err := GetUserWithGroupSettings(s.Username, "")
-		if err != nil {
-			return util.NewGenericError(fmt.Sprintf("unable to validate user: %v", err))
-		}
-		if minEntropy := user.getMinPasswordEntropy(); minEntropy > 0 {
-			if err := passwordvalidator.Validate(s.Password, minEntropy); err != nil {
-				return util.NewI18nError(util.NewValidationError(err.Error()), util.I18nErrorPasswordComplexity)
-			}
-		}
-		if config.PasswordHashing.Algo == HashingAlgoBcrypt {
-			hashed, err := bcrypt.GenerateFromPassword([]byte(s.Password), config.PasswordHashing.BcryptOptions.Cost)
-			if err != nil {
-				return err
-			}
-			s.Password = util.BytesToString(hashed)
-		} else {
-			hashed, err := argon2id.CreateHash(s.Password, argon2Params)
-			if err != nil {
-				return err
-			}
-			s.Password = hashed
+	if s.Password == "" || (!s.plainPassword && util.IsStringPrefixInSlice(s.Password, internalHashPwdPrefixes)) {
+		return nil
+	}
+	if err := ValidatePasswordLength(s.Password); err != nil {
+		return err
+	}
+	user, err := GetUserWithGroupSettings(s.Username, "")
+	if err != nil {
+		return util.NewGenericError(fmt.Sprintf("unable to validate user: %v", err))
+	}
+	if minEntropy := user.getMinPasswordEntropy(); minEntropy > 0 {
+		if err := passwordvalidator.Validate(s.Password, minEntropy); err != nil {
+			return util.NewI18nError(util.NewValidationError(err.Error()), util.I18nErrorPasswordComplexity)
 		}
 	}
+	if config.PasswordHashing.Algo == HashingAlgoBcrypt {
+		hashed, err := bcrypt.GenerateFromPassword([]byte(s.Password), config.PasswordHashing.BcryptOptions.Cost)
+		if err != nil {
+			return err
+		}
+		s.Password = string(hashed)
+	} else {
+		hashed, err := argon2id.CreateHash(s.Password, argon2Params)
+		if err != nil {
+			return err
+		}
+		s.Password = hashed
+	}
+	s.plainPassword = false
 	return nil
 }
+
+// MaxSharePaths defines the maximum number of paths allowed for a share
+const MaxSharePaths = 1000
 
 func (s *Share) validatePaths() error {
 	var paths []string
@@ -191,19 +210,21 @@ func (s *Share) validatePaths() error {
 		s.Paths[idx] = util.CleanPath(s.Paths[idx])
 	}
 	s.Paths = util.RemoveDuplicates(s.Paths, false)
+	if len(s.Paths) > MaxSharePaths {
+		return util.NewValidationError(fmt.Sprintf("too many shared paths, the maximum allowed is %d", MaxSharePaths))
+	}
 	if s.Scope >= ShareScopeWrite && len(s.Paths) != 1 {
 		return util.NewI18nError(util.NewValidationError("the write share scope requires exactly one path"), util.I18nErrorShareWriteScope)
 	}
-	// check nested paths
 	if len(s.Paths) > 1 {
-		for idx := range s.Paths {
-			for innerIdx := range s.Paths {
-				if idx == innerIdx {
-					continue
-				}
-				if s.Paths[idx] == "/" || s.Paths[innerIdx] == "/" || util.IsDirOverlapped(s.Paths[idx], s.Paths[innerIdx], true, "/") {
-					return util.NewI18nError(util.NewGenericError("shared paths cannot be nested"), util.I18nErrorShareNestedPaths)
-				}
+		keys := make([]string, 0, len(s.Paths))
+		for _, p := range s.Paths {
+			keys = append(keys, strings.TrimSuffix(p, "/")+"/")
+		}
+		slices.Sort(keys)
+		for idx := 1; idx < len(keys); idx++ {
+			if strings.HasPrefix(keys[idx], keys[idx-1]) {
+				return util.NewI18nError(util.NewValidationError("shared paths cannot be nested"), util.I18nErrorShareNestedPaths)
 			}
 		}
 	}

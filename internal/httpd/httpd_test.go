@@ -17,6 +17,7 @@ package httpd_test
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -28,6 +29,7 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"mime"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -154,6 +156,7 @@ const (
 	webAdminsPath                  = "/web/admin/managers"
 	webAdminPath                   = "/web/admin/manager"
 	webMaintenancePath             = "/web/admin/maintenance"
+	webBackupPath                  = "/web/admin/backup"
 	webRestorePath                 = "/web/admin/restore"
 	webChangeAdminPwdPath          = "/web/admin/changepwd"
 	webAdminProfilePath            = "/web/admin/profile"
@@ -280,7 +283,7 @@ var (
 	testServer      *httptest.Server
 	postConnectPath string
 	preActionPath   string
-	lastResetCode   string
+	lastResetCode   resetCodeCapture
 )
 
 type fakeConnection struct {
@@ -927,17 +930,83 @@ func TestRoleRelations(t *testing.T) {
 
 	_, err = httpdtest.RemoveAdmin(admin, http.StatusOK)
 	assert.NoError(t, err)
-	_, err = httpdtest.RemoveRole(role, http.StatusOK)
-	assert.NoError(t, err)
-	user1, _, err = httpdtest.GetUserByUsername(user1.Username, http.StatusOK)
-	assert.NoError(t, err)
-	assert.Empty(t, user1.Role)
+	resp, err = httpdtest.RemoveRole(role, http.StatusOK)
+	assert.Error(t, err, "removing a role referenced by a user should fail")
+	assert.Contains(t, string(resp), "is referenced")
+
 	_, err = httpdtest.RemoveUser(user1, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveRole(role, http.StatusOK)
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveUser(user2, http.StatusOK)
 	assert.NoError(t, err)
 }
 
+<<<<<<< HEAD
+=======
+func TestRoleAdminUsersOffset(t *testing.T) {
+	role, _, err := httpdtest.AddRole(getTestRole(), http.StatusCreated)
+	assert.NoError(t, err)
+	a := getTestAdmin()
+	a.Username = altAdminUsername
+	a.Password = altAdminPassword
+	a.Role = role.Name
+	a.Permissions = []string{dataprovider.PermAdminViewUsers}
+	admin, _, err := httpdtest.AddAdmin(a, http.StatusCreated)
+	assert.NoError(t, err)
+	// users of the role interleaved with users without it
+	var users []dataprovider.User
+	var roleUsers []string
+	for i := range 6 {
+		u := getTestUser()
+		u.Username = fmt.Sprintf("role_offset_user%d", i)
+		if i%2 == 0 {
+			u.Role = role.Name
+			roleUsers = append(roleUsers, u.Username)
+		}
+		user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+		assert.NoError(t, err)
+		users = append(users, user)
+	}
+
+	token, err := getJWTAPITokenFromTestServer(altAdminUsername, altAdminPassword)
+	assert.NoError(t, err)
+	for _, order := range []string{dataprovider.OrderASC, dataprovider.OrderDESC} {
+		var listed []string
+		for offset := 0; offset < 10; offset++ {
+			req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s?limit=1&offset=%d&order=%s", userPath, offset, order), nil)
+			assert.NoError(t, err)
+			setBearerForReq(req, token)
+			rr := executeRequest(req)
+			checkResponseCode(t, http.StatusOK, rr)
+			var page []dataprovider.User
+			err = json.Unmarshal(rr.Body.Bytes(), &page)
+			assert.NoError(t, err)
+			if len(page) == 0 {
+				break
+			}
+			listed = append(listed, page[0].Username)
+		}
+		expected := slices.Clone(roleUsers)
+		if order == dataprovider.OrderDESC {
+			slices.Reverse(expected)
+		}
+		assert.Equal(t, expected, listed, order)
+	}
+
+	for _, user := range users {
+		_, err = httpdtest.RemoveUser(user, http.StatusOK)
+		assert.NoError(t, err)
+		err = os.RemoveAll(user.GetHomeDir())
+		assert.NoError(t, err)
+	}
+	_, err = httpdtest.RemoveAdmin(admin, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveRole(role, http.StatusOK)
+	assert.NoError(t, err)
+}
+
+>>>>>>> refs/upstream-tags/v2.8.0
 func TestDisableAdmin2FARequiresWildcard(t *testing.T) {
 	target := getTestAdmin()
 	target.Username = altAdminUsername + "_target"
@@ -1569,29 +1638,35 @@ func TestGroupRelations(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, group3.Users, 1)
 
-	err = os.RemoveAll(user.GetHomeDir())
-	assert.NoError(t, err)
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
-	_, err = httpdtest.RemoveFolder(folder1, http.StatusOK)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+	// folder1 is referenced by the groups
+	_, err = httpdtest.RemoveFolder(folder1, http.StatusBadRequest)
 	assert.NoError(t, err)
 	group1, _, err = httpdtest.GetGroupByName(group1.Name, http.StatusOK)
 	assert.NoError(t, err)
 	assert.Len(t, group1.Users, 0)
-	assert.Len(t, group1.VirtualFolders, 1)
+	assert.Len(t, group1.VirtualFolders, 2)
 	group2, _, err = httpdtest.GetGroupByName(group2.Name, http.StatusOK)
 	assert.NoError(t, err)
 	assert.Len(t, group2.Users, 0)
-	assert.Len(t, group2.VirtualFolders, 0)
+	assert.Len(t, group2.VirtualFolders, 1)
 	group3, _, err = httpdtest.GetGroupByName(group3.Name, http.StatusOK)
 	assert.NoError(t, err)
 	assert.Len(t, group3.Users, 0)
-	assert.Len(t, group3.VirtualFolders, 0)
+	assert.Len(t, group3.VirtualFolders, 1)
 	_, err = httpdtest.RemoveGroup(group1, http.StatusOK)
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveGroup(group2, http.StatusOK)
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveGroup(group3, http.StatusOK)
+	assert.NoError(t, err)
+	folder1, _, err = httpdtest.GetFolderByName(folderName1, http.StatusOK)
+	assert.NoError(t, err)
+	assert.Len(t, folder1.Groups, 0)
+	_, err = httpdtest.RemoveFolder(folder1, http.StatusOK)
 	assert.NoError(t, err)
 	folder2, _, err = httpdtest.GetFolderByName(folderName2, http.StatusOK)
 	assert.NoError(t, err)
@@ -1649,6 +1724,73 @@ func TestGroupValidation(t *testing.T) {
 	_, resp, err = httpdtest.AddGroup(group, http.StatusBadRequest)
 	assert.NoError(t, err)
 	assert.Contains(t, string(resp), "invalid web client options")
+}
+
+func TestGroupPlaceholderWithoutValue(t *testing.T) {
+	base := filepath.Join(os.TempDir(), util.GenerateUniqueID())
+	g := getTestGroup()
+	g.UserSettings.HomeDir = filepath.Join(base, ".%role%.")
+	group, _, err := httpdtest.AddGroup(g, http.StatusCreated)
+	assert.NoError(t, err)
+	u := getTestUser()
+	u.Groups = []sdk.GroupMapping{{Name: group.Name, Type: sdk.GroupTypePrimary}}
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+
+	_, err = dataprovider.CheckUserAndPass(defaultUsername, defaultPassword, "", common.ProtocolHTTP)
+	assert.ErrorIs(t, err, dataprovider.ErrPlaceholderUnset)
+	_, err = dataprovider.GetUserWithGroupSettings(defaultUsername, "")
+	assert.ErrorIs(t, err, dataprovider.ErrPlaceholderUnset)
+
+	// with a role the token renders a name
+	r := getTestRole()
+	role, _, err := httpdtest.AddRole(r, http.StatusCreated)
+	assert.NoError(t, err)
+	user.Role = role.Name
+	_, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
+	assert.NoError(t, err)
+	merged, err := dataprovider.CheckUserAndPass(defaultUsername, defaultPassword, "", common.ProtocolHTTP)
+	assert.NoError(t, err)
+	assert.Equal(t, filepath.Join(base, "."+role.Name+"."), merged.HomeDir)
+
+	// a folder sub-path is the exception: the mapping the account cannot render
+	// is left unmounted, the login is unaffected. The mount is not created at
+	// the folder root, which would widen the scope the sub-path declares
+	folder, _, err := httpdtest.AddFolder(vfs.BaseVirtualFolder{
+		Name:       "tpl_folder",
+		MappedPath: filepath.Join(base, "folder"),
+	}, http.StatusCreated)
+	assert.NoError(t, err)
+	group.UserSettings.HomeDir = ""
+	group.VirtualFolders = []vfs.VirtualFolder{{
+		BaseVirtualFolder: vfs.BaseVirtualFolder{Name: folder.Name},
+		VirtualPath:       "/vdir",
+		Subpath:           "/tenants%role%",
+	}}
+	group, _, err = httpdtest.UpdateGroup(group, http.StatusOK)
+	assert.NoError(t, err)
+	merged, err = dataprovider.GetUserWithGroupSettings(defaultUsername, "")
+	assert.NoError(t, err)
+	if assert.Len(t, merged.VirtualFolders, 1) {
+		assert.Equal(t, "/tenants"+role.Name, merged.VirtualFolders[0].Subpath)
+	}
+	user.Role = ""
+	_, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
+	assert.NoError(t, err)
+	merged, err = dataprovider.GetUserWithGroupSettings(defaultUsername, "")
+	assert.NoError(t, err)
+	assert.Empty(t, merged.VirtualFolders, "the mapping is dropped, /tenants is not mounted")
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveGroup(group, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveFolder(folder, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveRole(role, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(base)
+	assert.NoError(t, err)
 }
 
 func TestGroupSettingsOverride(t *testing.T) {
@@ -1899,7 +2041,7 @@ func TestGroupSettingsOverride(t *testing.T) {
 	assert.Equal(t, group1.UserSettings.Filters.MaxUploadFileSize, user.Filters.MaxUploadFileSize)
 	assert.Equal(t, "/startdir/"+defaultUsername, user.Filters.StartDirectory)
 	if assert.Len(t, user.Filters.FilePatterns, 1) {
-		assert.Equal(t, "/sub2/"+role.Name+"/"+defaultUsername+"test", user.Filters.FilePatterns[0].Path) //nolint:goconst
+		assert.Equal(t, "/sub2/"+role.Name+"/"+defaultUsername+"test", user.Filters.FilePatterns[0].Path)
 	}
 	if assert.Len(t, user.Filters.WebClient, 2) {
 		assert.Contains(t, user.Filters.WebClient, sdk.WebClientInfoChangeDisabled)
@@ -1919,9 +2061,9 @@ func TestGroupSettingsOverride(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Contains(t, string(resp), "insecure password")
 
-	err = os.RemoveAll(user.GetHomeDir())
-	assert.NoError(t, err)
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveGroup(group1, http.StatusOK)
 	assert.NoError(t, err)
@@ -2543,6 +2685,16 @@ func TestActionRuleRelations(t *testing.T) {
 		assert.Equal(t, action3.Name, rule2.Actions[1].Name)
 		assert.Equal(t, 2, rule2.Actions[1].Order)
 		assert.True(t, rule2.Actions[1].Options.IsFailureAction)
+	}
+	// actions must be sorted by order also after an update
+	rule1, _, err = httpdtest.UpdateEventRule(r1, http.StatusOK)
+	assert.NoError(t, err)
+	if assert.Len(t, rule1.Actions, 2) {
+		assert.Equal(t, action1.Name, rule1.Actions[0].Name)
+		assert.Equal(t, 1, rule1.Actions[0].Order)
+		assert.Equal(t, action3.Name, rule1.Actions[1].Name)
+		assert.Equal(t, 2, rule1.Actions[1].Order)
+		assert.True(t, rule1.Actions[1].Options.IsFailureAction)
 	}
 	// check the references
 	action1, _, err = httpdtest.GetEventActionByName(action1.Name, http.StatusOK)
@@ -3341,9 +3493,9 @@ func TestUserBandwidthLimits(t *testing.T) {
 	assert.NoError(t, err, string(resp))
 	assert.Len(t, user.Filters.BandwidthLimits, 0)*/
 
-	err = os.RemoveAll(user.GetHomeDir())
-	assert.NoError(t, err)
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 }
 
@@ -3415,7 +3567,7 @@ func TestUserTimestamps(t *testing.T) {
 	assert.Equal(t, createdAt, user.CreatedAt)
 	assert.Greater(t, user.UpdatedAt, updatedAt)
 	updatedAt = user.UpdatedAt
-	// after a folder update or delete the user updated_at field should change
+	// after a folder update the user updated_at field should change
 	folder, _, err := httpdtest.GetFolderByName(folderName, http.StatusOK)
 	assert.NoError(t, err)
 	assert.Len(t, folder.Users, 1)
@@ -3429,21 +3581,15 @@ func TestUserTimestamps(t *testing.T) {
 	assert.Equal(t, int64(0), user.FirstUpload)
 	assert.Equal(t, createdAt, user.CreatedAt)
 	assert.Greater(t, user.UpdatedAt, updatedAt)
-	updatedAt = user.UpdatedAt
-	time.Sleep(10 * time.Millisecond)
-	_, err = httpdtest.RemoveFolder(folder, http.StatusOK)
+	// a folder referenced by a user cannot be removed
+	_, err = httpdtest.RemoveFolder(folder, http.StatusBadRequest)
 	assert.NoError(t, err)
-	user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
-	assert.NoError(t, err)
-	assert.Equal(t, int64(0), user.LastLogin)
-	assert.Equal(t, int64(0), user.FirstDownload)
-	assert.Equal(t, int64(0), user.FirstUpload)
-	assert.Equal(t, createdAt, user.CreatedAt)
-	assert.Greater(t, user.UpdatedAt, updatedAt)
 
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
 	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
-	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	_, err = httpdtest.RemoveFolder(folder, http.StatusOK)
 	assert.NoError(t, err)
 }
 
@@ -3776,14 +3922,14 @@ func TestLoginRedirectNext(t *testing.T) {
 	user, _, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
 	assert.NoError(t, err)
 
-	uri := webClientFilesPath + "?path=%2F" //nolint:goconst
+	uri := webClientFilesPath + "?path=%2F"
 	req, err := http.NewRequest(http.MethodGet, uri, nil)
 	assert.NoError(t, err)
 	req.RequestURI = uri
 	rr := executeRequest(req)
 	checkResponseCode(t, http.StatusFound, rr)
 	redirectURI := rr.Header().Get("Location")
-	assert.Equal(t, webClientLoginPath+"?next="+url.QueryEscape(uri), redirectURI) //nolint:goconst
+	assert.Equal(t, webClientLoginPath+"?next="+url.QueryEscape(uri), redirectURI)
 	// render the login page
 	req, err = http.NewRequest(http.MethodGet, redirectURI, nil)
 	assert.NoError(t, err)
@@ -3864,7 +4010,14 @@ func TestMustChangePasswordRequirement(t *testing.T) {
 	req.RequestURI = webClientFilesPath
 	setJWTCookieForReq(req, webToken)
 	rr = executeRequest(req)
-	checkResponseCode(t, http.StatusForbidden, rr)
+	checkResponseCode(t, http.StatusFound, rr)
+	assert.Equal(t, webChangeClientPwdPath, rr.Header().Get("Location"))
+	req, err = http.NewRequest(http.MethodGet, webChangeClientPwdPath, nil)
+	assert.NoError(t, err)
+	req.RequestURI = webChangeClientPwdPath
+	setJWTCookieForReq(req, webToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
 	assert.Contains(t, rr.Body.String(), util.I18nErrorChangePwdRequired)
 	// change pwd
 	pwd := make(map[string]string)
@@ -3909,7 +4062,15 @@ func TestMustChangePasswordRequirement(t *testing.T) {
 	req.RequestURI = webClientFilesPath
 	setJWTCookieForReq(req, webToken)
 	rr = executeRequest(req)
-	checkResponseCode(t, http.StatusForbidden, rr)
+	checkResponseCode(t, http.StatusFound, rr)
+	assert.Equal(t, webChangeClientPwdPath, rr.Header().Get("Location"))
+	req, err = http.NewRequest(http.MethodGet, webChangeClientPwdPath, nil)
+	assert.NoError(t, err)
+	req.RequestURI = webChangeClientPwdPath
+	setJWTCookieForReq(req, webToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	assert.Contains(t, rr.Body.String(), util.I18nErrorChangePwdRequired)
 
 	csrfToken, err := getCSRFTokenFromInternalPageMock(webChangeClientPwdPath, webToken)
 	assert.NoError(t, err)
@@ -3972,7 +4133,14 @@ func TestTwoFactorRequirements(t *testing.T) {
 	req.RequestURI = webClientFilesPath
 	setJWTCookieForReq(req, webToken)
 	rr = executeRequest(req)
-	checkResponseCode(t, http.StatusForbidden, rr)
+	checkResponseCode(t, http.StatusFound, rr)
+	assert.Equal(t, webClientMFAPath, rr.Header().Get("Location"))
+	req, err = http.NewRequest(http.MethodGet, webClientMFAPath, nil)
+	assert.NoError(t, err)
+	req.RequestURI = webClientMFAPath
+	setJWTCookieForReq(req, webToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
 	assert.Contains(t, rr.Body.String(), util.I18nError2FARequired)
 
 	configName, key, _, err := mfa.GenerateTOTPSecret(mfa.GetAvailableTOTPConfigNames()[0], user.Username)
@@ -4058,7 +4226,14 @@ func TestTwoFactorRequirementsGroupLevel(t *testing.T) {
 	req.RequestURI = webClientFilesPath
 	setJWTCookieForReq(req, webToken)
 	rr := executeRequest(req)
-	checkResponseCode(t, http.StatusForbidden, rr)
+	checkResponseCode(t, http.StatusFound, rr)
+	assert.Equal(t, webClientMFAPath, rr.Header().Get("Location"))
+	req, err = http.NewRequest(http.MethodGet, webClientMFAPath, nil)
+	assert.NoError(t, err)
+	req.RequestURI = webClientMFAPath
+	setJWTCookieForReq(req, webToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
 	assert.Contains(t, rr.Body.String(), util.I18nError2FARequired)
 
 	req, err = http.NewRequest(http.MethodGet, userDirsPath, nil)
@@ -4150,6 +4325,14 @@ func TestAdminMustChangePasswordRequirement(t *testing.T) {
 	assert.NoError(t, err)
 	_, _, err = httpdtest.GetStatus(http.StatusForbidden)
 	assert.NoError(t, err)
+	_, _, err = httpdtest.AddAPIKey(dataprovider.APIKey{
+		Name:  xid.New().String(),
+		Scope: dataprovider.APIKeyScopeAdmin,
+		Admin: altAdminUsername,
+	}, http.StatusForbidden)
+	assert.NoError(t, err)
+	_, _, err = httpdtest.GetAPIKeys(0, 0, http.StatusForbidden)
+	assert.NoError(t, err)
 
 	_, err = httpdtest.ChangeAdminPassword(altAdminPassword, defaultTokenAuthPass, http.StatusOK)
 	assert.NoError(t, err)
@@ -4195,7 +4378,15 @@ func TestAdminMustChangePasswordRequirement(t *testing.T) {
 	req.RequestURI = webUsersPath
 	setJWTCookieForReq(req, webToken)
 	rr := executeRequest(req)
-	checkResponseCode(t, http.StatusForbidden, rr)
+	checkResponseCode(t, http.StatusFound, rr)
+	assert.Equal(t, webChangeAdminPwdPath, rr.Header().Get("Location"))
+	req, err = http.NewRequest(http.MethodGet, webChangeAdminPwdPath, nil)
+	assert.NoError(t, err)
+	req.RequestURI = webChangeAdminPwdPath
+	setJWTCookieForReq(req, webToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	assert.Contains(t, rr.Body.String(), util.I18nErrorChangePwdRequired)
 	// The change password page should be accessible, we get the CSRF from it.
 	csrfToken, err := getCSRFTokenFromInternalPageMock(webChangeAdminPwdPath, webToken)
 	assert.NoError(t, err)
@@ -4247,6 +4438,18 @@ func TestAdminTwoFactorRequirements(t *testing.T) {
 	rr := executeRequest(req)
 	checkResponseCode(t, http.StatusForbidden, rr)
 	assert.Contains(t, rr.Body.String(), "Two-factor authentication requirements not met")
+	apiKeyJSON, err := json.Marshal(dataprovider.APIKey{
+		Name:  xid.New().String(),
+		Scope: dataprovider.APIKeyScopeAdmin,
+		Admin: altAdminUsername,
+	})
+	assert.NoError(t, err)
+	req, err = http.NewRequest(http.MethodPost, apiKeysPath, bytes.NewBuffer(apiKeyJSON))
+	assert.NoError(t, err)
+	setBearerForReq(req, token)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusForbidden, rr)
+	assert.Contains(t, rr.Body.String(), "Two-factor authentication requirements not met")
 
 	webToken, err := getJWTWebTokenFromTestServer(altAdminUsername, altAdminPassword)
 	assert.NoError(t, err)
@@ -4255,7 +4458,14 @@ func TestAdminTwoFactorRequirements(t *testing.T) {
 	req.RequestURI = webFoldersPath
 	setJWTCookieForReq(req, webToken)
 	rr = executeRequest(req)
-	checkResponseCode(t, http.StatusForbidden, rr)
+	checkResponseCode(t, http.StatusFound, rr)
+	assert.Equal(t, webAdminMFAPath, rr.Header().Get("Location"))
+	req, err = http.NewRequest(http.MethodGet, webAdminMFAPath, nil)
+	assert.NoError(t, err)
+	req.RequestURI = webAdminMFAPath
+	setJWTCookieForReq(req, webToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
 	assert.Contains(t, rr.Body.String(), util.I18nError2FARequiredGeneric)
 	// add TOTP config
 	configName, key, _, err := mfa.GenerateTOTPSecret(mfa.GetAvailableTOTPConfigNames()[0], altAdminUsername)
@@ -4344,6 +4554,85 @@ func TestAdminTwoFactorRequirements(t *testing.T) {
 	assert.False(t, admin.Filters.TOTPConfig.Enabled)
 
 	_, err = httpdtest.RemoveAdmin(admin, http.StatusOK)
+	assert.NoError(t, err)
+}
+
+func TestTwoFactorRequiredAfterEnrollment(t *testing.T) {
+	user, _, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
+	assert.NoError(t, err)
+	configName, key, _, err := mfa.GenerateTOTPSecret(mfa.GetAvailableTOTPConfigNames()[0], user.Username)
+	assert.NoError(t, err)
+	token, err := getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.NoError(t, err)
+	userTOTPConfig := dataprovider.UserTOTPConfig{
+		Enabled:    true,
+		ConfigName: configName,
+		Secret:     kms.NewPlainSecret(key.Secret()),
+		Protocols:  []string{common.ProtocolSSH},
+	}
+	asJSON, err := json.Marshal(userTOTPConfig)
+	assert.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPost, userTOTPSavePath, bytes.NewBuffer(asJSON))
+	assert.NoError(t, err)
+	setBearerForReq(req, token)
+	rr := executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	// require HTTP after the enrollment
+	user.Filters.TwoFactorAuthProtocols = []string{common.ProtocolHTTP}
+	user, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
+	assert.NoError(t, err)
+	// the password alone is not enough
+	_, err = getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.Error(t, err)
+	loginCookie, csrfToken, err := getCSRFTokenMock(webClientLoginPath, defaultRemoteAddr)
+	assert.NoError(t, err)
+	form := getLoginForm(defaultUsername, defaultPassword, csrfToken)
+	req, err = http.NewRequest(http.MethodPost, webClientLoginPath, bytes.NewBuffer([]byte(form.Encode())))
+	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
+	setLoginCookie(req, loginCookie)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr = executeRequest(req)
+	assert.Equal(t, http.StatusFound, rr.Code)
+	assert.Equal(t, webClientTwoFactorPath, rr.Header().Get("Location"))
+	// with the passcode the token can only update the configuration
+	passcode, err := generateTOTPPasscode(key.Secret())
+	assert.NoError(t, err)
+	req, err = http.NewRequest(http.MethodGet, userTokenPath, nil)
+	assert.NoError(t, err)
+	req.Header.Set("X-SFTPGO-OTP", passcode)
+	req.SetBasicAuth(defaultUsername, defaultPassword)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	responseHolder := make(map[string]any)
+	err = render.DecodeJSON(rr.Body, &responseHolder)
+	assert.NoError(t, err)
+	token = responseHolder["access_token"].(string)
+	assert.NotEmpty(t, token)
+	req, err = http.NewRequest(http.MethodGet, userDirsPath, nil)
+	assert.NoError(t, err)
+	setBearerForReq(req, token)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusForbidden, rr)
+	asJSON, err = json.Marshal(map[string]any{
+		"enabled":     true,
+		"config_name": configName,
+		"protocols":   []string{common.ProtocolSSH, common.ProtocolHTTP},
+	})
+	assert.NoError(t, err)
+	req, err = http.NewRequest(http.MethodPost, userTOTPSavePath, bytes.NewBuffer(asJSON))
+	assert.NoError(t, err)
+	setBearerForReq(req, token)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+	assert.NoError(t, err)
+	assert.True(t, user.Filters.TOTPConfig.Enabled)
+	assert.Equal(t, []string{common.ProtocolSSH, common.ProtocolHTTP}, user.Filters.TOTPConfig.Protocols)
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 }
 
@@ -4712,6 +5001,24 @@ func TestAdminGroups(t *testing.T) {
 	admin, _, err = httpdtest.UpdateAdmin(a, http.StatusOK)
 	assert.NoError(t, err)
 
+	// the groups are referenced by the admin
+	_, err = httpdtest.RemoveGroup(group1, http.StatusBadRequest)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveGroup(group2, http.StatusBadRequest)
+	assert.NoError(t, err)
+
+	a.Groups = []dataprovider.AdminGroupMapping{
+		{
+			Name: group3.Name,
+			Options: dataprovider.AdminGroupMappingOptions{
+				AddToUsersAs: dataprovider.GroupAddToUsersAsMembership,
+			},
+		},
+	}
+	admin, _, err = httpdtest.UpdateAdmin(a, http.StatusOK)
+	assert.NoError(t, err)
+	assert.Len(t, admin.Groups, 1)
+
 	_, err = httpdtest.RemoveGroup(group1, http.StatusOK)
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveGroup(group2, http.StatusOK)
@@ -4805,6 +5112,219 @@ func TestPasswordValidations(t *testing.T) {
 	providerConf = config.GetProviderConf()
 	providerConf.BackupsPath = backupsPath
 	err = dataprovider.Initialize(providerConf, configDir, true)
+	assert.NoError(t, err)
+}
+
+func TestPasswordMaxLength(t *testing.T) {
+	longPwd := strings.Repeat("a", 256)
+	tooLong := "cannot be longer than 255 characters"
+
+	u := getTestUser()
+	u.Password = longPwd
+	_, resp, err := httpdtest.AddUser(u, http.StatusBadRequest)
+	assert.NoError(t, err, string(resp))
+	assert.Contains(t, string(resp), tooLong)
+
+	a := getTestAdmin()
+	a.Username = altAdminUsername
+	a.Password = longPwd
+	_, resp, err = httpdtest.AddAdmin(a, http.StatusBadRequest)
+	assert.NoError(t, err, string(resp))
+	assert.Contains(t, string(resp), tooLong)
+
+	u.Username += "_crypt"
+	u.Password = defaultPassword
+	u.FsConfig.Provider = sdk.CryptedFilesystemProvider
+	u.FsConfig.CryptConfig.Passphrase = kms.NewPlainSecret(longPwd)
+	_, resp, err = httpdtest.AddUser(u, http.StatusBadRequest)
+	assert.NoError(t, err, string(resp))
+	assert.Contains(t, string(resp), "the encryption secret "+tooLong)
+
+	user, _, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
+	assert.NoError(t, err)
+	token, err := getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.NoError(t, err)
+	pwd := map[string]string{
+		"current_password": defaultPassword,
+		"new_password":     longPwd,
+	}
+	asJSON, err := json.Marshal(pwd)
+	assert.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPut, userPwdPath, bytes.NewBuffer(asJSON))
+	assert.NoError(t, err)
+	setBearerForReq(req, token)
+	rr := executeRequest(req)
+	checkResponseCode(t, http.StatusBadRequest, rr)
+	assert.Contains(t, rr.Body.String(), tooLong)
+
+	share := dataprovider.Share{
+		Name:     "share",
+		Scope:    dataprovider.ShareScopeRead,
+		Paths:    []string{"/"},
+		Password: longPwd,
+	}
+	asJSON, err = json.Marshal(share)
+	assert.NoError(t, err)
+	req, err = http.NewRequest(http.MethodPost, userSharesPath, bytes.NewBuffer(asJSON))
+	assert.NoError(t, err)
+	setBearerForReq(req, token)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusBadRequest, rr)
+	assert.Contains(t, rr.Body.String(), tooLong)
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
+func TestPasswordHashImport(t *testing.T) {
+	hashed, err := bcrypt.GenerateFromPassword([]byte(defaultPassword), bcrypt.MinCost)
+	assert.NoError(t, err)
+	pwdHash := string(hashed)
+	hashErr := "only administrators with all permissions can set a password hash"
+
+	a := getTestAdmin()
+	a.Username = altAdminUsername
+	a.Password = altAdminPassword
+	a.Permissions = []string{dataprovider.PermAdminAddUsers, dataprovider.PermAdminChangeUsers,
+		dataprovider.PermAdminViewUsers}
+	admin, _, err := httpdtest.AddAdmin(a, http.StatusCreated)
+	assert.NoError(t, err)
+	altToken, err := getJWTAPITokenFromTestServer(altAdminUsername, altAdminPassword)
+	assert.NoError(t, err)
+	// an admin without the "*" permission cannot set a user password hash
+	u := getTestUser()
+	u.Password = pwdHash
+	req, err := http.NewRequest(http.MethodPost, userPath, bytes.NewBuffer(getUserAsJSON(t, u)))
+	assert.NoError(t, err)
+	setBearerForReq(req, altToken)
+	rr := executeRequest(req)
+	checkResponseCode(t, http.StatusBadRequest, rr)
+	assert.Contains(t, rr.Body.String(), hashErr)
+
+	u.Password = defaultPassword
+	req, err = http.NewRequest(http.MethodPost, userPath, bytes.NewBuffer(getUserAsJSON(t, u)))
+	assert.NoError(t, err)
+	setBearerForReq(req, altToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusCreated, rr)
+
+	u.Password = pwdHash
+	req, err = http.NewRequest(http.MethodPut, path.Join(userPath, u.Username), bytes.NewBuffer(getUserAsJSON(t, u)))
+	assert.NoError(t, err)
+	setBearerForReq(req, altToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusBadRequest, rr)
+	assert.Contains(t, rr.Body.String(), hashErr)
+	// an update that keeps the stored hash is allowed
+	u.Password = ""
+	req, err = http.NewRequest(http.MethodPut, path.Join(userPath, u.Username), bytes.NewBuffer(getUserAsJSON(t, u)))
+	assert.NoError(t, err)
+	setBearerForReq(req, altToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	// an admin with the "*" permission can import a hash
+	u.Password = pwdHash
+	_, _, err = httpdtest.UpdateUser(u, http.StatusOK, "")
+	assert.NoError(t, err)
+	user, err := dataprovider.UserExists(u.Username, "")
+	assert.NoError(t, err)
+	assert.Equal(t, pwdHash, user.Password)
+	// a password chosen by its owner is always hashed, even if it looks like a hash
+	userToken, err := getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.NoError(t, err)
+	pwd := map[string]string{
+		"current_password": defaultPassword,
+		"new_password":     pwdHash,
+	}
+	asJSON, err := json.Marshal(pwd)
+	assert.NoError(t, err)
+	req, err = http.NewRequest(http.MethodPut, userPwdPath, bytes.NewBuffer(asJSON))
+	assert.NoError(t, err)
+	setBearerForReq(req, userToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	user, err = dataprovider.UserExists(u.Username, "")
+	assert.NoError(t, err)
+	assert.NotEqual(t, pwdHash, user.Password)
+	_, err = getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.Error(t, err)
+	userToken, err = getJWTAPIUserTokenFromTestServer(defaultUsername, pwdHash)
+	assert.NoError(t, err)
+
+	share := dataprovider.Share{
+		Name:     "share",
+		Scope:    dataprovider.ShareScopeRead,
+		Paths:    []string{"/"},
+		Password: pwdHash,
+	}
+	asJSON, err = json.Marshal(share)
+	assert.NoError(t, err)
+	req, err = http.NewRequest(http.MethodPost, userSharesPath, bytes.NewBuffer(asJSON))
+	assert.NoError(t, err)
+	setBearerForReq(req, userToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusCreated, rr)
+	shareID := rr.Header().Get("X-Object-ID")
+	assert.NotEmpty(t, shareID)
+	share, err = dataprovider.ShareExists(shareID, defaultUsername)
+	assert.NoError(t, err)
+	assert.NotEqual(t, pwdHash, share.Password)
+	match, err := share.CheckCredentials(pwdHash)
+	assert.NoError(t, err)
+	assert.True(t, match)
+	// updating with the redacted password keeps the stored hash
+	storedHash := share.Password
+	share.Password = redactedSecret
+	asJSON, err = json.Marshal(share)
+	assert.NoError(t, err)
+	req, err = http.NewRequest(http.MethodPut, path.Join(userSharesPath, shareID), bytes.NewBuffer(asJSON))
+	assert.NoError(t, err)
+	setBearerForReq(req, userToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	share, err = dataprovider.ShareExists(shareID, defaultUsername)
+	assert.NoError(t, err)
+	assert.Equal(t, storedHash, share.Password)
+	share.Password = pwdHash
+	asJSON, err = json.Marshal(share)
+	assert.NoError(t, err)
+	req, err = http.NewRequest(http.MethodPut, path.Join(userSharesPath, shareID), bytes.NewBuffer(asJSON))
+	assert.NoError(t, err)
+	setBearerForReq(req, userToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	share, err = dataprovider.ShareExists(shareID, defaultUsername)
+	assert.NoError(t, err)
+	assert.NotEqual(t, storedHash, share.Password)
+	assert.NotEqual(t, pwdHash, share.Password)
+	match, err = share.CheckCredentials(pwdHash)
+	assert.NoError(t, err)
+	assert.True(t, match)
+
+	pwd = map[string]string{
+		"current_password": altAdminPassword,
+		"new_password":     pwdHash,
+	}
+	asJSON, err = json.Marshal(pwd)
+	assert.NoError(t, err)
+	req, err = http.NewRequest(http.MethodPut, adminPwdPath, bytes.NewBuffer(asJSON))
+	assert.NoError(t, err)
+	setBearerForReq(req, altToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	admin, err = dataprovider.AdminExists(altAdminUsername)
+	assert.NoError(t, err)
+	assert.NotEqual(t, pwdHash, admin.Password)
+	_, err = getJWTAPITokenFromTestServer(altAdminUsername, pwdHash)
+	assert.NoError(t, err)
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveAdmin(admin, http.StatusOK)
 	assert.NoError(t, err)
 }
 
@@ -5070,7 +5590,7 @@ func TestAddUserNoHomeDir(t *testing.T) {
 
 func TestAddUserInvalidHomeDir(t *testing.T) {
 	u := getTestUser()
-	u.HomeDir = "relative_path" //nolint:goconst
+	u.HomeDir = "relative_path"
 	_, _, err := httpdtest.AddUser(u, http.StatusBadRequest)
 	assert.NoError(t, err)
 }
@@ -5233,12 +5753,12 @@ func TestAddUserInvalidFsConfig(t *testing.T) {
 	_, _, err := httpdtest.AddUser(u, http.StatusBadRequest)
 	assert.NoError(t, err)
 	u.FsConfig.S3Config.Bucket = "testbucket"
-	u.FsConfig.S3Config.Region = "eu-west-1"     //nolint:goconst
-	u.FsConfig.S3Config.AccessKey = "access-key" //nolint:goconst
+	u.FsConfig.S3Config.Region = "eu-west-1"
+	u.FsConfig.S3Config.AccessKey = "access-key"
 	u.FsConfig.S3Config.AccessSecret = kms.NewSecret(sdkkms.SecretStatusRedacted, "access-secret", "", "")
 	u.FsConfig.S3Config.Endpoint = "http://127.0.0.1:9000/path?a=b"
-	u.FsConfig.S3Config.StorageClass = "Standard" //nolint:goconst
-	u.FsConfig.S3Config.KeyPrefix = "/adir/subdir/"
+	u.FsConfig.S3Config.StorageClass = "Standard"
+	u.FsConfig.S3Config.KeyPrefix = ".." // resolves to the storage root: rejected
 	_, _, err = httpdtest.AddUser(u, http.StatusBadRequest)
 	assert.NoError(t, err)
 	u.FsConfig.S3Config.AccessSecret.SetStatus(sdkkms.SecretStatusPlain)
@@ -5291,14 +5811,14 @@ func TestAddUserInvalidFsConfig(t *testing.T) {
 	assert.NoError(t, err)
 	u.FsConfig.GCSConfig.Bucket = "abucket"
 	u.FsConfig.GCSConfig.StorageClass = "Standard"
-	u.FsConfig.GCSConfig.KeyPrefix = "/somedir/subdir/"
-	u.FsConfig.GCSConfig.Credentials = kms.NewSecret(sdkkms.SecretStatusRedacted, "test", "", "") //nolint:goconst
+	u.FsConfig.GCSConfig.KeyPrefix = ".." // resolves to the storage root: rejected
+	u.FsConfig.GCSConfig.Credentials = kms.NewSecret(sdkkms.SecretStatusRedacted, "test", "", "")
 	_, _, err = httpdtest.AddUser(u, http.StatusBadRequest)
 	assert.NoError(t, err)
 	u.FsConfig.GCSConfig.Credentials.SetStatus(sdkkms.SecretStatusPlain)
 	_, _, err = httpdtest.AddUser(u, http.StatusBadRequest)
 	assert.NoError(t, err)
-	u.FsConfig.GCSConfig.KeyPrefix = "somedir/subdir/" //nolint:goconst
+	u.FsConfig.GCSConfig.KeyPrefix = "somedir/subdir/"
 	u.FsConfig.GCSConfig.Credentials = kms.NewEmptySecret()
 	u.FsConfig.GCSConfig.AutomaticCredentials = 0
 	_, _, err = httpdtest.AddUser(u, http.StatusBadRequest)
@@ -5365,6 +5885,14 @@ func TestAddUserInvalidFsConfig(t *testing.T) {
 	if assert.NoError(t, err) {
 		assert.Contains(t, string(resp), "invalid buffer_size")
 	}
+	u.FsConfig.SFTPConfig.BufferSize = 0
+	for i := range 11 {
+		u.FsConfig.SFTPConfig.Fingerprints = append(u.FsConfig.SFTPConfig.Fingerprints, fmt.Sprintf("fp%d", i))
+	}
+	_, resp, err = httpdtest.AddUser(u, http.StatusBadRequest)
+	if assert.NoError(t, err) {
+		assert.Contains(t, string(resp), "too many fingerprints")
+	}
 
 	u = getTestUser()
 	u.FsConfig.Provider = sdk.HTTPFilesystemProvider
@@ -5401,6 +5929,64 @@ func TestAddUserInvalidFsConfig(t *testing.T) {
 	if assert.NoError(t, err) {
 		assert.Contains(t, string(resp), "invalid unix domain socket path")
 	}
+}
+
+func TestCloudKeyPrefixNormalizationAPI(t *testing.T) {
+	u := getTestUser()
+	u.Username = "key_prefix_norm_user"
+	u.FsConfig.Provider = sdk.GCSFilesystemProvider
+	u.FsConfig.GCSConfig.Bucket = "abucket"
+	u.FsConfig.GCSConfig.AutomaticCredentials = 1
+	u.FsConfig.GCSConfig.KeyPrefix = "/users/test"
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	require.NoError(t, err)
+	assert.Equal(t, "users/test/", user.FsConfig.GCSConfig.KeyPrefix)
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+
+	// a backslash is a legal object-key character, not a path separator: it is
+	// preserved verbatim so re-saving an existing config never moves its root
+	u = getTestUser()
+	u.Username = "key_prefix_backslash_user"
+	u.FsConfig.Provider = sdk.GCSFilesystemProvider
+	u.FsConfig.GCSConfig.Bucket = "abucket"
+	u.FsConfig.GCSConfig.AutomaticCredentials = 1
+	u.FsConfig.GCSConfig.KeyPrefix = `dir\sub`
+	user, _, err = httpdtest.AddUser(u, http.StatusCreated)
+	require.NoError(t, err)
+	assert.Equal(t, `dir\sub/`, user.FsConfig.GCSConfig.KeyPrefix)
+	// re-saving the normalized value is stable (idempotent)
+	user.FsConfig.GCSConfig.KeyPrefix = `dir\sub/`
+	user, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
+	require.NoError(t, err)
+	assert.Equal(t, `dir\sub/`, user.FsConfig.GCSConfig.KeyPrefix)
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+
+	// a non-empty prefix that resolves to the storage root is rejected
+	u = getTestUser()
+	u.Username = "key_prefix_root_user"
+	u.FsConfig.Provider = sdk.GCSFilesystemProvider
+	u.FsConfig.GCSConfig.Bucket = "abucket"
+	u.FsConfig.GCSConfig.AutomaticCredentials = 1
+	u.FsConfig.GCSConfig.KeyPrefix = ".."
+	_, resp, err := httpdtest.AddUser(u, http.StatusBadRequest)
+	if assert.NoError(t, err) {
+		assert.Contains(t, string(resp), "key_prefix")
+	}
+
+	// an empty prefix is valid: the whole bucket is available
+	u = getTestUser()
+	u.Username = "key_prefix_empty_user"
+	u.FsConfig.Provider = sdk.GCSFilesystemProvider
+	u.FsConfig.GCSConfig.Bucket = "abucket"
+	u.FsConfig.GCSConfig.AutomaticCredentials = 1
+	u.FsConfig.GCSConfig.KeyPrefix = ""
+	user, _, err = httpdtest.AddUser(u, http.StatusCreated)
+	require.NoError(t, err)
+	assert.Empty(t, user.FsConfig.GCSConfig.KeyPrefix)
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
 }
 
 func TestUserRedactedPassword(t *testing.T) {
@@ -5677,13 +6263,14 @@ func TestUserPublicKey(t *testing.T) {
 
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
-	// DSA keys are not accepted
+	// DSA keys no longer parse
 	u = getTestUser()
 	u.Password = ""
 	u.PublicKeys = []string{"ssh-dss AAAAB3NzaC1kc3MAAACBAK+BKLZs1Vd0cWYOquKfp++0ml9hkzB7UDRozT3nhRcyHcuwASsXiVTqsg96oGjBcUUy076CXlsfJEXE2P0dF6tt1wvABPMwKpOn+kIrfJ0j93X2c2KIZNlD4YuNUJjLHu1DvgQHw8NMps6l5D0M5NFCRdD3NYhI5zFVJJ4CzikrAAAAFQCRBagw7gEbs0gd8So7OLMcSVzs/wAAAIBjuo7U9q8npchQ3otgCvj0xIwsQ+Fi9bH0SBceqbCcVzFYY6JXSQ0XmwHs+0AuvRCPIGaBdfcm+w+9YOxREtdEVjcmkYlfJpTaVljjWcWFWTQddbiamZhQ/xLU9CNLK4oYLwIGLZjCcG7nRDdLtLQdBFuzP/faEi3TD2BK114QmAAAAIEAj1n34pH2WKwbSZhzmz/OG0VzqJICFWboiM44LZl2AqcRBvEEycdHlGe2IKaj5lEtLgBKJt9NSFhBIzWh7gcEzSMlkiDecdYSFlDc4snmTiXaoiIehV59nTY6gc8GLWCzuem+WdHxvJ4yOSWF9k+a+Y+/v/35shNLkfokViOlN7k="}
 	_, resp, err := httpdtest.AddUser(u, http.StatusBadRequest)
 	assert.NoError(t, err)
-	assert.Contains(t, string(resp), "DSA key format is insecure and it is not allowed")
+	assert.Contains(t, string(resp), "unknown key algorithm")
+	assert.Contains(t, string(resp), "ssh-dss")
 }
 
 func TestUpdateUserEmptyPassword(t *testing.T) {
@@ -5913,6 +6500,15 @@ func TestUpdateUserTransferQuotaUsage(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, usedUploadDataTransfer+1, user.UsedUploadDataTransfer)
 	assert.Equal(t, usedDownloadDataTransfer+1, user.UsedDownloadDataTransfer)
+	// the counters must not overflow
+	u.UsedUploadDataTransfer = math.MaxInt64
+	u.UsedDownloadDataTransfer = math.MaxInt64
+	_, err = httpdtest.UpdateTransferQuotaUsage(u, "add", http.StatusOK)
+	assert.NoError(t, err)
+	user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+	assert.NoError(t, err)
+	assert.Equal(t, int64(math.MaxInt64), user.UsedUploadDataTransfer)
+	assert.Equal(t, int64(math.MaxInt64), user.UsedDownloadDataTransfer)
 
 	token, err := getJWTAPITokenFromTestServer(defaultTokenAuthUser, defaultTokenAuthPass)
 	assert.NoError(t, err)
@@ -5962,6 +6558,16 @@ func TestUpdateUserQuotaUsage(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, 2*usedQuotaFiles, user.UsedQuotaFiles)
 	assert.Equal(t, 2*usedQuotaSize, user.UsedQuotaSize)
+	// the counters must not overflow
+	u.UsedQuotaSize = math.MaxInt64
+	u.UsedQuotaFiles = math.MaxInt
+	_, err = httpdtest.UpdateQuotaUsage(u, "add", http.StatusOK)
+	assert.NoError(t, err)
+	user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+	assert.NoError(t, err)
+	assert.Equal(t, int64(math.MaxInt64), user.UsedQuotaSize)
+	assert.Equal(t, getMaxQuotaFiles(), user.UsedQuotaFiles)
+	u.UsedQuotaSize = usedQuotaSize
 	u.UsedQuotaFiles = -1
 	_, err = httpdtest.UpdateQuotaUsage(u, "", http.StatusBadRequest)
 	assert.NoError(t, err)
@@ -6086,7 +6692,24 @@ func TestUserFolderMapping(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, folder.Users, 1)
 	assert.Contains(t, folder.Users, user2.Username)
-	// removing virtual folders should clear relations on both side
+	// a folder referenced by a user cannot be removed
+	_, err = httpdtest.RemoveFolder(vfs.BaseVirtualFolder{Name: folderName2}, http.StatusBadRequest)
+	assert.NoError(t, err)
+	// removing the mapping from the user side clears the relation on both sides
+	user2.VirtualFolders = []vfs.VirtualFolder{
+		{
+			BaseVirtualFolder: vfs.BaseVirtualFolder{
+				Name:       folderName1,
+				MappedPath: mappedPath1,
+			},
+			VirtualPath: "/vdir1",
+		},
+	}
+	user2, _, err = httpdtest.UpdateUser(user2, http.StatusOK, "")
+	assert.NoError(t, err)
+	folder, _, err = httpdtest.GetFolderByName(folderName2, http.StatusOK)
+	assert.NoError(t, err)
+	assert.Len(t, folder.Users, 0)
 	_, err = httpdtest.RemoveFolder(vfs.BaseVirtualFolder{Name: folderName2}, http.StatusOK)
 	assert.NoError(t, err)
 	user2, _, err = httpdtest.GetUserByUsername(user2.Username, http.StatusOK)
@@ -6113,13 +6736,16 @@ func TestUserFolderMapping(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, folder.Users, 1)
 	assert.Contains(t, folder.Users, user2.Username)
-	// removing a folder should clear mapping on the user side too
-	_, err = httpdtest.RemoveFolder(vfs.BaseVirtualFolder{Name: folderName1}, http.StatusOK)
+	// a folder referenced by a user cannot be removed
+	_, err = httpdtest.RemoveFolder(vfs.BaseVirtualFolder{Name: folderName1}, http.StatusBadRequest)
 	assert.NoError(t, err)
-	user2, _, err = httpdtest.GetUserByUsername(user2.Username, http.StatusOK)
-	assert.NoError(t, err)
-	assert.Len(t, user2.VirtualFolders, 0)
+	// removing a user should clear the folder mapping
 	_, err = httpdtest.RemoveUser(user2, http.StatusOK)
+	assert.NoError(t, err)
+	folder, _, err = httpdtest.GetFolderByName(folderName1, http.StatusOK)
+	assert.NoError(t, err)
+	assert.Len(t, folder.Users, 0)
+	_, err = httpdtest.RemoveFolder(vfs.BaseVirtualFolder{Name: folderName1}, http.StatusOK)
 	assert.NoError(t, err)
 }
 
@@ -6127,7 +6753,7 @@ func TestUserS3Config(t *testing.T) {
 	user, _, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
 	assert.NoError(t, err)
 	user.FsConfig.Provider = sdk.S3FilesystemProvider
-	user.FsConfig.S3Config.Bucket = "test" //nolint:goconst
+	user.FsConfig.S3Config.Bucket = "test"
 	user.FsConfig.S3Config.AccessKey = "Server-Access-Key"
 	user.FsConfig.S3Config.AccessSecret = kms.NewPlainSecret("Server-Access-Secret")
 	user.FsConfig.S3Config.SSECustomerKey = kms.NewPlainSecret("SSE-encryption-key")
@@ -6207,10 +6833,10 @@ func TestUserS3Config(t *testing.T) {
 	assert.Empty(t, user.FsConfig.S3Config.AccessSecret.GetKey())
 	user.FsConfig.Provider = sdk.S3FilesystemProvider
 	user.FsConfig.S3Config.Bucket = "test-bucket"
-	user.FsConfig.S3Config.Region = "us-east-1" //nolint:goconst
+	user.FsConfig.S3Config.Region = "us-east-1"
 	user.FsConfig.S3Config.AccessKey = "Server-Access-Key1"
 	user.FsConfig.S3Config.Endpoint = "http://localhost:9000"
-	user.FsConfig.S3Config.KeyPrefix = "somedir/subdir" //nolint:goconst
+	user.FsConfig.S3Config.KeyPrefix = "somedir/subdir"
 	user.FsConfig.S3Config.UploadConcurrency = 5
 	user.FsConfig.S3Config.DownloadConcurrency = 4
 	user, bb, err := httpdtest.UpdateUser(user, http.StatusOK, "")
@@ -6564,6 +7190,17 @@ func TestUserSFTPFs(t *testing.T) {
 
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
+}
+
+func TestFolderRedactedSecret(t *testing.T) {
+	f := vfs.BaseVirtualFolder{
+		Name:     "redacted_secret_folder",
+		FsConfig: getTestSFTPUser().FsConfig,
+	}
+	f.FsConfig.SFTPConfig.Password = kms.NewSecret(sdkkms.SecretStatusRedacted, "", "", "")
+	_, resp, err := httpdtest.AddFolder(f, http.StatusBadRequest)
+	assert.NoError(t, err, string(resp))
+	assert.Contains(t, string(resp), "cannot save a folder with a redacted secret")
 }
 
 func TestUserHiddenFields(t *testing.T) {
@@ -7114,6 +7751,16 @@ func TestUpdateFolderQuotaUsage(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, 2*usedQuotaFiles, folder.UsedQuotaFiles)
 	assert.Equal(t, 2*usedQuotaSize, folder.UsedQuotaSize)
+	// the counters must not overflow
+	f.UsedQuotaSize = math.MaxInt64
+	f.UsedQuotaFiles = math.MaxInt
+	_, err = httpdtest.UpdateFolderQuotaUsage(f, "add", http.StatusOK)
+	assert.NoError(t, err)
+	folder, _, err = httpdtest.GetFolderByName(f.Name, http.StatusOK)
+	assert.NoError(t, err)
+	assert.Equal(t, int64(math.MaxInt64), folder.UsedQuotaSize)
+	assert.Equal(t, getMaxQuotaFiles(), folder.UsedQuotaFiles)
+	f.UsedQuotaFiles = usedQuotaFiles
 	f.UsedQuotaSize = -1
 	_, err = httpdtest.UpdateFolderQuotaUsage(f, "", http.StatusBadRequest)
 	assert.NoError(t, err)
@@ -7416,7 +8063,7 @@ func TestNamingRules(t *testing.T) {
 	form = make(url.Values)
 	form.Set("username", user.Username)
 	form.Set(csrfFormToken, csrfToken)
-	lastResetCode = ""
+	lastResetCode.reset()
 	req, err = http.NewRequest(http.MethodPost, webClientForgotPwdPath, bytes.NewBuffer([]byte(form.Encode())))
 	assert.NoError(t, err)
 	req.RemoteAddr = defaultRemoteAddr
@@ -7424,10 +8071,10 @@ func TestNamingRules(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rr = executeRequest(req)
 	assert.Equal(t, http.StatusFound, rr.Code)
-	assert.GreaterOrEqual(t, len(lastResetCode), 20)
+	assert.GreaterOrEqual(t, len(lastResetCode.wait()), 20)
 	form = make(url.Values)
 	form.Set(csrfFormToken, csrfToken)
-	form.Set("code", lastResetCode)
+	form.Set("code", lastResetCode.get())
 	form.Set("password", defaultPassword)
 	form.Set("confirm_password", defaultPassword)
 	req, err = http.NewRequest(http.MethodPost, webClientResetPwdPath, bytes.NewBuffer([]byte(form.Encode())))
@@ -7443,7 +8090,7 @@ func TestNamingRules(t *testing.T) {
 	assert.NoError(t, err)
 	userAPIToken, err := getJWTAPIUserTokenFromTestServer(user.Username, defaultPassword)
 	assert.NoError(t, err)
-	req, err = http.NewRequest(http.MethodPut, userPath+"/"+user.Username+"/2fa/disable", nil) //nolint:goconst
+	req, err = http.NewRequest(http.MethodPut, userPath+"/"+user.Username+"/2fa/disable", nil)
 	assert.NoError(t, err)
 	setBearerForReq(req, adminAPIToken)
 	rr = executeRequest(req)
@@ -7511,7 +8158,7 @@ func TestNamingRules(t *testing.T) {
 	form = make(url.Values)
 	form.Set("username", admin.Username)
 	form.Set(csrfFormToken, csrfToken)
-	lastResetCode = ""
+	lastResetCode.reset()
 	req, err = http.NewRequest(http.MethodPost, webAdminForgotPwdPath, bytes.NewBuffer([]byte(form.Encode())))
 	assert.NoError(t, err)
 	req.RemoteAddr = defaultRemoteAddr
@@ -7519,12 +8166,12 @@ func TestNamingRules(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rr = executeRequest(req)
 	assert.Equal(t, http.StatusFound, rr.Code)
-	assert.GreaterOrEqual(t, len(lastResetCode), 20)
+	assert.GreaterOrEqual(t, len(lastResetCode.wait()), 20)
 	loginCookie, csrfToken, err = getCSRFTokenMock(webLoginPath, defaultRemoteAddr)
 	assert.NoError(t, err)
 	form = make(url.Values)
 	form.Set(csrfFormToken, csrfToken)
-	form.Set("code", lastResetCode)
+	form.Set("code", lastResetCode.get())
 	form.Set("password", defaultPassword)
 	form.Set("confirm_password", defaultPassword)
 	req, err = http.NewRequest(http.MethodPost, webAdminResetPwdPath, bytes.NewBuffer([]byte(form.Encode())))
@@ -7544,6 +8191,66 @@ func TestNamingRules(t *testing.T) {
 	smtpCfg = smtp.Config{}
 	err = smtpCfg.Initialize(configDir, true)
 	require.NoError(t, err)
+}
+
+func TestAdminSelfChecksNamingRules(t *testing.T) {
+	err := dataprovider.Close()
+	assert.NoError(t, err)
+	err = config.LoadConfig(configDir, "")
+	assert.NoError(t, err)
+	providerConf := config.GetProviderConf()
+	providerConf.NamingRules = 7
+	err = dataprovider.Initialize(providerConf, configDir, true)
+	assert.NoError(t, err)
+	altUsername := url.PathEscape(" " + strings.ToUpper(defaultTokenAuthUser) + " ")
+	token, err := getJWTAPITokenFromTestServer(defaultTokenAuthUser, defaultTokenAuthPass)
+	assert.NoError(t, err)
+	admin := getTestAdmin()
+	admin.Status = 0
+	asJSON, err := json.Marshal(admin)
+	assert.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPut, path.Join(adminPath, altUsername), bytes.NewBuffer(asJSON))
+	assert.NoError(t, err)
+	setBearerForReq(req, token)
+	rr := executeRequest(req)
+	checkResponseCode(t, http.StatusBadRequest, rr)
+	assert.Contains(t, rr.Body.String(), "you cannot disable yourself")
+	req, err = http.NewRequest(http.MethodDelete, path.Join(adminPath, altUsername), nil)
+	assert.NoError(t, err)
+	setBearerForReq(req, token)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusBadRequest, rr)
+	assert.Contains(t, rr.Body.String(), "you cannot delete yourself")
+
+	webToken, err := getJWTWebTokenFromTestServer(defaultTokenAuthUser, defaultTokenAuthPass)
+	assert.NoError(t, err)
+	csrfToken, err := getCSRFTokenFromInternalPageMock(webAdminPath, webToken)
+	assert.NoError(t, err)
+	form := make(url.Values)
+	form.Set("username", defaultTokenAuthUser)
+	form.Set("status", "1")
+	form.Set("permissions", dataprovider.PermAdminAddUsers)
+	form.Set(csrfFormToken, csrfToken)
+	req, err = http.NewRequest(http.MethodPost, path.Join(webAdminPath, altUsername), bytes.NewBuffer([]byte(form.Encode())))
+	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	setJWTCookieForReq(req, webToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	assert.Contains(t, rr.Body.String(), util.I18nErrorAdminSelfPerms)
+
+	_, _, err = httpdtest.GetAdminByUsername(defaultTokenAuthUser, http.StatusOK)
+	assert.NoError(t, err)
+
+	err = dataprovider.Close()
+	assert.NoError(t, err)
+	err = config.LoadConfig(configDir, "")
+	assert.NoError(t, err)
+	providerConf = config.GetProviderConf()
+	providerConf.BackupsPath = backupsPath
+	err = dataprovider.Initialize(providerConf, configDir, true)
+	assert.NoError(t, err)
 }
 
 func TestUserPassword(t *testing.T) {
@@ -7749,6 +8456,197 @@ func TestSaveErrors(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestGroupPlaceholderValue(t *testing.T) {
+	// a "~" brought by a placeholder value into a local path fails the account, one
+	// written in the setting is kept
+	base := filepath.Join(os.TempDir(), util.GenerateUniqueID())
+	folder, _, err := httpdtest.AddFolder(vfs.BaseVirtualFolder{
+		Name:       "tpl_folder",
+		MappedPath: filepath.Join(base, "folders", "%username%"),
+	}, http.StatusCreated)
+	assert.NoError(t, err)
+	g := getTestGroup()
+	g.UserSettings.HomeDir = filepath.Join(base, "~%username%")
+	group, _, err := httpdtest.AddGroup(g, http.StatusCreated)
+	assert.NoError(t, err)
+	u := getTestUser()
+	u.Groups = []sdk.GroupMapping{{Name: group.Name, Type: sdk.GroupTypePrimary}}
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	u.Username = "user~1"
+	tildeUser, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+
+	merged, err := dataprovider.CheckUserAndPass(defaultUsername, defaultPassword, "", common.ProtocolHTTP)
+	assert.NoError(t, err)
+	assert.Equal(t, filepath.Join(base, "~"+defaultUsername), merged.HomeDir)
+	_, err = dataprovider.CheckUserAndPass(tildeUser.Username, defaultPassword, "", common.ProtocolHTTP)
+	assert.ErrorIs(t, err, dataprovider.ErrPlaceholderValue)
+	assert.True(t, dataprovider.IsAccountConfigError(err))
+	// the mapped path of a folder
+	group.UserSettings.HomeDir = ""
+	group.VirtualFolders = []vfs.VirtualFolder{{
+		BaseVirtualFolder: vfs.BaseVirtualFolder{Name: folder.Name},
+		VirtualPath:       "/vdir",
+	}}
+	group, _, err = httpdtest.UpdateGroup(group, http.StatusOK)
+	assert.NoError(t, err)
+	merged, err = dataprovider.GetUserWithGroupSettings(defaultUsername, "")
+	assert.NoError(t, err)
+	if assert.Len(t, merged.VirtualFolders, 1) {
+		assert.Equal(t, filepath.Join(base, "folders", defaultUsername), merged.VirtualFolders[0].MappedPath)
+	}
+	_, err = dataprovider.GetUserWithGroupSettings(tildeUser.Username, "")
+	assert.ErrorIs(t, err, dataprovider.ErrPlaceholderValue)
+	// a sub-path drops the mapping, the login is unaffected
+	subFolder, _, err := httpdtest.AddFolder(vfs.BaseVirtualFolder{
+		Name:       "tpl_sub_folder",
+		MappedPath: filepath.Join(base, "folders"),
+	}, http.StatusCreated)
+	assert.NoError(t, err)
+	group.VirtualFolders = []vfs.VirtualFolder{{
+		BaseVirtualFolder: vfs.BaseVirtualFolder{Name: subFolder.Name},
+		VirtualPath:       "/vdir",
+		Subpath:           "/%username%",
+	}}
+	group, _, err = httpdtest.UpdateGroup(group, http.StatusOK)
+	assert.NoError(t, err)
+	merged, err = dataprovider.GetUserWithGroupSettings(defaultUsername, "")
+	assert.NoError(t, err)
+	if assert.Len(t, merged.VirtualFolders, 1) {
+		assert.Equal(t, "/"+defaultUsername, merged.VirtualFolders[0].Subpath)
+	}
+	merged, err = dataprovider.GetUserWithGroupSettings(tildeUser.Username, "")
+	assert.NoError(t, err)
+	assert.Empty(t, merged.VirtualFolders)
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveUser(tildeUser, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveGroup(group, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveFolder(folder, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveFolder(subFolder, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(base)
+	assert.NoError(t, err)
+}
+
+func TestGroupPlaceholderValueInPermissionKey(t *testing.T) {
+	err := dataprovider.Close()
+	assert.NoError(t, err)
+	err = config.LoadConfig(configDir, "")
+	assert.NoError(t, err)
+	providerConf := config.GetProviderConf()
+	providerConf.NamingRules = 1
+	err = dataprovider.Initialize(providerConf, configDir, true)
+	assert.NoError(t, err)
+
+	// a bracket brought by a placeholder value would make the key a pattern
+	g := getTestGroup()
+	g.UserSettings.Permissions = map[string][]string{
+		"/%username%": {dataprovider.PermListItems},
+	}
+	group, _, err := httpdtest.AddGroup(g, http.StatusCreated)
+	assert.NoError(t, err)
+	u := getTestUser()
+	u.Groups = []sdk.GroupMapping{{Name: group.Name, Type: sdk.GroupTypePrimary}}
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	u.Username = "user[1]"
+	u.HomeDir = filepath.Join(homeBasePath, "user_bracket")
+	bracketUser, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+
+	merged, err := dataprovider.GetUserWithGroupSettings(defaultUsername, "")
+	assert.NoError(t, err)
+	assert.Equal(t, []string{dataprovider.PermListItems}, merged.Permissions["/"+defaultUsername])
+	_, err = dataprovider.CheckUserAndPass(bracketUser.Username, defaultPassword, "", common.ProtocolHTTP)
+	assert.ErrorIs(t, err, dataprovider.ErrPlaceholderValue)
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveUser(bracketUser, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveGroup(group, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(bracketUser.GetHomeDir())
+	assert.NoError(t, err)
+
+	err = dataprovider.Close()
+	assert.NoError(t, err)
+	err = config.LoadConfig(configDir, "")
+	assert.NoError(t, err)
+	providerConf = config.GetProviderConf()
+	providerConf.BackupsPath = backupsPath
+	err = dataprovider.Initialize(providerConf, configDir, true)
+	assert.NoError(t, err)
+}
+
+func TestMemoryProviderInitialDump(t *testing.T) {
+	err := dataprovider.Close()
+	assert.NoError(t, err)
+	err = config.LoadConfig(configDir, "")
+	assert.NoError(t, err)
+	dumpFile := filepath.Join(os.TempDir(), xid.New().String()+".json")
+	providerConf := config.GetProviderConf()
+	providerConf.Driver = dataprovider.MemoryDataProviderName
+	providerConf.Name = dumpFile
+	providerConf.BackupsPath = backupsPath
+	err = dataprovider.Initialize(providerConf, configDir, true)
+	assert.NoError(t, err)
+	err = dataprovider.Close()
+	assert.NoError(t, err)
+	user := getTestUser()
+	user.Groups = []sdk.GroupMapping{
+		{
+			Name: "missing group",
+			Type: sdk.GroupTypePrimary,
+		},
+	}
+	invalidDump, err := json.Marshal(dataprovider.BackupData{
+		Users:  []dataprovider.User{user},
+		Admins: []dataprovider.Admin{getTestAdmin()},
+	})
+	assert.NoError(t, err)
+	for _, content := range [][]byte{nil, []byte("{"), invalidDump} {
+		err = os.WriteFile(dumpFile, content, 0600)
+		assert.NoError(t, err)
+		err = dataprovider.Initialize(providerConf, configDir, true)
+		assert.ErrorContains(t, err, "unable to load the dump file")
+		err = dataprovider.Close()
+		assert.NoError(t, err)
+	}
+	admin := getTestAdmin()
+	admin.Username = altAdminUsername
+	validDump, err := json.Marshal(dataprovider.BackupData{
+		Admins: []dataprovider.Admin{admin},
+	})
+	assert.NoError(t, err)
+	err = os.WriteFile(dumpFile, validDump, 0600)
+	assert.NoError(t, err)
+	err = dataprovider.Initialize(providerConf, configDir, true)
+	assert.NoError(t, err)
+	_, err = dataprovider.AdminExists(altAdminUsername)
+	assert.NoError(t, err)
+	hasAdmin, err := dataprovider.HasAdmin()
+	assert.NoError(t, err)
+	assert.True(t, hasAdmin)
+
+	err = dataprovider.Close()
+	assert.NoError(t, err)
+	err = os.Remove(dumpFile)
+	assert.NoError(t, err)
+	err = config.LoadConfig(configDir, "")
+	assert.NoError(t, err)
+	providerConf = config.GetProviderConf()
+	providerConf.BackupsPath = backupsPath
+	err = dataprovider.Initialize(providerConf, configDir, true)
+	assert.NoError(t, err)
+}
+
 func TestUserBaseDir(t *testing.T) {
 	err := dataprovider.Close()
 	assert.NoError(t, err)
@@ -7766,6 +8664,16 @@ func TestUserBaseDir(t *testing.T) {
 	}
 	assert.Equal(t, filepath.Join(providerConf.UsersBaseDir, u.Username), user.HomeDir)
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	// a "~" in the username can be a short name of another account's home
+	u.Username = "user~1"
+	_, _, err = httpdtest.AddUser(u, http.StatusBadRequest)
+	assert.NoError(t, err)
+	u.HomeDir = filepath.Join(homeBasePath, "user_tilde")
+	tildeUser, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	assert.Equal(t, u.HomeDir, tildeUser.HomeDir)
+	_, err = httpdtest.RemoveUser(tildeUser, http.StatusOK)
 	assert.NoError(t, err)
 	err = dataprovider.Close()
 	assert.NoError(t, err)
@@ -7835,6 +8743,15 @@ func TestProviderErrors(t *testing.T) {
 	testServerToken, err := getJWTWebTokenFromTestServer(defaultTokenAuthUser, defaultTokenAuthPass)
 	assert.NoError(t, err)
 	httpdtest.SetJWTToken(token)
+	// the password reset requests need SMTP, its configuration is loaded from the provider
+	smtpCfg := smtp.Config{
+		Host:          "127.0.0.1",
+		Port:          3525,
+		From:          "notification@example.com",
+		TemplatesPath: "templates",
+	}
+	err = smtpCfg.Initialize(configDir, true)
+	require.NoError(t, err)
 	err = dataprovider.Close()
 	assert.NoError(t, err)
 	_, _, err = httpdtest.GetUserByUsername("na", http.StatusInternalServerError)
@@ -8179,6 +9096,9 @@ func TestProviderErrors(t *testing.T) {
 	err = dataprovider.Initialize(providerConf, configDir, true)
 	assert.NoError(t, err)
 	httpdtest.SetJWTToken("")
+	smtpCfg = smtp.Config{}
+	err = smtpCfg.Initialize(configDir, true)
+	require.NoError(t, err)
 }
 
 func TestFolders(t *testing.T) {
@@ -8369,20 +9289,23 @@ func TestFolderRelations(t *testing.T) {
 	assert.Len(t, folder.Users, 1)
 	assert.Len(t, folder.Groups, 1)
 
-	_, err = httpdtest.RemoveFolder(folder, http.StatusOK)
+	// the folder is referenced by the user and the group
+	_, err = httpdtest.RemoveFolder(folder, http.StatusBadRequest)
 	assert.NoError(t, err)
 
 	user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
 	assert.NoError(t, err)
-	assert.Len(t, user.VirtualFolders, 0)
+	assert.Len(t, user.VirtualFolders, 1)
 
 	group, _, err = httpdtest.GetGroupByName(group.Name, http.StatusOK)
 	assert.NoError(t, err)
-	assert.Len(t, group.VirtualFolders, 0)
+	assert.Len(t, group.VirtualFolders, 1)
 
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveGroup(group, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveFolder(folder, http.StatusOK)
 	assert.NoError(t, err)
 }
 
@@ -8765,6 +9688,7 @@ func TestLoaddata(t *testing.T) {
 			Name: folderName,
 		},
 		VirtualPath: "/vuserpath",
+		Subpath:     "/tenants/sub1",
 	})
 	group := getTestGroup()
 	group.ID = 1
@@ -8774,6 +9698,7 @@ func TestLoaddata(t *testing.T) {
 			Name: folderName,
 		},
 		VirtualPath: "/vgrouppath",
+		Subpath:     "/tenants/%username%",
 	})
 	role := getTestRole()
 	role.ID = 1
@@ -8845,9 +9770,14 @@ func TestLoaddata(t *testing.T) {
 	}
 	configs := dataprovider.Configs{
 		SFTPD: &dataprovider.SFTPDConfigs{
+<<<<<<< HEAD
 			HostKeyAlgos: []string{ssh.KeyAlgoRSA, ssh.CertAlgoRSAv01},
 			//lint:ignore SA1019 the test covers the DSA algorithm
 			PublicKeyAlgos: []string{ssh.InsecureKeyAlgoDSA},
+=======
+			HostKeyAlgos:   []string{ssh.KeyAlgoRSA, ssh.CertAlgoRSAv01},
+			PublicKeyAlgos: []string{ssh.KeyAlgoRSA, "ssh-dss"},
+>>>>>>> refs/upstream-tags/v2.8.0
 		},
 		SMTP: &dataprovider.SMTPConfigs{
 			Host: "mail.example.com",
@@ -8914,15 +9844,21 @@ func TestLoaddata(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, configs.SMTP, configsGet.SMTP)
 	assert.Equal(t, []string{ssh.KeyAlgoRSA}, configsGet.SFTPD.HostKeyAlgos)
+<<<<<<< HEAD
 	//lint:ignore SA1019 the test covers the DSA algorithm
 	assert.Equal(t, []string{ssh.InsecureKeyAlgoDSA}, configsGet.SFTPD.PublicKeyAlgos)
+=======
+	assert.Equal(t, []string{ssh.KeyAlgoRSA}, configsGet.SFTPD.PublicKeyAlgos)
+>>>>>>> refs/upstream-tags/v2.8.0
 	assert.Len(t, configsGet.SFTPD.KexAlgorithms, 0)
 	assert.Len(t, configsGet.SFTPD.Ciphers, 0)
 	assert.Len(t, configsGet.SFTPD.MACs, 0)
 	assert.Greater(t, configsGet.UpdatedAt, int64(0))
 	user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
 	assert.NoError(t, err)
-	assert.Len(t, user.VirtualFolders, 1)
+	if assert.Len(t, user.VirtualFolders, 1) {
+		assert.Equal(t, "/tenants/sub1", user.VirtualFolders[0].Subpath)
+	}
 	assert.Len(t, user.Groups, 1)
 	_, err = dataprovider.ShareExists(share.ShareID, user.Username)
 	assert.NoError(t, err)
@@ -8932,7 +9868,9 @@ func TestLoaddata(t *testing.T) {
 
 	group, _, err = httpdtest.GetGroupByName(group.Name, http.StatusOK)
 	assert.NoError(t, err)
-	assert.Len(t, group.VirtualFolders, 1)
+	if assert.Len(t, group.VirtualFolders, 1) {
+		assert.Equal(t, "/tenants/%username%", group.VirtualFolders[0].Subpath)
+	}
 
 	admin, _, err = httpdtest.GetAdminByUsername(admin.Username, http.StatusOK)
 	assert.NoError(t, err)
@@ -9033,19 +9971,19 @@ func TestLoaddata(t *testing.T) {
 	assert.Len(t, dumpedData.EventActions, 0)
 	assert.Len(t, dumpedData.IPLists, 0)
 
-	_, err = httpdtest.RemoveFolder(folder, http.StatusOK)
-	assert.NoError(t, err)
-	_, err = httpdtest.RemoveUser(user, http.StatusOK)
-	assert.NoError(t, err)
-	_, err = httpdtest.RemoveGroup(group, http.StatusOK)
-	assert.NoError(t, err)
 	_, err = httpdtest.RemoveAPIKey(apiKey, http.StatusOK)
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveEventRule(rule, http.StatusOK)
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveEventAction(action, http.StatusOK)
 	assert.NoError(t, err)
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
 	_, err = httpdtest.RemoveAdmin(admin, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveGroup(group, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveFolder(folder, http.StatusOK)
 	assert.NoError(t, err)
 	_, err = httpdtest.RemoveRole(role, http.StatusOK)
 	assert.NoError(t, err)
@@ -9147,6 +10085,48 @@ func TestLoaddataConvertActions(t *testing.T) {
 	actions, _, err := httpdtest.GetEventActions(0, 0, http.StatusOK)
 	assert.NoError(t, err)
 	assert.Len(t, actions, 0)
+}
+
+func TestLoaddataAdminTOTP(t *testing.T) {
+	configName, key, _, err := mfa.GenerateTOTPSecret(mfa.GetAvailableTOTPConfigNames()[0], altAdminUsername)
+	require.NoError(t, err)
+	admin := getTestAdmin()
+	admin.ID = 1
+	admin.Username = altAdminUsername
+	admin.Password = altAdminPassword
+	admin.Filters.TOTPConfig = dataprovider.AdminTOTPConfig{
+		Enabled:    true,
+		ConfigName: configName,
+		Secret:     kms.NewPlainSecret(key.Secret()),
+	}
+	admin.Filters.RecoveryCodes = []dataprovider.RecoveryCode{
+		{
+			Secret: kms.NewPlainSecret(util.GenerateUniqueID()),
+		},
+	}
+	backupData := dataprovider.BackupData{
+		Version: dataprovider.DumpVersion,
+		Admins:  []dataprovider.Admin{admin},
+	}
+	backupContent, err := json.Marshal(backupData)
+	require.NoError(t, err)
+	backupFilePath := filepath.Join(backupsPath, "backup_admin_totp.json")
+	err = os.WriteFile(backupFilePath, backupContent, os.ModePerm)
+	require.NoError(t, err)
+	// the admin does not exist, it is added keeping the second factor
+	_, _, err = httpdtest.Loaddata(backupFilePath, "", "", http.StatusOK)
+	assert.NoError(t, err)
+	restored, _, err := httpdtest.GetAdminByUsername(altAdminUsername, http.StatusOK)
+	assert.NoError(t, err)
+	assert.True(t, restored.Filters.TOTPConfig.Enabled)
+	assert.Len(t, restored.Filters.RecoveryCodes, 1)
+	_, err = getJWTAPITokenFromTestServer(altAdminUsername, altAdminPassword)
+	assert.Error(t, err)
+
+	_, err = httpdtest.RemoveAdmin(admin, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.Remove(backupFilePath)
+	assert.NoError(t, err)
 }
 
 func TestLoaddataMode(t *testing.T) {
@@ -9341,8 +10321,12 @@ func TestLoaddataMode(t *testing.T) {
 	entry, _, err = httpdtest.UpdateIPListEntry(entry, http.StatusOK)
 	assert.NoError(t, err)
 
+<<<<<<< HEAD
 	//lint:ignore SA1019 the test covers the DSA algorithm
 	configs.SFTPD.PublicKeyAlgos = append(configs.SFTPD.PublicKeyAlgos, ssh.InsecureKeyAlgoDSA)
+=======
+	configs.SFTPD.KexAlgorithms = append(configs.SFTPD.KexAlgorithms, ssh.KeyExchangeDH16SHA512)
+>>>>>>> refs/upstream-tags/v2.8.0
 	err = dataprovider.UpdateConfigs(&configs, "", "", "")
 	assert.NoError(t, err)
 	backupData.Configs = &configs
@@ -9356,7 +10340,7 @@ func TestLoaddataMode(t *testing.T) {
 	assert.NoError(t, err)
 	configs, err = dataprovider.GetConfigs()
 	assert.NoError(t, err)
-	assert.Len(t, configs.SFTPD.PublicKeyAlgos, 2)
+	assert.Len(t, configs.SFTPD.KexAlgorithms, 1)
 	group, _, err = httpdtest.GetGroupByName(group.Name, http.StatusOK)
 	assert.NoError(t, err)
 	assert.NotEqual(t, oldGroupDesc, group.Description)
@@ -9417,7 +10401,7 @@ func TestLoaddataMode(t *testing.T) {
 	assert.Equal(t, oldUploadBandwidth, user.UploadBandwidth)
 	configs, err = dataprovider.GetConfigs()
 	assert.NoError(t, err)
-	assert.Len(t, configs.SFTPD.PublicKeyAlgos, 1)
+	assert.Len(t, configs.SFTPD.KexAlgorithms, 0)
 	// the group is referenced
 	_, err = httpdtest.RemoveGroup(group, http.StatusBadRequest)
 	assert.NoError(t, err)
@@ -10038,14 +11022,14 @@ func TestAdminTwoFactorLogin(t *testing.T) {
 	rr = executeRequest(req)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webUsersPath, rr.Header().Get("Location"))
-	// the same cookie cannot be reused
 	req, err = http.NewRequest(http.MethodPost, webAdminTwoFactorPath, bytes.NewBuffer([]byte(form.Encode())))
 	assert.NoError(t, err)
 	setJWTCookieForReq(req, cookie)
 	req.RemoteAddr = defaultRemoteAddr
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rr = executeRequest(req)
-	assert.Equal(t, http.StatusNotFound, rr.Code)
+	assert.Equal(t, http.StatusOK, rr.Code)
+	assert.Contains(t, rr.Body.String(), util.I18nErrorInvalidCredentials)
 	// get a new cookie and login using a recovery code
 	loginCookie, csrfToken, err = getCSRFTokenMock(webLoginPath, defaultRemoteAddr)
 	assert.NoError(t, err)
@@ -10330,7 +11314,6 @@ func TestAdminTOTP(t *testing.T) {
 	setBearerForReq(req, altToken)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
-	// the same passcode cannot be reused
 	req, err = http.NewRequest(http.MethodPost, adminTOTPValidatePath, bytes.NewBuffer(asJSON))
 	assert.NoError(t, err)
 	setBearerForReq(req, altToken)
@@ -10650,6 +11633,136 @@ func TestMFAPermission(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestTwoFactorLoginDisabledAccount(t *testing.T) {
+	admin := getTestAdmin()
+	admin.Username = altAdminUsername
+	admin.Password = altAdminPassword
+	admin, _, err := httpdtest.AddAdmin(admin, http.StatusCreated)
+	assert.NoError(t, err)
+	user, _, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
+	assert.NoError(t, err)
+	// enable two factor authentication for both
+	configName, adminKey, _, err := mfa.GenerateTOTPSecret(mfa.GetAvailableTOTPConfigNames()[0], admin.Username)
+	assert.NoError(t, err)
+	altToken, err := getJWTAPITokenFromTestServer(altAdminUsername, altAdminPassword)
+	assert.NoError(t, err)
+	asJSON, err := json.Marshal(dataprovider.AdminTOTPConfig{
+		Enabled:    true,
+		ConfigName: configName,
+		Secret:     kms.NewPlainSecret(adminKey.Secret()),
+	})
+	assert.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPost, adminTOTPSavePath, bytes.NewBuffer(asJSON))
+	assert.NoError(t, err)
+	setBearerForReq(req, altToken)
+	rr := executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	req, err = http.NewRequest(http.MethodGet, admin2FARecoveryCodesPath, nil)
+	assert.NoError(t, err)
+	setBearerForReq(req, altToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	var adminRecCodes []recoveryCode
+	err = json.Unmarshal(rr.Body.Bytes(), &adminRecCodes)
+	assert.NoError(t, err)
+	assert.Len(t, adminRecCodes, 12)
+
+	configName, userKey, _, err := mfa.GenerateTOTPSecret(mfa.GetAvailableTOTPConfigNames()[0], user.Username)
+	assert.NoError(t, err)
+	userToken, err := getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.NoError(t, err)
+	asJSON, err = json.Marshal(dataprovider.UserTOTPConfig{
+		Enabled:    true,
+		ConfigName: configName,
+		Secret:     kms.NewPlainSecret(userKey.Secret()),
+		Protocols:  []string{common.ProtocolHTTP},
+	})
+	assert.NoError(t, err)
+	req, err = http.NewRequest(http.MethodPost, userTOTPSavePath, bytes.NewBuffer(asJSON))
+	assert.NoError(t, err)
+	setBearerForReq(req, userToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	req, err = http.NewRequest(http.MethodGet, user2FARecoveryCodesPath, nil)
+	assert.NoError(t, err)
+	setBearerForReq(req, userToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	var userRecCodes []recoveryCode
+	err = json.Unmarshal(rr.Body.Bytes(), &userRecCodes)
+	assert.NoError(t, err)
+	assert.Len(t, userRecCodes, 12)
+
+	getPartialCookie := func(loginPath, username, password, twoFactorPath string) string {
+		loginCookie, csrfToken, err := getCSRFTokenMock(loginPath, defaultRemoteAddr)
+		assert.NoError(t, err)
+		form := getLoginForm(username, password, csrfToken)
+		req, err := http.NewRequest(http.MethodPost, loginPath, bytes.NewBuffer([]byte(form.Encode())))
+		assert.NoError(t, err)
+		req.RemoteAddr = defaultRemoteAddr
+		setLoginCookie(req, loginCookie)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := executeRequest(req)
+		assert.Equal(t, http.StatusFound, rr.Code)
+		assert.Equal(t, twoFactorPath, rr.Header().Get("Location"))
+		cookie, err := getCookieFromResponse(rr)
+		assert.NoError(t, err)
+		return cookie
+	}
+	postSecondFactor := func(urlPath, cookie, field, value string) *httptest.ResponseRecorder {
+		csrfToken, err := getCSRFTokenFromInternalPageMock(urlPath, cookie)
+		assert.NoError(t, err)
+		form := make(url.Values)
+		form.Set(csrfFormToken, csrfToken)
+		form.Set(field, value)
+		req, err := http.NewRequest(http.MethodPost, urlPath, bytes.NewBuffer([]byte(form.Encode())))
+		assert.NoError(t, err)
+		setJWTCookieForReq(req, cookie)
+		req.RemoteAddr = defaultRemoteAddr
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return executeRequest(req)
+	}
+	// the password step succeeds, then the accounts are disabled before the second factor
+	adminPasscodeCookie := getPartialCookie(webLoginPath, altAdminUsername, altAdminPassword, webAdminTwoFactorPath)
+	adminRecoveryCookie := getPartialCookie(webLoginPath, altAdminUsername, altAdminPassword, webAdminTwoFactorPath)
+	userPasscodeCookie := getPartialCookie(webClientLoginPath, defaultUsername, defaultPassword, webClientTwoFactorPath)
+	userRecoveryCookie := getPartialCookie(webClientLoginPath, defaultUsername, defaultPassword, webClientTwoFactorPath)
+
+	admin, _, err = httpdtest.GetAdminByUsername(altAdminUsername, http.StatusOK)
+	assert.NoError(t, err)
+	admin.Status = 0
+	_, _, err = httpdtest.UpdateAdmin(admin, http.StatusOK)
+	assert.NoError(t, err)
+	user.Status = 0
+	_, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
+	assert.NoError(t, err)
+
+	passcode, err := generateTOTPPasscode(adminKey.Secret())
+	assert.NoError(t, err)
+	rr = postSecondFactor(webAdminTwoFactorPath, adminPasscodeCookie, "passcode", passcode)
+	assert.Equal(t, http.StatusOK, rr.Code)
+	assert.Contains(t, rr.Body.String(), util.I18nErrorInvalidCredentials)
+	rr = postSecondFactor(webAdminTwoFactorRecoveryPath, adminRecoveryCookie, "recovery_code", adminRecCodes[0].Code)
+	assert.Equal(t, http.StatusOK, rr.Code)
+	assert.Contains(t, rr.Body.String(), util.I18nErrorInvalidCredentials)
+
+	passcode, err = generateTOTPPasscode(userKey.Secret())
+	assert.NoError(t, err)
+	rr = postSecondFactor(webClientTwoFactorPath, userPasscodeCookie, "passcode", passcode)
+	assert.Equal(t, http.StatusOK, rr.Code)
+	assert.Contains(t, rr.Body.String(), util.I18nError403Message)
+	rr = postSecondFactor(webClientTwoFactorRecoveryPath, userRecoveryCookie, "recovery_code", userRecCodes[0].Code)
+	assert.Equal(t, http.StatusOK, rr.Code)
+	assert.Contains(t, rr.Body.String(), util.I18nError403Message)
+
+	_, err = httpdtest.RemoveAdmin(admin, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
 func TestWebUserTwoFactorLogin(t *testing.T) {
 	u := getTestUser()
 	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
@@ -10830,14 +11943,14 @@ func TestWebUserTwoFactorLogin(t *testing.T) {
 	rr = executeRequest(req)
 	assert.Equal(t, http.StatusFound, rr.Code)
 	assert.Equal(t, webClientFilesPath, rr.Header().Get("Location"))
-	// the same cookie cannot be reused
 	req, err = http.NewRequest(http.MethodPost, webClientTwoFactorPath, bytes.NewBuffer([]byte(form.Encode())))
 	assert.NoError(t, err)
 	setJWTCookieForReq(req, cookie)
 	req.RemoteAddr = defaultRemoteAddr
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rr = executeRequest(req)
-	assert.Equal(t, http.StatusNotFound, rr.Code)
+	assert.Equal(t, http.StatusOK, rr.Code)
+	assert.Contains(t, rr.Body.String(), util.I18nErrorInvalidCredentials)
 	// get a new cookie and login using a recovery code
 	loginCookie, csrfToken, err = getCSRFTokenMock(webClientLoginPath, defaultRemoteAddr)
 	assert.NoError(t, err)
@@ -11036,6 +12149,96 @@ func TestWebUserTwoFactorLogin(t *testing.T) {
 	setJWTCookieForReq(req, authenticatedCookie)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusInternalServerError, rr)
+}
+
+func TestWebUserTwoFactorLoginGroupMFADisabled(t *testing.T) {
+	g := getTestGroup()
+	g.UserSettings.Filters.WebClient = []string{sdk.WebClientMFADisabled}
+	group, _, err := httpdtest.AddGroup(g, http.StatusCreated)
+	assert.NoError(t, err)
+	user, _, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
+	assert.NoError(t, err)
+	// enable two factor authentication
+	configName, key, _, err := mfa.GenerateTOTPSecret(mfa.GetAvailableTOTPConfigNames()[0], user.Username)
+	assert.NoError(t, err)
+	token, err := getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.NoError(t, err)
+	userTOTPConfig := dataprovider.UserTOTPConfig{
+		Enabled:    true,
+		ConfigName: configName,
+		Secret:     kms.NewPlainSecret(key.Secret()),
+		Protocols:  []string{common.ProtocolHTTP},
+	}
+	asJSON, err := json.Marshal(userTOTPConfig)
+	assert.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPost, userTOTPSavePath, bytes.NewBuffer(asJSON))
+	assert.NoError(t, err)
+	setBearerForReq(req, token)
+	rr := executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	// the user inherits the mfa-disabled restriction from the group
+	user.Groups = []sdk.GroupMapping{
+		{
+			Name: group.Name,
+			Type: sdk.GroupTypePrimary,
+		},
+	}
+	user, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
+	assert.NoError(t, err)
+	assert.True(t, user.Filters.TOTPConfig.Enabled)
+	// the password alone must not be enough to login
+	loginCookie, csrfToken, err := getCSRFTokenMock(webClientLoginPath, defaultRemoteAddr)
+	assert.NoError(t, err)
+	form := getLoginForm(defaultUsername, defaultPassword, csrfToken)
+	req, err = http.NewRequest(http.MethodPost, webClientLoginPath, bytes.NewBuffer([]byte(form.Encode())))
+	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
+	setLoginCookie(req, loginCookie)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr = executeRequest(req)
+	assert.Equal(t, http.StatusFound, rr.Code)
+	assert.Equal(t, webClientTwoFactorPath, rr.Header().Get("Location"))
+	cookie, err := getCookieFromResponse(rr)
+	assert.NoError(t, err)
+
+	req, err = http.NewRequest(http.MethodGet, webClientFilesPath, nil)
+	assert.NoError(t, err)
+	setJWTCookieForReq(req, cookie)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusFound, rr)
+	assert.Equal(t, webClientTwoFactorPath, rr.Header().Get("Location"))
+	// the second factor can still be verified
+	passcode, err := generateTOTPPasscode(key.Secret())
+	assert.NoError(t, err)
+	csrfToken, err = getCSRFTokenFromInternalPageMock(webClientTwoFactorPath, cookie)
+	assert.NoError(t, err)
+	form = make(url.Values)
+	form.Set(csrfFormToken, csrfToken)
+	form.Set("passcode", passcode)
+	req, err = http.NewRequest(http.MethodPost, webClientTwoFactorPath, bytes.NewBuffer([]byte(form.Encode())))
+	assert.NoError(t, err)
+	setJWTCookieForReq(req, cookie)
+	req.RemoteAddr = defaultRemoteAddr
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr = executeRequest(req)
+	assert.Equal(t, http.StatusFound, rr.Code)
+	assert.Equal(t, webClientFilesPath, rr.Header().Get("Location"))
+	authenticatedCookie, err := getCookieFromResponse(rr)
+	assert.NoError(t, err)
+	// the MFA management page is forbidden for this user
+	req, err = http.NewRequest(http.MethodGet, webClientMFAPath, nil)
+	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
+	setJWTCookieForReq(req, authenticatedCookie)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusForbidden, rr)
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveGroup(group, http.StatusOK)
+	assert.NoError(t, err)
 }
 
 func TestWebUserTwoFactoryLoginRedirect(t *testing.T) {
@@ -11731,7 +12934,6 @@ func TestWebUserTOTP(t *testing.T) {
 	setBearerForReq(req, token)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
-	// the same passcode cannot be reused
 	req, err = http.NewRequest(http.MethodPost, userTOTPValidatePath, bytes.NewBuffer(asJSON))
 	assert.NoError(t, err)
 	setBearerForReq(req, token)
@@ -11915,7 +13117,7 @@ func TestWebAPIChangeUserProfileMock(t *testing.T) {
 	err = json.Unmarshal(rr.Body.Bytes(), &profileReq)
 	assert.NoError(t, err)
 	assert.Equal(t, email, profileReq["email"].(string))
-	assert.Len(t, profileReq["additional_emails"].([]interface{}), 1)
+	assert.Len(t, profileReq["additional_emails"].([]any), 1)
 	assert.Equal(t, description, profileReq["description"].(string))
 	assert.True(t, profileReq["allow_api_key_auth"].(bool))
 	val, ok := profileReq["public_keys"].([]any)
@@ -11986,7 +13188,7 @@ func TestWebAPIChangeUserProfileMock(t *testing.T) {
 	profileReq = make(map[string]any)
 	profileReq["allow_api_key_auth"] = false
 	profileReq["email"] = email
-	profileReq["description"] = description + "_mod" //nolint:goconst
+	profileReq["description"] = description + "_mod"
 	profileReq["public_keys"] = []string{testPubKey}
 	profileReq["tls_certs"] = []string{}
 	asJSON, err = json.Marshal(profileReq)
@@ -12130,7 +13332,14 @@ func TestPermGroupOverride(t *testing.T) {
 	req.RequestURI = webClientFilesPath
 	setJWTCookieForReq(req, webToken)
 	rr = executeRequest(req)
-	checkResponseCode(t, http.StatusForbidden, rr)
+	checkResponseCode(t, http.StatusFound, rr)
+	assert.Equal(t, webClientMFAPath, rr.Header().Get("Location"))
+	req, err = http.NewRequest(http.MethodGet, webClientMFAPath, nil)
+	assert.NoError(t, err)
+	req.RequestURI = webClientMFAPath
+	setJWTCookieForReq(req, webToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
 	assert.Contains(t, rr.Body.String(), util.I18nError2FARequired)
 
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
@@ -12690,7 +13899,7 @@ func TestUpdateUserQuotaUsageMock(t *testing.T) {
 	// now update only quota size
 	u.UsedQuotaFiles = 0
 	userAsJSON = getUserAsJSON(t, u)
-	req, _ = http.NewRequest(http.MethodPut, path.Join(quotasBasePath, "users", u.Username, "usage")+"?mode=add", bytes.NewBuffer(userAsJSON)) //nolint:goconst
+	req, _ = http.NewRequest(http.MethodPut, path.Join(quotasBasePath, "users", u.Username, "usage")+"?mode=add", bytes.NewBuffer(userAsJSON))
 	setBearerForReq(req, token)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
@@ -13487,7 +14696,7 @@ func TestWebAPILoginMock(t *testing.T) {
 	checkResponseCode(t, http.StatusUnauthorized, rr)
 	assert.Contains(t, rr.Body.String(), "Your token audience is not valid")
 
-	req, err = http.NewRequest(http.MethodGet, userDirsPath+"/?path=%2F", nil) //nolint:goconst
+	req, err = http.NewRequest(http.MethodGet, userDirsPath+"/?path=%2F", nil)
 	assert.NoError(t, err)
 	setBearerForReq(req, apiToken)
 	rr = executeRequest(req)
@@ -13764,7 +14973,7 @@ func TestDefender(t *testing.T) {
 	rr := executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
 
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		_, err = getJWTWebClientTokenFromTestServerWithAddr(defaultUsername, "wrong pwd", remoteAddr)
 		assert.Error(t, err)
 	}
@@ -13815,6 +15024,75 @@ func TestDefender(t *testing.T) {
 	assert.NoError(t, err)
 
 	err = common.Initialize(oldConfig, 0)
+	assert.NoError(t, err)
+}
+
+func TestPreLoginHookAPIKeyAuth(t *testing.T) {
+	if runtime.GOOS == osWindows {
+		t.Skip("this test is not available on Windows")
+	}
+	preLoginPath := filepath.Join(homeBasePath, "prelogin.sh")
+	err := os.WriteFile(preLoginPath, getExitCodeScriptContent(0), os.ModePerm)
+	assert.NoError(t, err)
+	providerConf := dataprovider.GetProviderConfig()
+	err = dataprovider.Close()
+	assert.NoError(t, err)
+	newProviderConf := providerConf
+	newProviderConf.PreLoginHook = preLoginPath
+	err = dataprovider.Initialize(newProviderConf, configDir, true)
+	assert.NoError(t, err)
+
+	u := getTestUser()
+	u.Filters.AllowAPIKeyAuth = true
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	apiKey, _, err := httpdtest.AddAPIKey(dataprovider.APIKey{
+		Name:  "name",
+		Scope: dataprovider.APIKeyScopeUser,
+		User:  user.Username,
+	}, http.StatusCreated)
+	assert.NoError(t, err)
+
+	// the hook denies the login and the user has never logged in
+	err = os.WriteFile(preLoginPath, getExitCodeScriptContent(1), os.ModePerm)
+	assert.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, userDirsPath, nil)
+	assert.NoError(t, err)
+	setAPIKeyForReq(req, apiKey.Key, "")
+	rr := executeRequest(req)
+	checkResponseCode(t, http.StatusUnauthorized, rr)
+
+	err = os.WriteFile(preLoginPath, getExitCodeScriptContent(0), os.ModePerm)
+	assert.NoError(t, err)
+	req, err = http.NewRequest(http.MethodGet, userDirsPath, nil)
+	assert.NoError(t, err)
+	setAPIKeyForReq(req, apiKey.Key, "")
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+	assert.NoError(t, err)
+	assert.Greater(t, user.LastLogin, int64(0))
+	// the last login is recent, the hook is not executed for API keys
+	err = os.WriteFile(preLoginPath, getExitCodeScriptContent(1), os.ModePerm)
+	assert.NoError(t, err)
+	_, err = getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.Error(t, err)
+	req, err = http.NewRequest(http.MethodGet, userDirsPath, nil)
+	assert.NoError(t, err)
+	setAPIKeyForReq(req, apiKey.Key, "")
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+
+	err = dataprovider.Close()
+	assert.NoError(t, err)
+	err = dataprovider.Initialize(providerConf, configDir, true)
+	assert.NoError(t, err)
+	err = os.Remove(preLoginPath)
 	assert.NoError(t, err)
 }
 
@@ -13929,7 +15207,7 @@ func TestMaxSessions(t *testing.T) {
 	checkResponseCode(t, http.StatusTooManyRequests, rr)
 	assert.Contains(t, rr.Body.String(), util.I18nError429Message)
 
-	req, err = http.NewRequest(http.MethodGet, webClientEditFilePath+"?path=file", nil) //nolint:goconst
+	req, err = http.NewRequest(http.MethodGet, webClientEditFilePath+"?path=file", nil)
 	assert.NoError(t, err)
 	setJWTCookieForReq(req, webToken)
 	rr = executeRequest(req)
@@ -13958,7 +15236,7 @@ func TestMaxSessions(t *testing.T) {
 	form = make(url.Values)
 	form.Set(csrfFormToken, csrfToken)
 	form.Set("username", user.Username)
-	lastResetCode = ""
+	lastResetCode.reset()
 	req, err = http.NewRequest(http.MethodPost, webClientForgotPwdPath, bytes.NewBuffer([]byte(form.Encode())))
 	assert.NoError(t, err)
 	req.RemoteAddr = defaultRemoteAddr
@@ -13966,7 +15244,7 @@ func TestMaxSessions(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rr = executeRequest(req)
 	assert.Equal(t, http.StatusFound, rr.Code)
-	assert.GreaterOrEqual(t, len(lastResetCode), 20)
+	assert.GreaterOrEqual(t, len(lastResetCode.wait()), 20)
 
 	loginCookie, csrfToken, err = getCSRFTokenMock(webLoginPath, defaultRemoteAddr)
 	assert.NoError(t, err)
@@ -13974,7 +15252,7 @@ func TestMaxSessions(t *testing.T) {
 	form.Set(csrfFormToken, csrfToken)
 	form.Set("password", defaultPassword)
 	form.Set("confirm_password", defaultPassword)
-	form.Set("code", lastResetCode)
+	form.Set("code", lastResetCode.get())
 	req, err = http.NewRequest(http.MethodPost, webClientResetPwdPath, bytes.NewBuffer([]byte(form.Encode())))
 	assert.NoError(t, err)
 	req.RemoteAddr = defaultRemoteAddr
@@ -14009,7 +15287,7 @@ func TestMaxTransfers(t *testing.T) {
 
 	webToken, err := getJWTWebClientTokenFromTestServer(defaultUsername, defaultPassword)
 	assert.NoError(t, err)
-	webAPIToken, err := getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+	webAPIToken, err := getJWTAPIUserTokenFromTestServerWithAddr(defaultUsername, defaultPassword, defaultRemoteAddr)
 	assert.NoError(t, err)
 
 	share := dataprovider.Share{
@@ -14022,6 +15300,7 @@ func TestMaxTransfers(t *testing.T) {
 	assert.NoError(t, err)
 	req, err := http.NewRequest(http.MethodPost, userSharesPath, bytes.NewBuffer(asJSON))
 	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
 	setBearerForReq(req, webAPIToken)
 	rr := executeRequest(req)
 	checkResponseCode(t, http.StatusCreated, rr)
@@ -14031,6 +15310,7 @@ func TestMaxTransfers(t *testing.T) {
 	fileName := "testfile.txt"
 	req, err = http.NewRequest(http.MethodPost, userUploadFilePath+"?path="+fileName, bytes.NewBuffer([]byte(" ")))
 	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
 	setBearerForReq(req, webAPIToken)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusCreated, rr)
@@ -14062,6 +15342,7 @@ func TestMaxTransfers(t *testing.T) {
 	assert.NoError(t, err)
 	req, err = http.NewRequest(http.MethodPost, userFilesPath, reader)
 	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
 	req.Header.Add("Content-Type", writer.FormDataContentType())
 	setBearerForReq(req, webAPIToken)
 	rr = executeRequest(req)
@@ -14069,6 +15350,7 @@ func TestMaxTransfers(t *testing.T) {
 
 	req, err = http.NewRequest(http.MethodGet, webClientFilesPath+"?path="+fileName, nil)
 	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
 	setJWTCookieForReq(req, webToken)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
@@ -14076,6 +15358,7 @@ func TestMaxTransfers(t *testing.T) {
 
 	req, err = http.NewRequest(http.MethodPost, userUploadFilePath+"?path="+fileName, bytes.NewBuffer([]byte(" ")))
 	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
 	setBearerForReq(req, webAPIToken)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusForbidden, rr)
@@ -14095,6 +15378,7 @@ func TestMaxTransfers(t *testing.T) {
 	reader = bytes.NewReader(body.Bytes())
 	req, err = http.NewRequest(http.MethodPost, sharesPath+"/"+objectID, reader)
 	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
 	req.Header.Add("Content-Type", writer.FormDataContentType())
 	req.SetBasicAuth(defaultUsername, defaultPassword)
 	rr = executeRequest(req)
@@ -14156,10 +15440,15 @@ func TestWebConfigsMock(t *testing.T) {
 	checkResponseCode(t, http.StatusBadRequest, rr)
 	// save SFTP configs
 	form.Set("sftp_host_key_algos", ssh.KeyAlgoRSA)
+<<<<<<< HEAD
 	//lint:ignore SA1019 the test covers the DSA algorithm
 	form.Add("sftp_host_key_algos", ssh.InsecureCertAlgoDSAv01)
 	//lint:ignore SA1019 the test covers the DSA algorithm
 	form.Set("sftp_pub_key_algos", ssh.InsecureKeyAlgoDSA)
+=======
+	form.Add("sftp_host_key_algos", "ssh-dss-cert-v01@openssh.com")
+	form.Set("sftp_pub_key_algos", ssh.KeyAlgoRSA)
+>>>>>>> refs/upstream-tags/v2.8.0
 	form.Set("form_action", "sftp_submit")
 	b, contentType, err = getMultipartFormData(form, "", "")
 	assert.NoError(t, err)
@@ -14172,8 +15461,12 @@ func TestWebConfigsMock(t *testing.T) {
 	assert.Contains(t, rr.Body.String(), util.I18nError500Message) // invalid algo
 	form.Set("sftp_host_key_algos", ssh.KeyAlgoRSA)
 	form.Add("sftp_host_key_algos", ssh.CertAlgoRSAv01)
+<<<<<<< HEAD
 	//lint:ignore SA1019 the test covers the DSA algorithm
 	form.Set("sftp_pub_key_algos", ssh.InsecureKeyAlgoDSA)
+=======
+	form.Set("sftp_pub_key_algos", ssh.KeyAlgoRSA)
+>>>>>>> refs/upstream-tags/v2.8.0
 	form.Set("sftp_kex_algos", "diffie-hellman-group18-sha512")
 	form.Add("sftp_kex_algos", ssh.KeyExchangeDH16SHA512)
 	b, contentType, err = getMultipartFormData(form, "", "")
@@ -14191,8 +15484,12 @@ func TestWebConfigsMock(t *testing.T) {
 	assert.Len(t, configs.SFTPD.HostKeyAlgos, 1)
 	assert.Contains(t, configs.SFTPD.HostKeyAlgos, ssh.KeyAlgoRSA)
 	assert.Len(t, configs.SFTPD.PublicKeyAlgos, 1)
+<<<<<<< HEAD
 	//lint:ignore SA1019 the test covers the DSA algorithm
 	assert.Contains(t, configs.SFTPD.PublicKeyAlgos, ssh.InsecureKeyAlgoDSA)
+=======
+	assert.Contains(t, configs.SFTPD.PublicKeyAlgos, ssh.KeyAlgoRSA)
+>>>>>>> refs/upstream-tags/v2.8.0
 	assert.Len(t, configs.SFTPD.KexAlgorithms, 1)
 	assert.Contains(t, configs.SFTPD.KexAlgorithms, ssh.KeyExchangeDH16SHA512)
 	// invalid form action
@@ -14245,8 +15542,12 @@ func TestWebConfigsMock(t *testing.T) {
 	assert.Len(t, configs.SFTPD.HostKeyAlgos, 1)
 	assert.Contains(t, configs.SFTPD.HostKeyAlgos, ssh.KeyAlgoRSA)
 	assert.Len(t, configs.SFTPD.PublicKeyAlgos, 1)
+<<<<<<< HEAD
 	//lint:ignore SA1019 the test covers the DSA algorithm
 	assert.Contains(t, configs.SFTPD.PublicKeyAlgos, ssh.InsecureKeyAlgoDSA)
+=======
+	assert.Contains(t, configs.SFTPD.PublicKeyAlgos, ssh.KeyAlgoRSA)
+>>>>>>> refs/upstream-tags/v2.8.0
 	assert.Equal(t, "mail.example.net", configs.SMTP.Host)
 	assert.Equal(t, 587, configs.SMTP.Port)
 	assert.Equal(t, "Example <info@example.net>", configs.SMTP.From)
@@ -14325,8 +15626,12 @@ func TestWebConfigsMock(t *testing.T) {
 	assert.Len(t, configs.SFTPD.HostKeyAlgos, 1)
 	assert.Contains(t, configs.SFTPD.HostKeyAlgos, ssh.KeyAlgoRSA)
 	assert.Len(t, configs.SFTPD.PublicKeyAlgos, 1)
+<<<<<<< HEAD
 	//lint:ignore SA1019 the test covers the DSA algorithm
 	assert.Contains(t, configs.SFTPD.PublicKeyAlgos, ssh.InsecureKeyAlgoDSA)
+=======
+	assert.Contains(t, configs.SFTPD.PublicKeyAlgos, ssh.KeyAlgoRSA)
+>>>>>>> refs/upstream-tags/v2.8.0
 	assert.Equal(t, 80, configs.ACME.HTTP01Challenge.Port)
 	assert.Equal(t, 7, configs.ACME.Protocols)
 	assert.Empty(t, configs.ACME.Domain)
@@ -14617,7 +15922,7 @@ func TestSFTPLoopError(t *testing.T) {
 	form := make(url.Values)
 	form.Set(csrfFormToken, csrfToken)
 	form.Set("username", user1.Username)
-	lastResetCode = ""
+	lastResetCode.reset()
 	req, err := http.NewRequest(http.MethodPost, webClientForgotPwdPath, bytes.NewBuffer([]byte(form.Encode())))
 	assert.NoError(t, err)
 	req.RemoteAddr = defaultRemoteAddr
@@ -14625,7 +15930,7 @@ func TestSFTPLoopError(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rr := executeRequest(req)
 	assert.Equal(t, http.StatusFound, rr.Code)
-	assert.GreaterOrEqual(t, len(lastResetCode), 20)
+	assert.GreaterOrEqual(t, len(lastResetCode.wait()), 20)
 
 	loginCookie, csrfToken, err = getCSRFTokenMock(webLoginPath, defaultRemoteAddr)
 	assert.NoError(t, err)
@@ -14633,7 +15938,7 @@ func TestSFTPLoopError(t *testing.T) {
 	form.Set(csrfFormToken, csrfToken)
 	form.Set("password", defaultPassword)
 	form.Set("confirm_password", defaultPassword)
-	form.Set("code", lastResetCode)
+	form.Set("code", lastResetCode.get())
 	req, err = http.NewRequest(http.MethodPost, webClientResetPwdPath, bytes.NewBuffer([]byte(form.Encode())))
 	assert.NoError(t, err)
 	req.RemoteAddr = defaultRemoteAddr
@@ -14821,7 +16126,7 @@ func TestPreDownloadHook(t *testing.T) {
 	assert.NoError(t, err)
 	webAPIToken, err := getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
 	assert.NoError(t, err)
-	req, err := http.NewRequest(http.MethodGet, webClientFilesPath+"?path="+testFileName, nil) //nolint:goconst
+	req, err := http.NewRequest(http.MethodGet, webClientFilesPath+"?path="+testFileName, nil)
 	assert.NoError(t, err)
 	setJWTCookieForReq(req, webToken)
 	rr := executeRequest(req)
@@ -15210,7 +16515,7 @@ func TestShareUsage(t *testing.T) {
 		Paths:     []string{"/"},
 		Password:  defaultPassword,
 		MaxTokens: 2,
-		ExpiresAt: util.GetTimeAsMsSinceEpoch(time.Now().Add(1 * time.Second)),
+		ExpiresAt: util.GetTimeAsMsSinceEpoch(time.Now().Add(3 * time.Second)),
 	}
 	asJSON, err := json.Marshal(share)
 	assert.NoError(t, err)
@@ -15240,7 +16545,7 @@ func TestShareUsage(t *testing.T) {
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
 
-	time.Sleep(2 * time.Second)
+	time.Sleep(time.Until(util.GetTimeFromMsecSinceEpoch(share.ExpiresAt)) + 100*time.Millisecond)
 
 	req, err = http.NewRequest(http.MethodGet, webClientPubSharesPath+"/"+objectID, nil)
 	assert.NoError(t, err)
@@ -15450,7 +16755,8 @@ func TestShareUsage(t *testing.T) {
 
 		share, err = dataprovider.ShareExists(objectID, user.Username)
 		assert.NoError(t, err)
-		assert.Equal(t, 6, share.UsedTokens)
+		// the failed multipart upload and the failed download use a token too
+		assert.Equal(t, 7, share.UsedTokens)
 
 		_, err = httpdtest.RemoveUser(user, http.StatusOK)
 		assert.NoError(t, err)
@@ -15630,7 +16936,11 @@ func TestShareMaxTokensConcurrent(t *testing.T) {
 	results := make(chan int, numRequests)
 	var wg sync.WaitGroup
 	wg.Add(numRequests)
+<<<<<<< HEAD
 	for i := 0; i < numRequests; i++ {
+=======
+	for range numRequests {
+>>>>>>> refs/upstream-tags/v2.8.0
 		go func() {
 			defer wg.Done()
 			r, errReq := http.NewRequest(http.MethodGet, sharesPath+"/"+objectID+"?compress=false", nil)
@@ -15709,6 +17019,13 @@ func TestShareUploadFilesPartialFailureRefund(t *testing.T) {
 	assert.NoError(t, err)
 	_, err = part2.Write([]byte("this write targets a directory and must fail"))
 	assert.NoError(t, err)
+<<<<<<< HEAD
+=======
+	part3, err := writer.CreateFormFile("filenames", "after.txt")
+	assert.NoError(t, err)
+	_, err = part3.Write([]byte("never attempted"))
+	assert.NoError(t, err)
+>>>>>>> refs/upstream-tags/v2.8.0
 	err = writer.Close()
 	assert.NoError(t, err)
 
@@ -15719,11 +17036,144 @@ func TestShareUploadFilesPartialFailureRefund(t *testing.T) {
 	rr = executeRequest(req)
 	assert.NotEqual(t, http.StatusCreated, rr.Code, "partial upload must not report success")
 
+<<<<<<< HEAD
 	// reserved 2, exactly 1 file uploaded -> the deferred refund must give back
 	// exactly one token, leaving net usage at 1 (not 2, not 0).
 	shareGet, err := dataprovider.ShareExists(objectID, user.Username)
 	assert.NoError(t, err)
 	assert.Equal(t, 1, shareGet.UsedTokens, "failed file must be refunded, succeeded file must be charged")
+=======
+	// reserved 3: the uploaded file and the failed one are charged, the file
+	// after the failure was not attempted and is refunded
+	shareGet, err := dataprovider.ShareExists(objectID, user.Username)
+	assert.NoError(t, err)
+	assert.Equal(t, 2, shareGet.UsedTokens)
+	assert.NoFileExists(t, filepath.Join(user.GetHomeDir(), "after.txt"))
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
+func TestShareRecheckAfterReadingBody(t *testing.T) {
+	user, _, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
+	assert.NoError(t, err)
+	token, err := getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.NoError(t, err)
+
+	body := new(bytes.Buffer)
+	writer := multipart.NewWriter(body)
+	part, err := writer.CreateFormFile("filenames", "late.txt")
+	assert.NoError(t, err)
+	_, err = part.Write([]byte("late content"))
+	assert.NoError(t, err)
+	err = writer.Close()
+	assert.NoError(t, err)
+	filesToCheck, err := json.Marshal(map[string]any{"files": []string{"late.txt"}})
+	assert.NoError(t, err)
+
+	addShare := func(expiresAt int64) string {
+		share := dataprovider.Share{
+			Name:      "test share",
+			Scope:     dataprovider.ShareScopeReadWrite,
+			Paths:     []string{"/"},
+			ExpiresAt: expiresAt,
+		}
+		asJSON, err := json.Marshal(share)
+		assert.NoError(t, err)
+		req, err := http.NewRequest(http.MethodPost, userSharesPath, bytes.NewBuffer(asJSON))
+		assert.NoError(t, err)
+		setBearerForReq(req, token)
+		rr := executeRequest(req)
+		checkResponseCode(t, http.StatusCreated, rr)
+		return rr.Header().Get("X-Object-ID")
+	}
+	updateShareScope := func(shareID string, scope dataprovider.ShareScope) func() {
+		return func() {
+			share := dataprovider.Share{
+				Name:  "test share",
+				Scope: scope,
+				Paths: []string{"/"},
+			}
+			asJSON, err := json.Marshal(share)
+			assert.NoError(t, err)
+			req, err := http.NewRequest(http.MethodPut, path.Join(userSharesPath, shareID), bytes.NewBuffer(asJSON))
+			assert.NoError(t, err)
+			setBearerForReq(req, token)
+			rr := executeRequest(req)
+			checkResponseCode(t, http.StatusOK, rr)
+		}
+	}
+
+	sendBodyAfter := func(target, contentType string, content []byte, change func()) *httptest.ResponseRecorder {
+		pr, pw := io.Pipe()
+		req, err := http.NewRequest(http.MethodPost, target, pr)
+		assert.NoError(t, err)
+		req.Header.Set("Content-Type", contentType)
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			done <- executeRequest(req)
+		}()
+		if !strings.HasSuffix(target, "/exist?path=%2F") {
+			assert.Eventually(t, func() bool {
+				return len(common.Connections.GetStats("")) == 1
+			}, 2*time.Second, 10*time.Millisecond)
+		}
+		change()
+		// the handler may reply without reading the body
+		go func() {
+			_, _ = pw.Write(content)
+			_ = pw.Close()
+		}()
+		rr := <-done
+		_ = pr.Close()
+		return rr
+	}
+	uploadPath := func(shareID string) string {
+		return path.Join(sharesPath, shareID)
+	}
+	existPath := func(shareID string) string {
+		return path.Join(webClientPubSharesPath, shareID, "browse", "exist") + "?path=%2F"
+	}
+
+	shareID := addShare(0)
+	rr := sendBodyAfter(uploadPath(shareID), writer.FormDataContentType(), body.Bytes(), func() {})
+	checkResponseCode(t, http.StatusCreated, rr)
+	assert.FileExists(t, filepath.Join(user.GetHomeDir(), "late.txt"))
+	rr = sendBodyAfter(existPath(shareID), "application/json", filesToCheck, func() {})
+	checkResponseCode(t, http.StatusOK, rr)
+	assert.Contains(t, rr.Body.String(), "late.txt")
+
+	rr = sendBodyAfter(existPath(shareID), "application/json", filesToCheck,
+		updateShareScope(shareID, dataprovider.ShareScopeWrite))
+	checkResponseCode(t, http.StatusForbidden, rr)
+	assert.NotContains(t, rr.Body.String(), "late.txt")
+	err = os.Remove(filepath.Join(user.GetHomeDir(), "late.txt"))
+	assert.NoError(t, err)
+
+	rr = sendBodyAfter(uploadPath(shareID), writer.FormDataContentType(), body.Bytes(),
+		updateShareScope(shareID, dataprovider.ShareScopeRead))
+	checkResponseCode(t, http.StatusForbidden, rr)
+	assert.NoFileExists(t, filepath.Join(user.GetHomeDir(), "late.txt"))
+
+	expiresAt := time.Now().Add(time.Second)
+	shareID = addShare(util.GetTimeAsMsSinceEpoch(expiresAt))
+	rr = sendBodyAfter(uploadPath(shareID), writer.FormDataContentType(), body.Bytes(), func() {
+		time.Sleep(time.Until(expiresAt) + 100*time.Millisecond)
+	})
+	checkResponseCode(t, http.StatusNotFound, rr)
+	assert.NoFileExists(t, filepath.Join(user.GetHomeDir(), "late.txt"))
+
+	shareID = addShare(0)
+	rr = sendBodyAfter(uploadPath(shareID), writer.FormDataContentType(), body.Bytes(), func() {
+		user.Status = 0
+		_, _, err := httpdtest.UpdateUser(user, http.StatusOK, "")
+		assert.NoError(t, err)
+	})
+	checkResponseCode(t, http.StatusNotFound, rr)
+	assert.NoFileExists(t, filepath.Join(user.GetHomeDir(), "late.txt"))
+>>>>>>> refs/upstream-tags/v2.8.0
 
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
@@ -15779,6 +17229,18 @@ func TestShareMaxExpiration(t *testing.T) {
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusBadRequest, rr)
 	assert.Contains(t, rr.Body.String(), "share must expire before")
+	// negative values and values overflowing the conversion to a time
+	for _, expiresAt := range []int64{-1, math.MinInt64, 18446744073711, math.MaxInt64} {
+		s.ExpiresAt = expiresAt
+		asJSON, err = json.Marshal(s)
+		assert.NoError(t, err)
+		req, err = http.NewRequest(http.MethodPost, userSharesPath, bytes.NewBuffer(asJSON))
+		assert.NoError(t, err)
+		setBearerForReq(req, token)
+		rr = executeRequest(req)
+		checkResponseCode(t, http.StatusBadRequest, rr)
+		assert.Contains(t, rr.Body.String(), "share must expire before", expiresAt)
+	}
 
 	s.ExpiresAt = util.GetTimeAsMsSinceEpoch(time.Now().Add(2 * time.Hour))
 	asJSON, err = json.Marshal(s)
@@ -16059,7 +17521,7 @@ func TestShareMaxSessions(t *testing.T) {
 	objectID := rr.Header().Get("X-Object-ID")
 	assert.NotEmpty(t, objectID)
 
-	req, err = http.NewRequest(http.MethodGet, sharesPath+"/"+objectID+"/dirs", nil) //nolint:goconst
+	req, err = http.NewRequest(http.MethodGet, sharesPath+"/"+objectID+"/dirs", nil)
 	assert.NoError(t, err)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
@@ -16095,7 +17557,8 @@ func TestShareMaxSessions(t *testing.T) {
 	checkResponseCode(t, http.StatusOK, rr)
 	assert.Contains(t, rr.Body.String(), util.I18nError429Message)
 
-	req, err = http.NewRequest(http.MethodPost, webClientPubSharesPath+"/"+objectID+"/browse/exist", nil)
+	req, err = http.NewRequest(http.MethodPost, webClientPubSharesPath+"/"+objectID+"/browse/exist",
+		bytes.NewBuffer([]byte(`{"files":["a.txt"]}`)))
 	assert.NoError(t, err)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusForbidden, rr)
@@ -16181,7 +17644,8 @@ func TestShareMaxSessions(t *testing.T) {
 	objectID = rr.Header().Get("X-Object-ID")
 	assert.NotEmpty(t, objectID)
 
-	req, err = http.NewRequest(http.MethodPost, webClientPubSharesPath+"/"+objectID+"/browse/exist", nil)
+	req, err = http.NewRequest(http.MethodPost, webClientPubSharesPath+"/"+objectID+"/browse/exist",
+		bytes.NewBuffer([]byte(`{"files":["a.txt"]}`)))
 	assert.NoError(t, err)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusTooManyRequests, rr)
@@ -16194,6 +17658,50 @@ func TestShareMaxSessions(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, common.Connections.GetStats(""), 0)
 	assert.Equal(t, int32(0), common.Connections.GetTotalTransfers())
+}
+
+func TestShareOwnerWriteDisabled(t *testing.T) {
+	user, _, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
+	assert.NoError(t, err)
+	token, err := getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.NoError(t, err)
+
+	share := dataprovider.Share{
+		Name:     "test share",
+		Scope:    dataprovider.ShareScopeReadWrite,
+		Paths:    []string{"/"},
+		Password: defaultPassword,
+	}
+	asJSON, err := json.Marshal(share)
+	assert.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPost, userSharesPath, bytes.NewBuffer(asJSON))
+	assert.NoError(t, err)
+	setBearerForReq(req, token)
+	rr := executeRequest(req)
+	checkResponseCode(t, http.StatusCreated, rr)
+	objectID := rr.Header().Get("X-Object-ID")
+	assert.NotEmpty(t, objectID)
+
+	user.Filters.WebClient = []string{sdk.WebClientWriteDisabled}
+	_, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
+	assert.NoError(t, err)
+	// the share can still be browsed but not used to write
+	req, err = http.NewRequest(http.MethodGet, path.Join(sharesPath, objectID, "dirs"), nil)
+	assert.NoError(t, err)
+	req.SetBasicAuth(defaultUsername, defaultPassword)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	req, err = http.NewRequest(http.MethodPost, path.Join(sharesPath, objectID, "file.txt"), bytes.NewBuffer([]byte("content")))
+	assert.NoError(t, err)
+	req.SetBasicAuth(defaultUsername, defaultPassword)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusForbidden, rr)
+	assert.NoFileExists(t, filepath.Join(user.GetHomeDir(), "file.txt"))
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
 }
 
 func TestShareUploadSingle(t *testing.T) {
@@ -16276,9 +17784,10 @@ func TestShareUploadSingle(t *testing.T) {
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusNotFound, rr)
 
+	// the failed uploads use a token too
 	share, err = dataprovider.ShareExists(objectID, user.Username)
 	assert.NoError(t, err)
-	assert.Equal(t, 2, share.UsedTokens)
+	assert.Equal(t, 4, share.UsedTokens)
 
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
@@ -16380,7 +17889,7 @@ func TestShareReadWrite(t *testing.T) {
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
 
-	req, err = http.NewRequest(http.MethodGet, path.Join(webClientPubSharesPath, objectID, "browse?path="+testFileName), nil) //nolint:goconst
+	req, err = http.NewRequest(http.MethodGet, path.Join(webClientPubSharesPath, objectID, "browse?path="+testFileName), nil)
 	assert.NoError(t, err)
 	req.SetBasicAuth(defaultUsername, defaultPassword)
 	rr = executeRequest(req)
@@ -16494,7 +18003,7 @@ func TestShareUncompressed(t *testing.T) {
 	checkResponseCode(t, http.StatusOK, rr)
 	assert.Equal(t, "application/zip", rr.Header().Get("Content-Type"))
 
-	req, err = http.NewRequest(http.MethodGet, webClientPubSharesPath+"/"+objectID+"?compress=false", nil) //nolint:goconst
+	req, err = http.NewRequest(http.MethodGet, webClientPubSharesPath+"/"+objectID+"?compress=false", nil)
 	assert.NoError(t, err)
 	req.SetBasicAuth(defaultUsername, defaultPassword)
 	rr = executeRequest(req)
@@ -16614,7 +18123,8 @@ func TestDownloadFromShareError(t *testing.T) {
 
 		share, err = dataprovider.ShareExists(objectID, user.Username)
 		assert.NoError(t, err)
-		assert.Equal(t, 0, share.UsedTokens)
+		// the download started before failing, the token is used
+		assert.Equal(t, 1, share.UsedTokens)
 
 		_, err = httpdtest.RemoveUser(user, http.StatusOK)
 		assert.NoError(t, err)
@@ -16642,7 +18152,7 @@ func TestBrowseShares(t *testing.T) {
 	assert.NoError(t, err)
 	err = createTestFile(filepath.Join(user.GetHomeDir(), shareDir, subDir, testFileName), testFileSize)
 	assert.NoError(t, err)
-	err = os.Symlink(testFilePath, testLinkPath)
+	err = os.Symlink(testFileName, testLinkPath)
 	assert.NoError(t, err)
 
 	token, err := getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
@@ -16747,7 +18257,7 @@ func TestBrowseShares(t *testing.T) {
 	checkResponseCode(t, http.StatusBadRequest, rr)
 	assert.Contains(t, rr.Body.String(), util.I18nErrorPathInvalid)
 
-	req, err = http.NewRequest(http.MethodGet, path.Join(sharesPath, objectID, "files?path="+testFileName), nil) //nolint:goconst
+	req, err = http.NewRequest(http.MethodGet, path.Join(sharesPath, objectID, "files?path="+testFileName), nil)
 	assert.NoError(t, err)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
@@ -16819,8 +18329,8 @@ func TestBrowseShares(t *testing.T) {
 	assert.Contains(t, rr.Body.String(), util.I18nErrorPathInvalid)
 
 	fakePDF := []byte(`%PDF-1.6`)
-	for i := 0; i < 128; i++ {
-		fakePDF = append(fakePDF, []byte(fmt.Sprintf("%d", i))...)
+	for i := range 128 {
+		fakePDF = append(fakePDF, fmt.Appendf(nil, "%d", i)...)
 	}
 	pdfPath := filepath.Join(user.GetHomeDir(), shareDir, "test.pdf")
 	pdfLinkPath := filepath.Join(user.GetHomeDir(), shareDir, "link.pdf")
@@ -16847,8 +18357,9 @@ func TestBrowseShares(t *testing.T) {
 	req, err = http.NewRequest(http.MethodGet, path.Join(webClientPubSharesPath, objectID, "getpdf?path=link.pdf"), nil)
 	assert.NoError(t, err)
 	rr = executeRequest(req)
-	checkResponseCode(t, http.StatusOK, rr)
-	// downloading a symlink will fail, usage should not change
+	// link.pdf is an absolute symlink; os.Root refuses to traverse it, so the
+	// download is blocked and the share usage does not change
+	checkResponseCode(t, http.StatusForbidden, rr)
 	s, err = dataprovider.ShareExists(objectID, defaultUsername)
 	assert.NoError(t, err)
 	assert.Equal(t, usedTokens, s.UsedTokens)
@@ -17015,7 +18526,8 @@ func TestBrowseShares(t *testing.T) {
 	checkResponseCode(t, http.StatusCreated, rr)
 	objectID = rr.Header().Get("X-Object-ID")
 	assert.NotEmpty(t, objectID)
-	req, err = http.NewRequest(http.MethodPost, path.Join(webClientPubSharesPath, objectID, "/browse/exist?path=%2F"), nil)
+	req, err = http.NewRequest(http.MethodPost, path.Join(webClientPubSharesPath, objectID, "/browse/exist?path=%2F"),
+		bytes.NewBuffer([]byte(`{"files":["a.txt"]}`)))
 	assert.NoError(t, err)
 	req.SetBasicAuth(defaultUsername, defaultPassword)
 	rr = executeRequest(req)
@@ -17037,7 +18549,8 @@ func TestBrowseShares(t *testing.T) {
 	checkResponseCode(t, http.StatusCreated, rr)
 	objectID = rr.Header().Get("X-Object-ID")
 	assert.NotEmpty(t, objectID)
-	req, err = http.NewRequest(http.MethodPost, path.Join(webClientPubSharesPath, objectID, "/browse/exist?path=%2F.."), nil)
+	req, err = http.NewRequest(http.MethodPost, path.Join(webClientPubSharesPath, objectID, "/browse/exist?path=%2F.."),
+		bytes.NewBuffer([]byte(`{"files":["a.txt"]}`)))
 	assert.NoError(t, err)
 	req.SetBasicAuth(defaultUsername, defaultPassword)
 	rr = executeRequest(req)
@@ -17153,6 +18666,7 @@ func TestBrowsableSharePartialDownloadPrefixOverlap(t *testing.T) {
 	objectID := rr.Header().Get("X-Object-ID")
 	assert.NotEmpty(t, objectID)
 
+<<<<<<< HEAD
 	defer func() {
 		rcv := recover()
 		assert.Equal(t, http.ErrAbortHandler, rcv)
@@ -17175,6 +18689,31 @@ func TestBrowsableSharePartialDownloadPrefixOverlap(t *testing.T) {
 	req.RemoteAddr = defaultRemoteAddr
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	executeRequest(req)
+=======
+	for _, name := range []string{"../share2/secret.txt", `..\share2\secret.txt`, "share2/secret.txt"} {
+		asJSON, err = json.Marshal([]string{name})
+		assert.NoError(t, err)
+		form := make(url.Values)
+		form.Set("files", string(asJSON))
+		req, err = http.NewRequest(http.MethodPost, path.Join(webClientPubSharesPath, objectID, "partial?path=%2F"),
+			bytes.NewBufferString(form.Encode()))
+		assert.NoError(t, err)
+		req.RemoteAddr = defaultRemoteAddr
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr = executeRequest(req)
+		checkResponseCode(t, http.StatusBadRequest, rr)
+		assert.NotContains(t, rr.Body.String(), string(secretContents))
+	}
+
+	s, err := dataprovider.ShareExists(objectID, user.Username)
+	assert.NoError(t, err)
+	assert.Equal(t, 0, s.UsedTokens)
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+>>>>>>> refs/upstream-tags/v2.8.0
 }
 
 func TestUserAPIShareErrors(t *testing.T) {
@@ -17295,6 +18834,173 @@ func TestUserAPIShareErrors(t *testing.T) {
 	setBearerForReq(req, token)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusBadRequest, rr)
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
+func TestUserEditableFieldsLimits(t *testing.T) {
+	var publicKeys []string
+	for range dataprovider.MaxProfileItems + 2 {
+		_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		signer, err := ssh.NewSignerFromKey(privateKey)
+		require.NoError(t, err)
+		publicKeys = append(publicKeys, string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
+	}
+	overLimitDescription := strings.Repeat("a", 513)
+	// the description column is limited to 512 characters in these databases
+	longDescription := overLimitDescription
+	switch dataprovider.GetProviderStatus().Driver {
+	case dataprovider.MySQLDataProviderName, dataprovider.PGSQLDataProviderName,
+		dataprovider.CockroachDataProviderName:
+		longDescription = strings.Repeat("a", 512)
+	}
+	// administrators have no limits
+	u := getTestUser()
+	u.Description = longDescription
+	u.PublicKeys = publicKeys[:dataprovider.MaxProfileItems+1]
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	assert.Len(t, user.PublicKeys, dataprovider.MaxProfileItems+1)
+	assert.Equal(t, longDescription, user.Description)
+	token, err := getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.NoError(t, err)
+
+	updateProfile := func(profile map[string]any, expectedStatusCode int) {
+		asJSON, err := json.Marshal(profile)
+		assert.NoError(t, err)
+		req, err := http.NewRequest(http.MethodPut, userProfilePath, bytes.NewBuffer(asJSON))
+		assert.NoError(t, err)
+		setBearerForReq(req, token)
+		rr := executeRequest(req)
+		checkResponseCode(t, expectedStatusCode, rr)
+	}
+	// the stored values are preserved even if they exceed the limits
+	updateProfile(map[string]any{"public_keys": publicKeys[:dataprovider.MaxProfileItems+1],
+		"description": longDescription}, http.StatusOK)
+	updateProfile(map[string]any{"public_keys": publicKeys, "description": longDescription}, http.StatusBadRequest)
+	updateProfile(map[string]any{"public_keys": publicKeys[:2], "description": longDescription + "a"}, http.StatusBadRequest)
+	updateProfile(map[string]any{"public_keys": publicKeys[:2], "description": strings.Repeat("à", 512)}, http.StatusOK)
+	updateProfile(map[string]any{"public_keys": publicKeys[:dataprovider.MaxProfileItems+1]}, http.StatusBadRequest)
+	updateProfile(map[string]any{"public_keys": publicKeys[:dataprovider.MaxProfileItems]}, http.StatusOK)
+	updateProfile(map[string]any{"description": overLimitDescription}, http.StatusBadRequest)
+	updateProfile(map[string]any{"email": strings.Repeat("a", 250) + "@example.com"}, http.StatusBadRequest)
+
+	share := dataprovider.Share{
+		Name:        "share",
+		Description: overLimitDescription,
+		Scope:       dataprovider.ShareScopeRead,
+		Paths:       []string{"/"},
+	}
+	for i := range dataprovider.MaxProfileItems + 1 {
+		share.AllowFrom = append(share.AllowFrom, fmt.Sprintf("192.168.%d.0/24", i))
+	}
+	shareRequest := func(method, url string, expectedStatusCode int) *httptest.ResponseRecorder {
+		asJSON, err := json.Marshal(share)
+		assert.NoError(t, err)
+		req, err := http.NewRequest(method, url, bytes.NewBuffer(asJSON))
+		assert.NoError(t, err)
+		setBearerForReq(req, token)
+		rr := executeRequest(req)
+		checkResponseCode(t, expectedStatusCode, rr)
+		return rr
+	}
+	shareRequest(http.MethodPost, userSharesPath, http.StatusBadRequest)
+	share.Description = ""
+	shareRequest(http.MethodPost, userSharesPath, http.StatusBadRequest)
+	share.AllowFrom = share.AllowFrom[:dataprovider.MaxProfileItems]
+	rr := shareRequest(http.MethodPost, userSharesPath, http.StatusCreated)
+	shareID := rr.Header().Get("X-Object-ID")
+	assert.NotEmpty(t, shareID)
+	share.AllowFrom = append(share.AllowFrom, "10.8.0.0/24")
+	shareRequest(http.MethodPut, path.Join(userSharesPath, shareID), http.StatusBadRequest)
+	// shares stored with values over the limits can be updated preserving them
+	storedShare, err := dataprovider.ShareExists(shareID, user.Username)
+	assert.NoError(t, err)
+	storedShare.Description = longDescription
+	storedShare.AllowFrom = share.AllowFrom
+	err = dataprovider.UpdateShare(&storedShare, user.Username, "", "")
+	assert.NoError(t, err)
+	share.Description = longDescription
+	shareRequest(http.MethodPut, path.Join(userSharesPath, shareID), http.StatusOK)
+	share.Description = longDescription + "a"
+	shareRequest(http.MethodPut, path.Join(userSharesPath, shareID), http.StatusBadRequest)
+	share.Description = ""
+	share.AllowFrom = append(share.AllowFrom, "10.9.0.0/24")
+	shareRequest(http.MethodPut, path.Join(userSharesPath, shareID), http.StatusBadRequest)
+	share.AllowFrom = share.AllowFrom[:2]
+	shareRequest(http.MethodPut, path.Join(userSharesPath, shareID), http.StatusOK)
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
+func TestWebClientEditableFieldsLimits(t *testing.T) {
+	user, _, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
+	assert.NoError(t, err)
+	token, err := getJWTWebClientTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.NoError(t, err)
+	csrfToken, err := getCSRFTokenFromInternalPageMock(webClientProfilePath, token)
+	assert.NoError(t, err)
+	apiToken, err := getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.NoError(t, err)
+
+	postForm := func(url string, form url.Values) *httptest.ResponseRecorder {
+		req, err := http.NewRequest(http.MethodPost, url, bytes.NewBuffer([]byte(form.Encode())))
+		assert.NoError(t, err)
+		req.RemoteAddr = defaultRemoteAddr
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		setJWTCookieForReq(req, token)
+		return executeRequest(req)
+	}
+	form := make(url.Values)
+	form.Set(csrfFormToken, csrfToken)
+	form.Set("description", strings.Repeat("a", 513))
+	rr := postForm(webClientProfilePath, form)
+	checkResponseCode(t, http.StatusOK, rr)
+	assert.Contains(t, rr.Body.String(), util.I18nErrorInvalidInput)
+
+	var allowFrom []string
+	for i := range dataprovider.MaxProfileItems + 1 {
+		allowFrom = append(allowFrom, fmt.Sprintf("192.168.%d.0/24", i))
+	}
+	form = make(url.Values)
+	form.Set(csrfFormToken, csrfToken)
+	form.Set("name", "share")
+	form.Set("scope", strconv.Itoa(int(dataprovider.ShareScopeRead)))
+	form.Set("paths[0][path]", "/")
+	form.Set("max_tokens", "0")
+	form.Set("allowed_ip", strings.Join(allowFrom, ","))
+	rr = postForm(webClientSharePath, form)
+	checkResponseCode(t, http.StatusOK, rr)
+	assert.Contains(t, rr.Body.String(), util.I18nErrorInvalidInput)
+
+	share := dataprovider.Share{
+		Name:      "share",
+		Scope:     dataprovider.ShareScopeRead,
+		Paths:     []string{"/"},
+		AllowFrom: allowFrom[:dataprovider.MaxProfileItems],
+	}
+	asJSON, err := json.Marshal(share)
+	assert.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPost, userSharesPath, bytes.NewBuffer(asJSON))
+	assert.NoError(t, err)
+	setBearerForReq(req, apiToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusCreated, rr)
+	shareID := rr.Header().Get("X-Object-ID")
+	assert.NotEmpty(t, shareID)
+	rr = postForm(webClientSharePath+"/"+shareID, form)
+	checkResponseCode(t, http.StatusOK, rr)
+	assert.Contains(t, rr.Body.String(), util.I18nErrorInvalidInput)
+	form.Set("allowed_ip", strings.Join(allowFrom[:dataprovider.MaxProfileItems], ","))
+	rr = postForm(webClientSharePath+"/"+shareID, form)
+	checkResponseCode(t, http.StatusSeeOther, rr)
 
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
@@ -17804,6 +19510,41 @@ func TestWebClientExistenceCheck(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, fileList, 2)
 
+	filesToCheck["files"] = []string{testFileName, testFileName, "missing"}
+	asJSON, err = json.Marshal(filesToCheck)
+	assert.NoError(t, err)
+	req, err = http.NewRequest(http.MethodPost, webClientExistPath+"?path=%2F", bytes.NewBuffer(asJSON))
+	assert.NoError(t, err)
+	setJWTCookieForReq(req, webToken)
+	setCSRFHeaderForReq(req, csrfToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	fileList = nil
+	err = json.Unmarshal(rr.Body.Bytes(), &fileList)
+	assert.NoError(t, err)
+	assert.Len(t, fileList, 1)
+	// local storage on Windows and macOS matches names ignoring the case of ASCII letters
+	filesToCheck["files"] = []string{strings.ToUpper(testFileName)}
+	asJSON, err = json.Marshal(filesToCheck)
+	assert.NoError(t, err)
+	req, err = http.NewRequest(http.MethodPost, webClientExistPath+"?path=%2F", bytes.NewBuffer(asJSON))
+	assert.NoError(t, err)
+	setJWTCookieForReq(req, webToken)
+	setCSRFHeaderForReq(req, csrfToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	fileList = nil
+	err = json.Unmarshal(rr.Body.Bytes(), &fileList)
+	assert.NoError(t, err)
+	if runtime.GOOS == osWindows || runtime.GOOS == "darwin" {
+		assert.Len(t, fileList, 1)
+	} else {
+		assert.Len(t, fileList, 0)
+	}
+	filesToCheck["files"] = []string{testFileName, testDirName}
+	asJSON, err = json.Marshal(filesToCheck)
+	assert.NoError(t, err)
+
 	req, err = http.NewRequest(http.MethodPost, webClientExistPath+"?path=%2F"+testDirName, bytes.NewBuffer(asJSON))
 	assert.NoError(t, err)
 	setJWTCookieForReq(req, webToken)
@@ -17873,7 +19614,7 @@ func TestWebClientViewPDF(t *testing.T) {
 	err = os.WriteFile(filepath.Join(user.GetHomeDir(), "test.pdf"), []byte("some text data"), 0666)
 	assert.NoError(t, err)
 
-	req, err = http.NewRequest(http.MethodGet, webClientGetPDFPath+"?path=%2Ftest.pdf", nil) //nolint:goconst
+	req, err = http.NewRequest(http.MethodGet, webClientGetPDFPath+"?path=%2Ftest.pdf", nil)
 	assert.NoError(t, err)
 	setJWTCookieForReq(req, webToken)
 	rr = executeRequest(req)
@@ -17891,8 +19632,8 @@ func TestWebClientViewPDF(t *testing.T) {
 	assert.Contains(t, rr.Body.String(), util.I18nErrorPDFMessage)
 
 	fakePDF := []byte(`%PDF-1.6`)
-	for i := 0; i < 128; i++ {
-		fakePDF = append(fakePDF, []byte(fmt.Sprintf("%d", i))...)
+	for i := range 128 {
+		fakePDF = append(fakePDF, fmt.Appendf(nil, "%d", i)...)
 	}
 	err = os.WriteFile(filepath.Join(user.GetHomeDir(), "test.pdf"), fakePDF, 0666)
 	assert.NoError(t, err)
@@ -18125,6 +19866,15 @@ func TestWebGetFiles(t *testing.T) {
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusBadRequest, rr)
 
+	for _, files := range [][]string{{"/../" + testFileName}, {testDir + "/./" + testFileName}, {`\` + testFileName}} {
+		asJSON, err = json.Marshal(files)
+		assert.NoError(t, err)
+		req, _ = http.NewRequest(http.MethodPost, userStreamZipPath, bytes.NewBuffer(asJSON))
+		setBearerForReq(req, webAPIToken)
+		rr = executeRequest(req)
+		checkResponseCode(t, http.StatusBadRequest, rr)
+	}
+
 	form = make(url.Values)
 	form.Set(csrfFormToken, csrfToken)
 	form.Set("files", fmt.Sprintf(`["%v"]`, testDir))
@@ -18135,6 +19885,21 @@ func TestWebGetFiles(t *testing.T) {
 	setJWTCookieForReq(req, webToken)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
+
+	for _, name := range []string{"..", path.Join(testDir, testFileName), `\` + testFileName} {
+		asJSON, err = json.Marshal([]string{name})
+		assert.NoError(t, err)
+		form = make(url.Values)
+		form.Set(csrfFormToken, csrfToken)
+		form.Set("files", string(asJSON))
+		req, _ = http.NewRequest(http.MethodPost, webClientDownloadZipPath+"?path="+url.QueryEscape("/"),
+			bytes.NewBuffer([]byte(form.Encode())))
+		req.RemoteAddr = defaultRemoteAddr
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		setJWTCookieForReq(req, webToken)
+		rr = executeRequest(req)
+		checkResponseCode(t, http.StatusBadRequest, rr)
+	}
 
 	form = make(url.Values)
 	form.Set(csrfFormToken, csrfToken)
@@ -18148,7 +19913,7 @@ func TestWebGetFiles(t *testing.T) {
 	checkResponseCode(t, http.StatusBadRequest, rr)
 	assert.Contains(t, rr.Body.String(), util.I18nError400Message)
 
-	req, _ = http.NewRequest(http.MethodGet, webClientDirsPath+"?path=/", nil) //nolint:goconst
+	req, _ = http.NewRequest(http.MethodGet, webClientDirsPath+"?path=/", nil)
 	setJWTCookieForReq(req, webToken)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
@@ -18356,6 +20121,142 @@ func TestWebGetFiles(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestZipDownloadFileNameEscaping(t *testing.T) {
+	if runtime.GOOS == osWindows {
+		t.Skip("double quotes are not allowed in file names on Windows")
+	}
+	user, _, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
+	assert.NoError(t, err)
+	// the double quotes must not terminate the filename parameter
+	testFileName := `file"; filename*=UTF-8''file.html; x=".txt`
+	err = os.MkdirAll(user.GetHomeDir(), os.ModePerm)
+	assert.NoError(t, err)
+	err = os.WriteFile(filepath.Join(user.GetHomeDir(), testFileName), []byte("file contents"), os.ModePerm)
+	assert.NoError(t, err)
+	baseName := strings.TrimSuffix(testFileName, ".txt")
+	checkContentDisposition := func(rr *httptest.ResponseRecorder, expectedName string) {
+		checkResponseCode(t, http.StatusOK, rr)
+		mediaType, params, err := mime.ParseMediaType(rr.Header().Get("Content-Disposition"))
+		assert.NoError(t, err)
+		assert.Equal(t, "attachment", mediaType)
+		assert.Equal(t, map[string]string{"filename": expectedName}, params)
+	}
+
+	webAPIToken, err := getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.NoError(t, err)
+	asJSON, err := json.Marshal([]string{testFileName})
+	assert.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPost, userStreamZipPath, bytes.NewBuffer(asJSON))
+	assert.NoError(t, err)
+	setBearerForReq(req, webAPIToken)
+	rr := executeRequest(req)
+	checkContentDisposition(rr, fmt.Sprintf("%s-%s.zip", defaultUsername, baseName))
+
+	webToken, err := getJWTWebClientTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.NoError(t, err)
+	csrfToken, err := getCSRFTokenFromInternalPageMock(webClientProfilePath, webToken)
+	assert.NoError(t, err)
+	form := make(url.Values)
+	form.Set(csrfFormToken, csrfToken)
+	form.Set("files", string(asJSON))
+	req, err = http.NewRequest(http.MethodPost, webClientDownloadZipPath+"?path="+url.QueryEscape("/"),
+		bytes.NewBuffer([]byte(form.Encode())))
+	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	setJWTCookieForReq(req, webToken)
+	rr = executeRequest(req)
+	checkContentDisposition(rr, fmt.Sprintf("%s-%s.zip", defaultUsername, baseName))
+
+	share := dataprovider.Share{
+		Name:  "test share",
+		Scope: dataprovider.ShareScopeRead,
+		Paths: []string{"/"},
+	}
+	shareAsJSON, err := json.Marshal(share)
+	assert.NoError(t, err)
+	req, err = http.NewRequest(http.MethodPost, userSharesPath, bytes.NewBuffer(shareAsJSON))
+	assert.NoError(t, err)
+	setBearerForReq(req, webAPIToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusCreated, rr)
+	objectID := rr.Header().Get("X-Object-ID")
+	assert.NotEmpty(t, objectID)
+
+	form = make(url.Values)
+	form.Set("files", string(asJSON))
+	req, err = http.NewRequest(http.MethodPost, path.Join(webClientPubSharesPath, objectID, "partial"),
+		bytes.NewBuffer([]byte(form.Encode())))
+	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr = executeRequest(req)
+	checkContentDisposition(rr, fmt.Sprintf("share-%s-%s.zip", share.Name, baseName))
+
+	req, err = http.NewRequest(http.MethodGet, path.Join(sharesPath, objectID), nil)
+	assert.NoError(t, err)
+	rr = executeRequest(req)
+	checkContentDisposition(rr, fmt.Sprintf("share-%s.zip", share.Name))
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
+func TestMoveDifferentResourceMergesDirs(t *testing.T) {
+	mappedPath := filepath.Join(os.TempDir(), "move_merge_folder")
+	folderName := filepath.Base(mappedPath)
+	// an encrypted folder is a different resource: the move is a copy and a delete
+	_, _, err := httpdtest.AddFolder(vfs.BaseVirtualFolder{
+		Name:       folderName,
+		MappedPath: mappedPath,
+		FsConfig: vfs.Filesystem{
+			Provider: sdk.CryptedFilesystemProvider,
+			CryptConfig: vfs.CryptFsConfig{
+				Passphrase: kms.NewPlainSecret("super secret"),
+			},
+		},
+	}, http.StatusCreated)
+	assert.NoError(t, err)
+	u := getTestUser()
+	u.VirtualFolders = append(u.VirtualFolders, vfs.VirtualFolder{
+		BaseVirtualFolder: vfs.BaseVirtualFolder{Name: folderName},
+		VirtualPath:       "/vf",
+	})
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	// the source tree and a target tree that already holds one of its directories
+	for _, p := range []string{
+		filepath.Join(user.GetHomeDir(), "a", "f0"),
+		filepath.Join(user.GetHomeDir(), "a", "sub", "f1"),
+	} {
+		assert.NoError(t, os.MkdirAll(filepath.Dir(p), os.ModePerm))
+		assert.NoError(t, os.WriteFile(p, []byte(filepath.Base(p)), 0o600))
+	}
+	assert.NoError(t, os.MkdirAll(filepath.Join(mappedPath, "a", "sub"), os.ModePerm))
+	webAPIToken, err := getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPost, userFileActionsPath+"/move?path=%2Fa&target=%2Fvf", nil)
+	assert.NoError(t, err)
+	setBearerForReq(req, webAPIToken)
+	rr := executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	// the existing directory is merged, nothing of the source is lost
+	assert.FileExists(t, filepath.Join(mappedPath, "a", "f0"))
+	assert.FileExists(t, filepath.Join(mappedPath, "a", "sub", "f1"))
+	assert.NoDirExists(t, filepath.Join(user.GetHomeDir(), "a"))
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveFolder(vfs.BaseVirtualFolder{Name: folderName}, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(mappedPath)
+	assert.NoError(t, err)
+}
+
 func TestRenameDifferentResource(t *testing.T) {
 	folderName := "foldercryptfs"
 	f := vfs.BaseVirtualFolder{
@@ -18408,7 +20309,7 @@ func TestRenameDifferentResource(t *testing.T) {
 
 	assert.NoError(t, err)
 
-	req, err := http.NewRequest(http.MethodPost, userFileActionsPath+"/move?path="+testFileName+"&target="+url.QueryEscape(path.Join("/", "folderPath", testFileName)), nil) //nolint:goconst
+	req, err := http.NewRequest(http.MethodPost, userFileActionsPath+"/move?path="+testFileName+"&target="+url.QueryEscape(path.Join("/", "folderPath", testFileName)), nil)
 	assert.NoError(t, err)
 	setBearerForReq(req, webAPIToken)
 	rr := executeRequest(req)
@@ -18520,13 +20421,13 @@ func TestWebDirsAPI(t *testing.T) {
 	assert.Len(t, contents, 0)
 
 	// rename a missing folder
-	req, err = http.NewRequest(http.MethodPost, userFileActionsPath+"/move?path="+testDir+"&target="+testDir+"new", nil) //nolint:goconst
+	req, err = http.NewRequest(http.MethodPost, userFileActionsPath+"/move?path="+testDir+"&target="+testDir+"new", nil)
 	assert.NoError(t, err)
 	setBearerForReq(req, webAPIToken)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusNotFound, rr)
 	// copy a missing folder
-	req, err = http.NewRequest(http.MethodPost, userFileActionsPath+"/copy?path="+testDir+"%2F&target="+testDir+"new%2F", nil) //nolint:goconst
+	req, err = http.NewRequest(http.MethodPost, userFileActionsPath+"/copy?path="+testDir+"%2F&target="+testDir+"new%2F", nil)
 	assert.NoError(t, err)
 	setBearerForReq(req, webAPIToken)
 	rr = executeRequest(req)
@@ -18582,7 +20483,7 @@ func TestWebDirsAPI(t *testing.T) {
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusNotFound, rr)
 	// setting the mkdir_parents param will work
-	req, err = http.NewRequest(http.MethodPost, userDirsPath+"?mkdir_parents=true&path="+url.QueryEscape(path.Join("/sub/dir", testDir)), nil) //nolint:goconst
+	req, err = http.NewRequest(http.MethodPost, userDirsPath+"?mkdir_parents=true&path="+url.QueryEscape(path.Join("/sub/dir", testDir)), nil)
 	assert.NoError(t, err)
 	setBearerForReq(req, webAPIToken)
 	rr = executeRequest(req)
@@ -18658,6 +20559,221 @@ func TestWebDirsAPI(t *testing.T) {
 	checkResponseCode(t, http.StatusNotFound, rr)
 }
 
+func TestUploadAbortAtomicAPI(t *testing.T) {
+	oldUploadMode := common.Config.UploadMode
+	common.Config.UploadMode = 1
+	defer func() {
+		common.Config.UploadMode = oldUploadMode
+	}()
+
+	user, _, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
+	assert.NoError(t, err)
+	webAPIToken, err := getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.NoError(t, err)
+
+	body := &abortingReader{data: make([]byte, 32*1024)}
+	req, err := http.NewRequest(http.MethodPost, userUploadFilePath+"?path=file.bin", body)
+	assert.NoError(t, err)
+	setBearerForReq(req, webAPIToken)
+	rr := executeRequest(req)
+	assert.NotEqual(t, http.StatusCreated, rr.Code)
+
+	// the truncated upload must not be finalized
+	_, err = os.Stat(filepath.Join(user.GetHomeDir(), "file.bin"))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	// no orphan atomic temp file must be left behind
+	entries, err := os.ReadDir(user.GetHomeDir())
+	assert.NoError(t, err)
+	for _, entry := range entries {
+		assert.NotContains(t, entry.Name(), ".sftpgo-upload.")
+	}
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
+type abortingReader struct {
+	data []byte
+	sent bool
+}
+
+func (r *abortingReader) Read(p []byte) (int, error) {
+	if !r.sent {
+		r.sent = true
+		return copy(p, r.data), nil
+	}
+	return 0, errors.New("simulated client abort")
+}
+
+func TestAtomicUploadOverwrite(t *testing.T) {
+	oldUploadMode := common.Config.UploadMode
+	defer func() { common.Config.UploadMode = oldUploadMode }()
+
+	original := make([]byte, 2000)
+	_, err := rand.Read(original)
+	require.NoError(t, err)
+	newContent := make([]byte, 3000)
+	_, err = rand.Read(newContent)
+	require.NoError(t, err)
+	u := getTestUser()
+	u.QuotaSize = 4000
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	require.NoError(t, err)
+	token, err := getJWTAPIUserTokenFromTestServer(user.Username, defaultPassword)
+	require.NoError(t, err)
+	fileName := "atomic_test.dat"
+	filePath := filepath.Join(user.GetHomeDir(), fileName)
+	hardLink := filepath.Join(homeBasePath, "atomic_hardlink")
+	upload := func(content io.Reader, expectedStatus int) {
+		req, err := http.NewRequest(http.MethodPost, userUploadFilePath+"?path="+fileName, content)
+		require.NoError(t, err)
+		setBearerForReq(req, token)
+		rr := executeRequest(req)
+		checkResponseCode(t, expectedStatus, rr)
+	}
+
+	for _, uploadMode := range []int{common.UploadModeAtomic, common.UploadModeAtomicWithResume} {
+		common.Config.UploadMode = uploadMode
+		upload(bytes.NewReader(original), http.StatusCreated)
+		require.NoError(t, os.Link(filePath, hardLink))
+		upload(io.MultiReader(bytes.NewReader(newContent), bytes.NewReader(newContent)), http.StatusRequestEntityTooLarge)
+		content, err := os.ReadFile(filePath)
+		assert.NoError(t, err)
+		assert.Equal(t, original, content)
+		assert.Eventually(t, func() bool {
+			user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+			return err == nil && user.UsedQuotaSize == int64(len(original)) && user.UsedQuotaFiles == 1
+		}, 2*time.Second, 50*time.Millisecond)
+		entries, err := os.ReadDir(user.GetHomeDir())
+		assert.NoError(t, err)
+		assert.Len(t, entries, 1)
+
+		upload(bytes.NewReader(newContent), http.StatusCreated)
+		content, err = os.ReadFile(filePath)
+		assert.NoError(t, err)
+		assert.Equal(t, newContent, content)
+		content, err = os.ReadFile(hardLink)
+		assert.NoError(t, err)
+		assert.Equal(t, original, content)
+		assert.Eventually(t, func() bool {
+			user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+			return err == nil && user.UsedQuotaSize == int64(len(newContent)) && user.UsedQuotaFiles == 1
+		}, 2*time.Second, 50*time.Millisecond)
+		assert.NoError(t, os.Remove(filePath))
+		assert.NoError(t, os.Remove(hardLink))
+		_, err = httpdtest.StartQuotaScan(user, http.StatusAccepted)
+		require.NoError(t, err)
+		assert.Eventually(t, func() bool {
+			scans, _, err := httpdtest.GetQuotaScans(http.StatusOK)
+			return err == nil && len(scans) == 0
+		}, 2*time.Second, 50*time.Millisecond)
+	}
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	assert.NoError(t, os.RemoveAll(user.GetHomeDir()))
+}
+
+func TestUploadQuotaMatchesDiskUsage(t *testing.T) {
+	oldUploadMode := common.Config.UploadMode
+	defer func() { common.Config.UploadMode = oldUploadMode }()
+
+	data := func(size int) []byte {
+		b := make([]byte, size)
+		_, err := rand.Read(b)
+		require.NoError(t, err)
+		return b
+	}
+	getDiskUsage := func(root string) (int64, int) {
+		var size int64
+		var files int
+		err := filepath.Walk(root, func(_ string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			if info.Mode().IsRegular() {
+				size += info.Size()
+				files++
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		return size, files
+	}
+	upload := func(t *testing.T, token string, name string, content []byte) {
+		req, err := http.NewRequest(http.MethodPost, userUploadFilePath+"?path="+name, bytes.NewBuffer(content))
+		require.NoError(t, err)
+		setBearerForReq(req, token)
+		rr := executeRequest(req)
+		checkResponseCode(t, http.StatusCreated, rr)
+	}
+
+	testCases := []struct {
+		name  string
+		sizes []int
+	}{
+		{"new file", []int{65535}},
+		{"empty file", []int{0}},
+		{"overwrite with a smaller file", []int{10000, 100}},
+		{"overwrite with a larger file", []int{100, 10000}},
+	}
+
+	for _, uploadMode := range []int{common.UploadModeStandard, common.UploadModeAtomic, common.UploadModeAtomicWithResume} {
+		common.Config.UploadMode = uploadMode
+		for _, quota := range []struct {
+			size  int64
+			files int
+			crypt bool
+		}{
+			{size: 100 * 1024 * 1024},
+			{files: 1000},
+			{size: 100 * 1024 * 1024, crypt: true},
+		} {
+			u := getTestUser()
+			if quota.crypt {
+				u.FsConfig.Provider = sdk.CryptedFilesystemProvider
+				u.FsConfig.CryptConfig.Passphrase = kms.NewPlainSecret("testPassphrase")
+			}
+			u.QuotaSize = quota.size
+			u.QuotaFiles = quota.files
+			user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+			require.NoError(t, err)
+			token, err := getJWTAPIUserTokenFromTestServer(user.Username, defaultPassword)
+			require.NoError(t, err)
+			for idx, tc := range testCases {
+				desc := fmt.Sprintf("upload mode %d, quota size %d, files %d, crypt %t, case %q", uploadMode,
+					quota.size, quota.files, quota.crypt, tc.name)
+				// each case starts from a quota usage matching the disk
+				_, err = httpdtest.StartQuotaScan(user, http.StatusAccepted)
+				require.NoError(t, err)
+				assert.Eventually(t, func() bool {
+					scans, _, err := httpdtest.GetQuotaScans(http.StatusOK)
+					return err == nil && len(scans) == 0
+				}, 2*time.Second, 50*time.Millisecond)
+				name := fmt.Sprintf("file%d.dat", idx)
+				for _, size := range tc.sizes {
+					upload(t, token, name, data(size))
+				}
+				diskSize, diskFiles := getDiskUsage(user.GetHomeDir())
+				assert.Eventually(t, func() bool {
+					user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+					return err == nil && user.UsedQuotaSize == diskSize && user.UsedQuotaFiles == diskFiles
+				}, 2*time.Second, 50*time.Millisecond, desc)
+				if user.UsedQuotaSize != diskSize || user.UsedQuotaFiles != diskFiles {
+					t.Logf("%s: quota size %d files %d, disk size %d files %d", desc, user.UsedQuotaSize,
+						user.UsedQuotaFiles, diskSize, diskFiles)
+				}
+			}
+			_, err = httpdtest.RemoveUser(user, http.StatusOK)
+			assert.NoError(t, err)
+			err = os.RemoveAll(user.GetHomeDir())
+			assert.NoError(t, err)
+		}
+	}
+}
+
 func TestWebUploadSingleFile(t *testing.T) {
 	user, _, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
 	assert.NoError(t, err)
@@ -18674,7 +20790,7 @@ func TestWebUploadSingleFile(t *testing.T) {
 	assert.Contains(t, rr.Body.String(), "please set a file path")
 
 	modTime := time.Now().Add(-24 * time.Hour)
-	req, err = http.NewRequest(http.MethodPost, userUploadFilePath+"?path=file.txt", bytes.NewBuffer(content)) //nolint:goconst
+	req, err = http.NewRequest(http.MethodPost, userUploadFilePath+"?path=file.txt", bytes.NewBuffer(content))
 	assert.NoError(t, err)
 	setBearerForReq(req, webAPIToken)
 	req.Header.Set("X-SFTPGO-MTIME", strconv.FormatInt(util.GetTimeAsMsSinceEpoch(modTime), 10))
@@ -18722,7 +20838,7 @@ func TestWebUploadSingleFile(t *testing.T) {
 		assert.InDelta(t, util.GetTimeAsMsSinceEpoch(modTime), util.GetTimeAsMsSinceEpoch(info.ModTime()), float64(1000))
 	}
 	// missing file
-	req, err = http.NewRequest(http.MethodPatch, userFilesDirsMetadataPath+"?path=file2.txt", bytes.NewBuffer(asJSON)) //nolint:goconst
+	req, err = http.NewRequest(http.MethodPatch, userFilesDirsMetadataPath+"?path=file2.txt", bytes.NewBuffer(asJSON))
 	assert.NoError(t, err)
 	setBearerForReq(req, webAPIToken)
 	rr = executeRequest(req)
@@ -19411,7 +21527,7 @@ func TestWebFilesAPI(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, contents, 2)
 	// download a file
-	req, err = http.NewRequest(http.MethodGet, userFilesPath+"?path=file1.txt", nil) //nolint:goconst
+	req, err = http.NewRequest(http.MethodGet, userFilesPath+"?path=file1.txt", nil)
 	assert.NoError(t, err)
 	setBearerForReq(req, webAPIToken)
 	rr = executeRequest(req)
@@ -19533,7 +21649,8 @@ func TestWebFilesAPI(t *testing.T) {
 	setBearerForReq(req, webAPIToken)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusBadRequest, rr)
-	// make a symlink outside the home dir and then try to delete it
+	// make a symlink pointing outside the home dir and delete it: removing the link
+	// does not follow it, so the in-home link is removed and the target is untouched
 	extPath := filepath.Join(os.TempDir(), "file")
 	err = os.WriteFile(extPath, []byte("contents"), os.ModePerm)
 	assert.NoError(t, err)
@@ -19543,7 +21660,8 @@ func TestWebFilesAPI(t *testing.T) {
 	assert.NoError(t, err)
 	setBearerForReq(req, webAPIToken)
 	rr = executeRequest(req)
-	checkResponseCode(t, http.StatusForbidden, rr)
+	checkResponseCode(t, http.StatusOK, rr)
+	// the symlink target outside the home must still exist
 	err = os.Remove(extPath)
 	assert.NoError(t, err)
 	// remove delete and overwrite permissions
@@ -19758,6 +21876,20 @@ func TestWebClientTasksAPI(t *testing.T) {
 		status := getStatusResponse(taskID)
 		return status == http.StatusOK
 	}, 1000*time.Millisecond, 100*time.Millisecond)
+	// the paths are not retained for finished tasks
+	req, err = http.NewRequest(http.MethodGet, webClientTasksPath+"/"+url.PathEscape(taskID), nil)
+	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
+	req.Header.Set("X-CSRF-TOKEN", csrfToken)
+	setJWTCookieForReq(req, webToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	resp = make(map[string]any)
+	err = json.Unmarshal(rr.Body.Bytes(), &resp)
+	assert.NoError(t, err)
+	assert.Equal(t, taskID, resp["id"])
+	assert.Empty(t, resp["path"])
+	assert.Empty(t, resp["target"])
 
 	// cannot get the task with a different user
 	req, err = http.NewRequest(http.MethodGet, webClientTasksPath+"/"+url.PathEscape(taskID), nil)
@@ -20040,6 +22172,62 @@ func TestStartDirectory(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestWebFilesMaxUploadSizeExistingFile(t *testing.T) {
+	u := getTestUser()
+	u.Filters.MaxUploadFileSize = 4096
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+
+	uploadFile := func(fileName string, size int) *httptest.ResponseRecorder {
+		webAPIToken, err := getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+		assert.NoError(t, err)
+		body := new(bytes.Buffer)
+		writer := multipart.NewWriter(body)
+		part, err := writer.CreateFormFile("filenames", fileName)
+		assert.NoError(t, err)
+		_, err = part.Write(make([]byte, size))
+		assert.NoError(t, err)
+		assert.NoError(t, writer.Close())
+		req, err := http.NewRequest(http.MethodPost, userFilesPath, bytes.NewReader(body.Bytes()))
+		assert.NoError(t, err)
+		req.Header.Add("Content-Type", writer.FormDataContentType())
+		setBearerForReq(req, webAPIToken)
+		return executeRequest(req)
+	}
+	checkFileSize := func(fileName string, maxSize int64) {
+		info, err := os.Stat(filepath.Join(user.GetHomeDir(), fileName))
+		if err == nil {
+			assert.LessOrEqual(t, info.Size(), maxSize)
+		} else {
+			assert.True(t, os.IsNotExist(err), "unexpected error: %v", err)
+		}
+	}
+	// the per-file limit also applies when an existing file is replaced
+	checkResponseCode(t, http.StatusCreated, uploadFile("file.data", 4096))
+	checkResponseCode(t, http.StatusRequestEntityTooLarge, uploadFile("file.data", 8192))
+	checkFileSize("file.data", 4096)
+	// replacing a file frees its size once, the quota is not exceeded
+	err = os.RemoveAll(filepath.Join(user.GetHomeDir(), "file.data"))
+	assert.NoError(t, err)
+	user.Filters.MaxUploadFileSize = 0
+	user.QuotaSize = 10000
+	user.UsedQuotaSize = 0
+	user.UsedQuotaFiles = 0
+	_, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
+	assert.NoError(t, err)
+	_, err = httpdtest.UpdateQuotaUsage(user, "reset", http.StatusOK)
+	assert.NoError(t, err)
+	checkResponseCode(t, http.StatusCreated, uploadFile("quota.data", 6000))
+	checkResponseCode(t, http.StatusRequestEntityTooLarge, uploadFile("quota.data", 15000))
+	checkFileSize("quota.data", 10000)
+	checkResponseCode(t, http.StatusCreated, uploadFile("quota.data", 10000))
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
 func TestWebFilesTransferQuotaLimits(t *testing.T) {
 	u := getTestUser()
 	u.UploadDataTransfer = 1
@@ -20246,7 +22434,7 @@ func TestWebUploadErrors(t *testing.T) {
 	checkResponseCode(t, http.StatusForbidden, rr)
 	assert.Contains(t, rr.Body.String(), "Error checking parent directories")
 	// create a dir and try to overwrite it with a file
-	req, err = http.NewRequest(http.MethodPost, userDirsPath+"?path=file.zip", nil) //nolint:goconst
+	req, err = http.NewRequest(http.MethodPost, userDirsPath+"?path=file.zip", nil)
 	assert.NoError(t, err)
 	setBearerForReq(req, webAPIToken)
 	rr = executeRequest(req)
@@ -20295,17 +22483,6 @@ func TestWebUploadErrors(t *testing.T) {
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusCreated, rr)
 
-	vfs.SetTempPath(filepath.Join(os.TempDir(), "missingpath"))
-
-	_, err = reader.Seek(0, io.SeekStart)
-	assert.NoError(t, err)
-	req, err = http.NewRequest(http.MethodPost, userFilesPath, reader)
-	assert.NoError(t, err)
-	req.Header.Add("Content-Type", writer.FormDataContentType())
-	setBearerForReq(req, webAPIToken)
-	rr = executeRequest(req)
-	checkResponseCode(t, http.StatusNotFound, rr)
-
 	if runtime.GOOS != osWindows {
 		req, err = http.NewRequest(http.MethodDelete, userFilesPath+"?path=file.zip", nil)
 		assert.NoError(t, err)
@@ -20313,7 +22490,6 @@ func TestWebUploadErrors(t *testing.T) {
 		rr = executeRequest(req)
 		checkResponseCode(t, http.StatusOK, rr)
 
-		vfs.SetTempPath(filepath.Clean(os.TempDir()))
 		err = os.Chmod(user.GetHomeDir(), 0555)
 		assert.NoError(t, err)
 
@@ -20325,20 +22501,18 @@ func TestWebUploadErrors(t *testing.T) {
 		setBearerForReq(req, webAPIToken)
 		rr = executeRequest(req)
 		checkResponseCode(t, http.StatusForbidden, rr)
-		assert.Contains(t, rr.Body.String(), "Error closing file")
+		assert.Contains(t, rr.Body.String(), "Unable to write file")
 
 		req, err = http.NewRequest(http.MethodPost, userUploadFilePath+"?path=file.zip", bytes.NewBuffer(nil))
 		assert.NoError(t, err)
 		setBearerForReq(req, webAPIToken)
 		rr = executeRequest(req)
 		checkResponseCode(t, http.StatusForbidden, rr)
-		assert.Contains(t, rr.Body.String(), "Error closing file")
+		assert.Contains(t, rr.Body.String(), "Unable to write file")
 
 		err = os.Chmod(user.GetHomeDir(), os.ModePerm)
 		assert.NoError(t, err)
 	}
-
-	vfs.SetTempPath("")
 
 	// upload a multipart form with no files
 	body = new(bytes.Buffer)
@@ -20758,6 +22932,68 @@ func TestWebUploadMultipartFormReadError(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestUploadMultipartChecks(t *testing.T) {
+	u := getTestUser()
+	u.UploadDataTransfer = 1
+	u.Permissions["/sub"] = []string{dataprovider.PermListItems}
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	webAPIToken, err := getJWTAPIUserTokenFromTestServer(defaultUsername, defaultPassword)
+	assert.NoError(t, err)
+
+	getMultipartBody := func(size int) (*bytes.Buffer, string) {
+		body := new(bytes.Buffer)
+		writer := multipart.NewWriter(body)
+		part, err := writer.CreateFormFile("filenames", "file.dat")
+		assert.NoError(t, err)
+		_, err = part.Write(bytes.Repeat([]byte("a"), size))
+		assert.NoError(t, err)
+		err = writer.Close()
+		assert.NoError(t, err)
+		return body, writer.FormDataContentType()
+	}
+	countTempFiles := func() int {
+		files, err := filepath.Glob(filepath.Join(os.TempDir(), "multipart-*"))
+		assert.NoError(t, err)
+		return len(files)
+	}
+	// no upload permission
+	body, contentType := getMultipartBody(100)
+	req, err := http.NewRequest(http.MethodPost, userFilesPath+"?path=sub", body)
+	assert.NoError(t, err)
+	req.Header.Add("Content-Type", contentType)
+	setBearerForReq(req, webAPIToken)
+	rr := executeRequest(req)
+	checkResponseCode(t, http.StatusForbidden, rr)
+	// data transfer limit
+	body, contentType = getMultipartBody(3 * 1048576)
+	req, err = http.NewRequest(http.MethodPost, userFilesPath+"?path=%2F", body)
+	assert.NoError(t, err)
+	req.Header.Add("Content-Type", contentType)
+	setBearerForReq(req, webAPIToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusRequestEntityTooLarge, rr)
+	assert.NoFileExists(t, filepath.Join(user.GetHomeDir(), "file.dat"))
+	// the temporary files are removed if the query string is invalid
+	user.UploadDataTransfer = 0
+	_, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
+	assert.NoError(t, err)
+	numTempFiles := countTempFiles()
+	body, contentType = getMultipartBody(11 * 1048576)
+	req, err = http.NewRequest(http.MethodPost, userFilesPath+"?path=%2F&a=%zz", body)
+	assert.NoError(t, err)
+	req.Header.Add("Content-Type", contentType)
+	setBearerForReq(req, webAPIToken)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusBadRequest, rr)
+	assert.Equal(t, numTempFiles, countTempFiles())
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
 func TestCompressionErrorMock(t *testing.T) {
 	user, _, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
 	assert.NoError(t, err)
@@ -20902,9 +23138,7 @@ func TestClientUserClose(t *testing.T) {
 	assert.NoError(t, err)
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		defer func() {
 			rcv := recover()
 			assert.Equal(t, http.ErrAbortHandler, rcv)
@@ -20913,19 +23147,15 @@ func TestClientUserClose(t *testing.T) {
 		setJWTCookieForReq(req, webToken)
 		rr := executeRequest(req)
 		checkResponseCode(t, http.StatusOK, rr)
-	}()
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	})
+	wg.Go(func() {
 		req, _ := http.NewRequest(http.MethodGet, webClientEditFilePath+"?path="+testFileName, nil)
 		setJWTCookieForReq(req, webToken)
 		rr := executeRequest(req)
 		checkResponseCode(t, http.StatusInternalServerError, rr)
 		assert.Contains(t, rr.Body.String(), util.I18nError500Message)
-	}()
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	})
+	wg.Go(func() {
 		body := new(bytes.Buffer)
 		writer := multipart.NewWriter(body)
 		part, err := writer.CreateFormFile("filenames", "upload.dat")
@@ -20943,7 +23173,7 @@ func TestClientUserClose(t *testing.T) {
 		rr := executeRequest(req)
 		checkResponseCode(t, http.StatusBadRequest, rr)
 		assert.Contains(t, rr.Body.String(), "transfer aborted")
-	}()
+	})
 	// wait for the transfers
 	assert.Eventually(t, func() bool {
 		stats := common.Connections.GetStats("")
@@ -21078,7 +23308,14 @@ func TestWebAdminSetupMock(t *testing.T) {
 	setLoginCookie(req, loginCookie)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rr = executeRequest(req)
-	checkResponseCode(t, http.StatusOK, rr)
+	switch dataprovider.GetProviderStatus().Driver {
+	case dataprovider.MySQLDataProviderName, dataprovider.PGSQLDataProviderName,
+		dataprovider.CockroachDataProviderName:
+		// shared providers query the admins before accepting the setup
+		checkResponseCode(t, http.StatusInternalServerError, rr)
+	default:
+		checkResponseCode(t, http.StatusOK, rr)
+	}
 	// finally initialize the provider and create the default admin
 	err = config.LoadConfig(configDir, "")
 	assert.NoError(t, err)
@@ -21547,6 +23784,34 @@ func TestWebUserShare(t *testing.T) {
 	setJWTCookieForReq(req, token)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
+	// the number of files and the length of the resulting paths are limited
+	files, err := json.Marshal(slices.Repeat([]string{"a"}, dataprovider.MaxSharePaths))
+	assert.NoError(t, err)
+	req, err = http.NewRequest(http.MethodGet, webClientSharePath+"?path=%2F&files="+url.QueryEscape(string(files)), nil)
+	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
+	setJWTCookieForReq(req, token)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+
+	files, err = json.Marshal(slices.Repeat([]string{"a"}, dataprovider.MaxSharePaths+1))
+	assert.NoError(t, err)
+	req, err = http.NewRequest(http.MethodGet, webClientSharePath+"?path=%2F&files="+url.QueryEscape(string(files)), nil)
+	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
+	setJWTCookieForReq(req, token)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusBadRequest, rr)
+	assert.Contains(t, rr.Body.String(), util.I18nError400Message)
+
+	req, err = http.NewRequest(http.MethodGet, webClientSharePath+"?path=%2F"+strings.Repeat("a", util.MaxPathLength)+
+		"&files=%5B\"adir\"%5D", nil)
+	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
+	setJWTCookieForReq(req, token)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusBadRequest, rr)
+	assert.Contains(t, rr.Body.String(), util.I18nErrorPathInvalid)
 
 	req, err = http.NewRequest(http.MethodGet, webClientSharePath+"/unknown", nil)
 	assert.NoError(t, err)
@@ -21576,9 +23841,9 @@ func TestWebUserShare(t *testing.T) {
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
 
-	err = os.RemoveAll(user.GetHomeDir())
-	assert.NoError(t, err)
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 }
 
@@ -21669,9 +23934,9 @@ func TestWebUserShareNoPasswordDisabled(t *testing.T) {
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
 
-	err = os.RemoveAll(user.GetHomeDir())
-	assert.NoError(t, err)
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 }
 
@@ -21730,9 +23995,9 @@ func TestInvalidCSRF(t *testing.T) {
 		assert.Contains(t, rr.Body.String(), util.I18nErrorInvalidCSRF)
 	}
 
-	err = os.RemoveAll(user.GetHomeDir())
-	assert.NoError(t, err)
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 }
 
@@ -21911,9 +24176,9 @@ func TestWebUserProfile(t *testing.T) {
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusForbidden, rr)
 
-	err = os.RemoveAll(user.GetHomeDir())
-	assert.NoError(t, err)
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 
 	form = make(url.Values)
@@ -23020,6 +25285,39 @@ func TestWebMaintenanceMock(t *testing.T) {
 	checkResponseCode(t, http.StatusOK, rr)
 	csrfToken, err := getCSRFTokenFromInternalPageMock(webMaintenancePath, token)
 	assert.NoError(t, err)
+	req, _ = http.NewRequest(http.MethodGet, webBackupPath+"?output-data=1", nil)
+	setJWTCookieForReq(req, token)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusMethodNotAllowed, rr)
+	backupForm := make(url.Values)
+	backupForm.Set("output-data", "1")
+	req, _ = http.NewRequest(http.MethodPost, webBackupPath, bytes.NewBufferString(backupForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	setJWTCookieForReq(req, token)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusForbidden, rr)
+	assert.Contains(t, rr.Body.String(), util.I18nErrorInvalidCSRF)
+	backupForm.Set(csrfFormToken, csrfToken)
+	req, _ = http.NewRequest(http.MethodPost, webBackupPath, bytes.NewBufferString(backupForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	setJWTCookieForReq(req, token)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	var backup dataprovider.BackupData
+	err = json.Unmarshal(rr.Body.Bytes(), &backup)
+	assert.NoError(t, err)
+	assert.NotEmpty(t, backup.Admins)
+	backupFile := filepath.Join(backupsPath, "web_backup.json")
+	backupForm.Del("output-data")
+	backupForm.Set("output-file", filepath.Base(backupFile))
+	req, _ = http.NewRequest(http.MethodPost, webBackupPath, bytes.NewBufferString(backupForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	setJWTCookieForReq(req, token)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusOK, rr)
+	assert.FileExists(t, backupFile)
+	err = os.Remove(backupFile)
+	assert.NoError(t, err)
 	form := make(url.Values)
 	form.Set("mode", "a")
 	b, contentType, _ := getMultipartFormData(form, "", "")
@@ -23198,8 +25496,13 @@ func TestWebUserAddMock(t *testing.T) {
 	form.Set("virtual_folders[0][vfolder_name]", folderName)
 	form.Set("virtual_folders[0][vfolder_quota_files]", "2")
 	form.Set("virtual_folders[0][vfolder_quota_size]", "1024")
+	form.Set("virtual_folders[1][vfolder_path]", "/vdir2")
+	form.Set("virtual_folders[1][vfolder_name]", folderName)
+	form.Set("virtual_folders[1][vfolder_subpath]", " /tenants/sub1 ")
+	form.Set("virtual_folders[1][vfolder_quota_files]", "2")
+	form.Set("virtual_folders[1][vfolder_quota_size]", "1024")
 	form.Set("directory_patterns[0][pattern_path]", "/dir2")
-	form.Set("directory_patterns[0][patterns]", "*.jpg,*.png")
+	form.Set("directory_patterns[0][patterns]", "*.jpg, *.png")
 	form.Set("directory_patterns[0][pattern_type]", "allowed")
 	form.Set("directory_patterns[0][pattern_policy]", "1")
 	form.Set("directory_patterns[1][pattern_path]", "/dir1")
@@ -23209,7 +25512,7 @@ func TestWebUserAddMock(t *testing.T) {
 	form.Set("directory_patterns[2][patterns]", "*.zip")
 	form.Set("directory_patterns[2][pattern_type]", "denied")
 	form.Set("directory_patterns[3][pattern_path]", "/dir3")
-	form.Set("directory_patterns[3][patterns]", "*.rar")
+	form.Set("directory_patterns[3][patterns]", " my file*.rar , ")
 	form.Set("directory_patterns[3][pattern_type]", "denied")
 	form.Set("directory_patterns[4][pattern_path]", "/dir2")
 	form.Set("directory_patterns[4][patterns]", "*.mkv")
@@ -23524,13 +25827,21 @@ func TestWebUserAddMock(t *testing.T) {
 		assert.Fail(t, "user permissions must contain /somedir", "actual: %v", newUser.Permissions)
 	}
 	assert.Len(t, newUser.PublicKeys, 2)
-	assert.Len(t, newUser.VirtualFolders, 1)
+	assert.Len(t, newUser.VirtualFolders, 2)
 	for _, v := range newUser.VirtualFolders {
-		assert.Equal(t, v.VirtualPath, "/vdir")
 		assert.Equal(t, v.Name, folderName)
 		assert.Equal(t, v.MappedPath, mappedDir)
 		assert.Equal(t, v.QuotaFiles, 2)
 		assert.Equal(t, v.QuotaSize, int64(1024))
+		switch v.VirtualPath {
+		case "/vdir":
+			assert.Empty(t, v.Subpath)
+		case "/vdir2":
+			// the form value is trimmed and cleaned
+			assert.Equal(t, "/tenants/sub1", v.Subpath)
+		default:
+			assert.Fail(t, "unexpected virtual path", v.VirtualPath)
+		}
 	}
 	assert.Len(t, newUser.Filters.FilePatterns, 3)
 	for _, filter := range newUser.Filters.FilePatterns {
@@ -23551,7 +25862,7 @@ func TestWebUserAddMock(t *testing.T) {
 		case "/dir3":
 			assert.Len(t, filter.DeniedPatterns, 1)
 			assert.Len(t, filter.AllowedPatterns, 0)
-			assert.True(t, slices.Contains(filter.DeniedPatterns, "*.rar"))
+			assert.True(t, slices.Contains(filter.DeniedPatterns, "my file*.rar"))
 			assert.Equal(t, sdk.DenyPolicyDefault, filter.DenyPolicy)
 		}
 	}
@@ -24213,6 +26524,8 @@ func TestUserPlaceholders(t *testing.T) {
 	form.Set("username", u.Username)
 	form.Set("home_dir", u.HomeDir)
 	form.Set("password", u.Password)
+	form.Set("description", "%username% %password%")
+	form.Set("additional_info", "%username% %password%")
 	form.Set("status", strconv.Itoa(u.Status))
 	form.Set("expiration_date", "")
 	form.Set("permissions", "*")
@@ -24244,6 +26557,9 @@ func TestUserPlaceholders(t *testing.T) {
 	user, _, err := httpdtest.GetUserByUsername(defaultUsername, http.StatusOK)
 	assert.NoError(t, err)
 	assert.Equal(t, filepath.Join(os.TempDir(), fmt.Sprintf("%v_%v", defaultUsername, defaultPassword)), user.HomeDir)
+	// the password is not expanded in the fields stored in plain text
+	assert.Equal(t, defaultUsername+" %password%", user.Description)
+	assert.Equal(t, defaultUsername+" %password%", user.AdditionalInfo)
 
 	dbUser, err := dataprovider.UserExists(defaultUsername, "")
 	assert.NoError(t, err)
@@ -24267,10 +26583,26 @@ func TestUserPlaceholders(t *testing.T) {
 	assert.NoError(t, err)
 	assert.True(t, dbUser.IsPasswordHashed())
 	assert.Equal(t, hashedPwd, dbUser.Password)
-
-	err = os.RemoveAll(user.GetHomeDir())
+	// update with a new password
+	newPassword := defaultPassword + "1"
+	form.Set("password", newPassword)
+	b, contentType, _ = getMultipartFormData(form, "", "")
+	req, err = http.NewRequest(http.MethodPost, path.Join(webUserPath, defaultUsername), &b)
 	assert.NoError(t, err)
+	setJWTCookieForReq(req, token)
+	req.Header.Set("Content-Type", contentType)
+	rr = executeRequest(req)
+	checkResponseCode(t, http.StatusSeeOther, rr)
+
+	user, _, err = httpdtest.GetUserByUsername(defaultUsername, http.StatusOK)
+	assert.NoError(t, err)
+	assert.Equal(t, filepath.Join(os.TempDir(), fmt.Sprintf("%v_%v", defaultUsername, newPassword)), user.HomeDir)
+	assert.Equal(t, defaultUsername+" %password%", user.Description)
+	assert.Equal(t, defaultUsername+" %password%", user.AdditionalInfo)
+
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
 	assert.NoError(t, err)
 }
 
@@ -27558,7 +29890,7 @@ func TestAdminForgotPassword(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rr.Code)
 	assert.Contains(t, rr.Body.String(), util.I18nErrorUsernameRequired)
 
-	lastResetCode = ""
+	lastResetCode.reset()
 	form.Set("username", altAdminUsername)
 	// disable the admin
 	admin.Status = 0
@@ -27572,7 +29904,7 @@ func TestAdminForgotPassword(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rr = executeRequest(req)
 	assert.Equal(t, http.StatusFound, rr.Code)
-	assert.Len(t, lastResetCode, 0)
+	assert.Len(t, lastResetCode.get(), 0)
 
 	admin.Status = 1
 	admin, _, err = httpdtest.UpdateAdmin(admin, http.StatusOK)
@@ -27585,7 +29917,7 @@ func TestAdminForgotPassword(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rr = executeRequest(req)
 	assert.Equal(t, http.StatusFound, rr.Code)
-	assert.GreaterOrEqual(t, len(lastResetCode), 20)
+	assert.GreaterOrEqual(t, len(lastResetCode.wait()), 20)
 
 	form = make(url.Values)
 	req, err = http.NewRequest(http.MethodPost, webAdminResetPwdPath, bytes.NewBuffer([]byte(form.Encode())))
@@ -27620,7 +29952,7 @@ func TestAdminForgotPassword(t *testing.T) {
 	admin.Status = 0
 	admin, _, err = httpdtest.UpdateAdmin(admin, http.StatusOK)
 	assert.NoError(t, err)
-	form.Set("code", lastResetCode)
+	form.Set("code", lastResetCode.get())
 	req, err = http.NewRequest(http.MethodPost, webAdminResetPwdPath, bytes.NewBuffer([]byte(form.Encode())))
 	assert.NoError(t, err)
 	req.RemoteAddr = defaultRemoteAddr
@@ -27642,6 +29974,7 @@ func TestAdminForgotPassword(t *testing.T) {
 	rr = executeRequest(req)
 	assert.Equal(t, http.StatusFound, rr.Code)
 
+	lastResetCode.reset()
 	loginCookie, csrfToken, err = getCSRFTokenMock(webLoginPath, defaultRemoteAddr)
 	assert.NoError(t, err)
 	form.Set(csrfFormToken, csrfToken)
@@ -27653,7 +29986,7 @@ func TestAdminForgotPassword(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rr = executeRequest(req)
 	assert.Equal(t, http.StatusFound, rr.Code)
-	assert.GreaterOrEqual(t, len(lastResetCode), 20)
+	assert.GreaterOrEqual(t, len(lastResetCode.wait()), 20)
 
 	// not working smtp server
 	smtpCfg = smtp.Config{
@@ -27674,8 +30007,8 @@ func TestAdminForgotPassword(t *testing.T) {
 	setLoginCookie(req, loginCookie)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rr = executeRequest(req)
-	assert.Equal(t, http.StatusOK, rr.Code)
-	assert.Contains(t, rr.Body.String(), util.I18nErrorPwdResetSendEmail)
+	// the email is delivered in the background, a delivery failure is only logged
+	assert.Equal(t, http.StatusFound, rr.Code)
 
 	smtpCfg = smtp.Config{}
 	err = smtpCfg.Initialize(configDir, true)
@@ -27765,7 +30098,11 @@ func TestUserForgotPassword(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rr.Code)
 	assert.Contains(t, rr.Body.String(), util.I18nErrorUsernameRequired)
 	// user cannot reset the password
+<<<<<<< HEAD
 	lastResetCode = ""
+=======
+	lastResetCode.reset()
+>>>>>>> refs/upstream-tags/v2.8.0
 	form.Set("username", user.Username)
 	req, err = http.NewRequest(http.MethodPost, webClientForgotPwdPath, bytes.NewBuffer([]byte(form.Encode())))
 	assert.NoError(t, err)
@@ -27774,13 +30111,17 @@ func TestUserForgotPassword(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rr = executeRequest(req)
 	assert.Equal(t, http.StatusFound, rr.Code)
+<<<<<<< HEAD
 	assert.Len(t, lastResetCode, 0)
+=======
+	assert.Len(t, lastResetCode.get(), 0)
+>>>>>>> refs/upstream-tags/v2.8.0
 	user.ExpirationDate = util.GetTimeAsMsSinceEpoch(time.Now().Add(-1 * time.Hour))
 	user.Filters.WebClient = []string{sdk.WebClientAPIKeyAuthChangeDisabled}
 	user, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
 	assert.NoError(t, err)
 	// user is expired
-	lastResetCode = ""
+	lastResetCode.reset()
 	req, err = http.NewRequest(http.MethodPost, webClientForgotPwdPath, bytes.NewBuffer([]byte(form.Encode())))
 	assert.NoError(t, err)
 	req.RemoteAddr = defaultRemoteAddr
@@ -27788,7 +30129,7 @@ func TestUserForgotPassword(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rr = executeRequest(req)
 	assert.Equal(t, http.StatusFound, rr.Code)
-	assert.Len(t, lastResetCode, 0)
+	assert.Len(t, lastResetCode.get(), 0)
 
 	user.ExpirationDate = util.GetTimeAsMsSinceEpoch(time.Now().Add(24 * time.Hour))
 	user, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
@@ -27800,7 +30141,7 @@ func TestUserForgotPassword(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rr = executeRequest(req)
 	assert.Equal(t, http.StatusFound, rr.Code)
-	assert.GreaterOrEqual(t, len(lastResetCode), 20)
+	assert.GreaterOrEqual(t, len(lastResetCode.wait()), 20)
 	// no login token
 	form = make(url.Values)
 	req, err = http.NewRequest(http.MethodPost, webClientResetPwdPath, bytes.NewBuffer([]byte(form.Encode())))
@@ -27823,7 +30164,7 @@ func TestUserForgotPassword(t *testing.T) {
 	assert.Contains(t, rr.Body.String(), util.I18nErrorChangePwdGeneric)
 	// passwords mismatch
 	form.Set("password", altAdminPassword)
-	form.Set("code", lastResetCode)
+	form.Set("code", lastResetCode.get())
 	req, err = http.NewRequest(http.MethodPost, webClientResetPwdPath, bytes.NewBuffer([]byte(form.Encode())))
 	assert.NoError(t, err)
 	req.RemoteAddr = defaultRemoteAddr
@@ -27844,7 +30185,7 @@ func TestUserForgotPassword(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rr.Code)
 	assert.Contains(t, rr.Body.String(), util.I18nErrorChangePwdGeneric)
 	// Invalid login condition
-	form.Set("code", lastResetCode)
+	form.Set("code", lastResetCode.get())
 	user.Filters.DeniedProtocols = []string{common.ProtocolHTTP}
 	user, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
 	assert.NoError(t, err)
@@ -27873,7 +30214,7 @@ func TestUserForgotPassword(t *testing.T) {
 	form = make(url.Values)
 	form.Set(csrfFormToken, csrfToken)
 	form.Set("username", user.Username)
-	lastResetCode = ""
+	lastResetCode.reset()
 	req, err = http.NewRequest(http.MethodPost, webClientForgotPwdPath, bytes.NewBuffer([]byte(form.Encode())))
 	assert.NoError(t, err)
 	req.RemoteAddr = defaultRemoteAddr
@@ -27881,7 +30222,7 @@ func TestUserForgotPassword(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rr = executeRequest(req)
 	assert.Equal(t, http.StatusFound, rr.Code)
-	assert.GreaterOrEqual(t, len(lastResetCode), 20)
+	assert.GreaterOrEqual(t, len(lastResetCode.wait()), 20)
 
 	smtpCfg = smtp.Config{}
 	err = smtpCfg.Initialize(configDir, true)
@@ -27904,7 +30245,7 @@ func TestUserForgotPassword(t *testing.T) {
 	// user does not exist anymore
 	form = make(url.Values)
 	form.Set(csrfFormToken, csrfToken)
-	form.Set("code", lastResetCode)
+	form.Set("code", lastResetCode.get())
 	form.Set("password", "pwd")
 	form.Set("confirm_password", "pwd")
 	req, err = http.NewRequest(http.MethodPost, webClientResetPwdPath, bytes.NewBuffer([]byte(form.Encode())))
@@ -27915,6 +30256,247 @@ func TestUserForgotPassword(t *testing.T) {
 	rr = executeRequest(req)
 	assert.Equal(t, http.StatusOK, rr.Code)
 	assert.Contains(t, rr.Body.String(), util.I18nErrorChangePwdGeneric)
+}
+
+func TestUserResetPasswordLoginHook(t *testing.T) {
+	if runtime.GOOS == osWindows {
+		t.Skip("this test is not available on Windows")
+	}
+	if config.GetProviderConf().Driver == dataprovider.MemoryDataProviderName {
+		t.Skip("this test is not supported with the memory provider")
+	}
+	smtpCfg := smtp.Config{
+		Host:          "127.0.0.1",
+		Port:          3525,
+		From:          "notification@example.com",
+		TemplatesPath: "templates",
+	}
+	err := smtpCfg.Initialize(configDir, true)
+	require.NoError(t, err)
+
+	u := getTestUser()
+	u.Email = "user@test.com"
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+
+	loginCookie, csrfToken, err := getCSRFTokenMock(webClientLoginPath, defaultRemoteAddr)
+	assert.NoError(t, err)
+	form := make(url.Values)
+	form.Set(csrfFormToken, csrfToken)
+	form.Set("username", user.Username)
+	lastResetCode.reset()
+	req, err := http.NewRequest(http.MethodPost, webClientForgotPwdPath, bytes.NewBuffer([]byte(form.Encode())))
+	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
+	setLoginCookie(req, loginCookie)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr := executeRequest(req)
+	assert.Equal(t, http.StatusFound, rr.Code)
+	assert.GreaterOrEqual(t, len(lastResetCode.wait()), 20)
+	// the login after the password reset must pass the same checks as a regular login
+	common.Config.PostConnectHook = postConnectPath
+	err = os.WriteFile(postConnectPath, getExitCodeScriptContent(1), os.ModePerm)
+	assert.NoError(t, err)
+
+	form = make(url.Values)
+	form.Set(csrfFormToken, csrfToken)
+	form.Set("code", lastResetCode.get())
+	form.Set("password", altAdminPassword)
+	form.Set("confirm_password", altAdminPassword)
+	req, err = http.NewRequest(http.MethodPost, webClientResetPwdPath, bytes.NewBuffer([]byte(form.Encode())))
+	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
+	setLoginCookie(req, loginCookie)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr = executeRequest(req)
+	assert.Equal(t, http.StatusOK, rr.Code)
+	assert.Contains(t, rr.Body.String(), util.I18nErrorLoginAfterReset)
+	_, err = getCookieFromResponse(rr)
+	assert.Error(t, err)
+
+	common.Config.PostConnectHook = ""
+	// the password is changed anyway
+	_, err = getJWTAPIUserTokenFromTestServer(user.Username, altAdminPassword)
+	assert.NoError(t, err)
+	// a pre-login hook that denies the login is honored too
+	u.Username += "_prelogin"
+	u.Email = "user_prelogin@test.com"
+	user1, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	form = make(url.Values)
+	form.Set(csrfFormToken, csrfToken)
+	form.Set("username", user1.Username)
+	lastResetCode.reset()
+	req, err = http.NewRequest(http.MethodPost, webClientForgotPwdPath, bytes.NewBuffer([]byte(form.Encode())))
+	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
+	setLoginCookie(req, loginCookie)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr = executeRequest(req)
+	assert.Equal(t, http.StatusFound, rr.Code)
+	assert.GreaterOrEqual(t, len(lastResetCode.wait()), 20)
+
+	preLoginPath := filepath.Join(os.TempDir(), "prelogin.sh")
+	providerConf := dataprovider.GetProviderConfig()
+	err = dataprovider.Close()
+	assert.NoError(t, err)
+	err = os.WriteFile(preLoginPath, getExitCodeScriptContent(1), os.ModePerm)
+	assert.NoError(t, err)
+	newProviderConf := providerConf
+	newProviderConf.PreLoginHook = preLoginPath
+	err = dataprovider.Initialize(newProviderConf, configDir, true)
+	assert.NoError(t, err)
+
+	form = make(url.Values)
+	form.Set(csrfFormToken, csrfToken)
+	form.Set("code", lastResetCode.get())
+	form.Set("password", altAdminPassword)
+	form.Set("confirm_password", altAdminPassword)
+	req, err = http.NewRequest(http.MethodPost, webClientResetPwdPath, bytes.NewBuffer([]byte(form.Encode())))
+	assert.NoError(t, err)
+	req.RemoteAddr = defaultRemoteAddr
+	setLoginCookie(req, loginCookie)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr = executeRequest(req)
+	assert.Equal(t, http.StatusOK, rr.Code)
+	assert.Contains(t, rr.Body.String(), util.I18nErrorLoginAfterReset)
+	_, err = getCookieFromResponse(rr)
+	assert.Error(t, err)
+
+	err = dataprovider.Close()
+	assert.NoError(t, err)
+	err = dataprovider.Initialize(providerConf, configDir, true)
+	assert.NoError(t, err)
+	err = os.Remove(preLoginPath)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveUser(user1, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user1.GetHomeDir())
+	assert.NoError(t, err)
+
+	smtpCfg = smtp.Config{}
+	err = smtpCfg.Initialize(configDir, true)
+	require.NoError(t, err)
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
+func TestResetCodeBoundToEmails(t *testing.T) {
+	smtpCfg := smtp.Config{
+		Host:          "127.0.0.1",
+		Port:          3525,
+		From:          "notification@example.com",
+		TemplatesPath: "templates",
+	}
+	err := smtpCfg.Initialize(configDir, true)
+	require.NoError(t, err)
+
+	requestCode := func(basePath, username string) string {
+		lastResetCode.reset()
+		req, err := http.NewRequest(http.MethodPost, path.Join(basePath, username, "/forgot-password"), nil)
+		assert.NoError(t, err)
+		rr := executeRequest(req)
+		checkResponseCode(t, http.StatusOK, rr)
+		code := lastResetCode.wait()
+		assert.GreaterOrEqual(t, len(code), 20)
+		return code
+	}
+	resetPassword := func(basePath, username, code string) *httptest.ResponseRecorder {
+		asJSON, err := json.Marshal(map[string]string{
+			"code":     code,
+			"password": defaultPassword,
+		})
+		assert.NoError(t, err)
+		req, err := http.NewRequest(http.MethodPost, path.Join(basePath, username, "/reset-password"),
+			bytes.NewBuffer(asJSON))
+		assert.NoError(t, err)
+		return executeRequest(req)
+	}
+
+	u := getTestUser()
+	u.Email = "user1@test.com"
+	u.Filters.AdditionalEmails = []string{"user2@test.com"}
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	code := requestCode(userPath, user.Username)
+	// the account is recreated with a different email address
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	u.Email = "user3@test.com"
+	u.Filters.AdditionalEmails = []string{"user4@test.com"}
+	user, _, err = httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	rr := resetPassword(userPath, user.Username, code)
+	checkResponseCode(t, http.StatusBadRequest, rr)
+	assert.Contains(t, rr.Body.String(), "Unable to associate the confirmation code")
+	// all the email addresses are replaced
+	code = requestCode(userPath, user.Username)
+	user.Email = "user5@test.com"
+	user.Filters.AdditionalEmails = nil
+	user, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
+	assert.NoError(t, err)
+	rr = resetPassword(userPath, user.Username, code)
+	checkResponseCode(t, http.StatusBadRequest, rr)
+	// the account is recreated with one of the email addresses the code was sent to
+	user.Filters.AdditionalEmails = []string{"user6@test.com"}
+	user, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
+	assert.NoError(t, err)
+	code = requestCode(userPath, user.Username)
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	u.Email = "user7@test.com"
+	u.Filters.AdditionalEmails = []string{"user6@test.com"}
+	user, _, err = httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	// the code was also sent to user5@test.com, no longer associated with the account
+	rr = resetPassword(userPath, user.Username, code)
+	checkResponseCode(t, http.StatusBadRequest, rr)
+	assert.Contains(t, rr.Body.String(), "Unable to associate the confirmation code")
+	// removing one of the recipients invalidates the code
+	code = requestCode(userPath, user.Username)
+	user.Filters.AdditionalEmails = nil
+	user, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
+	assert.NoError(t, err)
+	rr = resetPassword(userPath, user.Username, code)
+	checkResponseCode(t, http.StatusBadRequest, rr)
+	assert.Contains(t, rr.Body.String(), "Unable to associate the confirmation code")
+	// adding an email address does not invalidate the code
+	code = requestCode(userPath, user.Username)
+	user.Filters.AdditionalEmails = []string{"user8@test.com"}
+	user, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
+	assert.NoError(t, err)
+	rr = resetPassword(userPath, user.Username, code)
+	checkResponseCode(t, http.StatusOK, rr)
+
+	a := getTestAdmin()
+	a.Username = altAdminUsername
+	a.Password = altAdminPassword
+	a.Email = "admin1@test.com"
+	admin, _, err := httpdtest.AddAdmin(a, http.StatusCreated)
+	assert.NoError(t, err)
+	code = requestCode(adminPath, admin.Username)
+	_, err = httpdtest.RemoveAdmin(admin, http.StatusOK)
+	assert.NoError(t, err)
+	a.Email = "admin2@test.com"
+	admin, _, err = httpdtest.AddAdmin(a, http.StatusCreated)
+	assert.NoError(t, err)
+	rr = resetPassword(adminPath, admin.Username, code)
+	checkResponseCode(t, http.StatusBadRequest, rr)
+	assert.Contains(t, rr.Body.String(), "unable to associate the confirmation code")
+
+	_, err = httpdtest.RemoveAdmin(admin, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+
+	smtpCfg = smtp.Config{}
+	err = smtpCfg.Initialize(configDir, true)
+	require.NoError(t, err)
 }
 
 func TestAPIForgotPassword(t *testing.T) {
@@ -27934,12 +30516,20 @@ func TestAPIForgotPassword(t *testing.T) {
 	admin, _, err := httpdtest.AddAdmin(a, http.StatusCreated)
 	assert.NoError(t, err)
 	// no email, the request is silently ignored
+<<<<<<< HEAD
 	lastResetCode = ""
+=======
+	lastResetCode.reset()
+>>>>>>> refs/upstream-tags/v2.8.0
 	req, err := http.NewRequest(http.MethodPost, path.Join(adminPath, altAdminUsername, "/forgot-password"), nil)
 	assert.NoError(t, err)
 	rr := executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
+<<<<<<< HEAD
 	assert.Empty(t, lastResetCode)
+=======
+	assert.Empty(t, lastResetCode.get())
+>>>>>>> refs/upstream-tags/v2.8.0
 
 	admin.Email = "admin@test.com"
 	admin, _, err = httpdtest.UpdateAdmin(admin, http.StatusOK)
@@ -27949,7 +30539,7 @@ func TestAPIForgotPassword(t *testing.T) {
 	assert.NoError(t, err)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
-	assert.GreaterOrEqual(t, len(lastResetCode), 20)
+	assert.GreaterOrEqual(t, len(lastResetCode.wait()), 20)
 
 	// invalid JSON
 	req, err = http.NewRequest(http.MethodPost, path.Join(adminPath, altAdminUsername, "/reset-password"), bytes.NewBuffer([]byte(`{`)))
@@ -27958,7 +30548,7 @@ func TestAPIForgotPassword(t *testing.T) {
 	checkResponseCode(t, http.StatusBadRequest, rr)
 
 	resetReq := make(map[string]string)
-	resetReq["code"] = lastResetCode
+	resetReq["code"] = lastResetCode.get()
 	resetReq["password"] = defaultPassword
 	asJSON, err := json.Marshal(resetReq)
 	assert.NoError(t, err)
@@ -27988,7 +30578,7 @@ func TestAPIForgotPassword(t *testing.T) {
 	match, err := admin.CheckPassword(defaultPassword)
 	assert.NoError(t, err)
 	assert.True(t, match)
-	lastResetCode = ""
+	lastResetCode.reset()
 	// now the same for a user
 	u := getTestUser()
 	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
@@ -27997,7 +30587,11 @@ func TestAPIForgotPassword(t *testing.T) {
 	assert.NoError(t, err)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
+<<<<<<< HEAD
 	assert.Empty(t, lastResetCode)
+=======
+	assert.Empty(t, lastResetCode.get())
+>>>>>>> refs/upstream-tags/v2.8.0
 
 	user.Email = "user@test.com"
 	user, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
@@ -28006,7 +30600,7 @@ func TestAPIForgotPassword(t *testing.T) {
 	assert.NoError(t, err)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
-	assert.GreaterOrEqual(t, len(lastResetCode), 20)
+	assert.GreaterOrEqual(t, len(lastResetCode.wait()), 20)
 
 	// invalid JSON
 	req, err = http.NewRequest(http.MethodPost, path.Join(userPath, defaultUsername, "/reset-password"), bytes.NewBuffer([]byte(`{`)))
@@ -28018,7 +30612,7 @@ func TestAPIForgotPassword(t *testing.T) {
 	_, _, err = httpdtest.UpdateUser(user, http.StatusOK, "")
 	assert.NoError(t, err)
 
-	resetReq["code"] = lastResetCode
+	resetReq["code"] = lastResetCode.get()
 	resetReq["password"] = altAdminPassword
 	asJSON, err = json.Marshal(resetReq)
 	assert.NoError(t, err)
@@ -28047,26 +30641,31 @@ func TestAPIForgotPassword(t *testing.T) {
 	err = bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(altAdminPassword))
 	assert.NoError(t, err)
 
-	lastResetCode = ""
-	// a request for a missing admin/user will be silently ignored
+	lastResetCode.reset()
+	// a request for a missing admin/user will be silently ignored, after the
+	// same minimum time as a request that sends a code
 	req, err = http.NewRequest(http.MethodPost, path.Join(adminPath, "missing-admin", "/forgot-password"), nil)
 	assert.NoError(t, err)
+	startTime := time.Now()
 	rr = executeRequest(req)
+	assert.GreaterOrEqual(t, time.Since(startTime), 500*time.Millisecond)
 	checkResponseCode(t, http.StatusOK, rr)
-	assert.Empty(t, lastResetCode)
+	assert.Empty(t, lastResetCode.get())
 
 	req, err = http.NewRequest(http.MethodPost, path.Join(userPath, "missing-user", "/forgot-password"), nil)
 	assert.NoError(t, err)
+	startTime = time.Now()
 	rr = executeRequest(req)
+	assert.GreaterOrEqual(t, time.Since(startTime), 500*time.Millisecond)
 	checkResponseCode(t, http.StatusOK, rr)
-	assert.Empty(t, lastResetCode)
+	assert.Empty(t, lastResetCode.get())
 
-	lastResetCode = ""
+	lastResetCode.reset()
 	req, err = http.NewRequest(http.MethodPost, path.Join(adminPath, altAdminUsername, "/forgot-password"), nil)
 	assert.NoError(t, err)
 	rr = executeRequest(req)
 	checkResponseCode(t, http.StatusOK, rr)
-	assert.GreaterOrEqual(t, len(lastResetCode), 20)
+	assert.GreaterOrEqual(t, len(lastResetCode.wait()), 20)
 
 	smtpCfg = smtp.Config{}
 	err = smtpCfg.Initialize(configDir, true)
@@ -28088,7 +30687,7 @@ func TestAPIForgotPassword(t *testing.T) {
 	_, err = httpdtest.RemoveAdmin(admin, http.StatusOK)
 	assert.NoError(t, err)
 	// the admin does not exist anymore
-	resetReq["code"] = lastResetCode
+	resetReq["code"] = lastResetCode.get()
 	resetReq["password"] = altAdminPassword
 	asJSON, err = json.Marshal(resetReq)
 	assert.NoError(t, err)
@@ -28485,6 +31084,8 @@ func TestIsNameValid(t *testing.T) {
 		{"dot inside", "ab.cd.ef", true},
 		{"unicode that ends with dot", "你好.", false},
 		{"unicode that ends with space", "你好 ", false},
+		{"invalid UTF-8", "user\xff", false},
+		{"replacement character allowed", "user\uFFFD", true},
 	}
 
 	for _, tt := range tests {
@@ -28502,9 +31103,26 @@ func startOIDCMockServer() {
 		http.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 			fmt.Fprintf(w, "OK\n")
 		})
+		http.HandleFunc("/auth/realms/sftpgo/protocol/openid-connect/userinfo", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Header.Get("Authorization") == "Bearer 500" {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			if r.Header.Get("Authorization") == "Bearer 789" {
+				fmt.Fprintf(w, `{"sub":"123","preferred_username":"oidc_user","email":"example@example.com","sftpgo_role":"admin"}`)
+				return
+			}
+			fmt.Fprintf(w, `{"sub":"123","preferred_username":"oidc_user","email":"example@example.com","email_verified":true,"sftpgo_role":"admin"}`)
+		})
 		http.HandleFunc("/auth/realms/sftpgo/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprintf(w, `{"issuer":"http://127.0.0.1:11111/auth/realms/sftpgo","authorization_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo/protocol/openid-connect/auth","token_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo/protocol/openid-connect/token","introspection_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo/protocol/openid-connect/token/introspect","userinfo_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo/protocol/openid-connect/userinfo","end_session_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo/protocol/openid-connect/logout","frontchannel_logout_session_supported":true,"frontchannel_logout_supported":true,"jwks_uri":"http://127.0.0.1:11111/auth/realms/sftpgo/protocol/openid-connect/certs","check_session_iframe":"http://127.0.0.1:11111/auth/realms/sftpgo/protocol/openid-connect/login-status-iframe.html","grant_types_supported":["authorization_code","implicit","refresh_token","password","client_credentials","urn:ietf:params:oauth:grant-type:device_code","urn:openid:params:grant-type:ciba"],"response_types_supported":["code","none","id_token","token","id_token token","code id_token","code token","code id_token token"],"subject_types_supported":["public","pairwise"],"id_token_signing_alg_values_supported":["PS384","ES384","RS384","HS256","HS512","ES256","RS256","HS384","ES512","PS256","PS512","RS512"],"id_token_encryption_alg_values_supported":["RSA-OAEP","RSA-OAEP-256","RSA1_5"],"id_token_encryption_enc_values_supported":["A256GCM","A192GCM","A128GCM","A128CBC-HS256","A192CBC-HS384","A256CBC-HS512"],"userinfo_signing_alg_values_supported":["PS384","ES384","RS384","HS256","HS512","ES256","RS256","HS384","ES512","PS256","PS512","RS512","none"],"request_object_signing_alg_values_supported":["PS384","ES384","RS384","HS256","HS512","ES256","RS256","HS384","ES512","PS256","PS512","RS512","none"],"request_object_encryption_alg_values_supported":["RSA-OAEP","RSA-OAEP-256","RSA1_5"],"request_object_encryption_enc_values_supported":["A256GCM","A192GCM","A128GCM","A128CBC-HS256","A192CBC-HS384","A256CBC-HS512"],"response_modes_supported":["query","fragment","form_post","query.jwt","fragment.jwt","form_post.jwt","jwt"],"registration_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo/clients-registrations/openid-connect","token_endpoint_auth_methods_supported":["private_key_jwt","client_secret_basic","client_secret_post","tls_client_auth","client_secret_jwt"],"token_endpoint_auth_signing_alg_values_supported":["PS384","ES384","RS384","HS256","HS512","ES256","RS256","HS384","ES512","PS256","PS512","RS512"],"introspection_endpoint_auth_methods_supported":["private_key_jwt","client_secret_basic","client_secret_post","tls_client_auth","client_secret_jwt"],"introspection_endpoint_auth_signing_alg_values_supported":["PS384","ES384","RS384","HS256","HS512","ES256","RS256","HS384","ES512","PS256","PS512","RS512"],"authorization_signing_alg_values_supported":["PS384","ES384","RS384","HS256","HS512","ES256","RS256","HS384","ES512","PS256","PS512","RS512"],"authorization_encryption_alg_values_supported":["RSA-OAEP","RSA-OAEP-256","RSA1_5"],"authorization_encryption_enc_values_supported":["A256GCM","A192GCM","A128GCM","A128CBC-HS256","A192CBC-HS384","A256CBC-HS512"],"claims_supported":["aud","sub","iss","auth_time","name","given_name","family_name","preferred_username","email","acr"],"claim_types_supported":["normal"],"claims_parameter_supported":true,"scopes_supported":["openid","phone","email","web-origins","offline_access","microprofile-jwt","profile","address","roles"],"request_parameter_supported":true,"request_uri_parameter_supported":true,"require_request_uri_registration":true,"code_challenge_methods_supported":["plain","S256"],"tls_client_certificate_bound_access_tokens":true,"revocation_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo/protocol/openid-connect/revoke","revocation_endpoint_auth_methods_supported":["private_key_jwt","client_secret_basic","client_secret_post","tls_client_auth","client_secret_jwt"],"revocation_endpoint_auth_signing_alg_values_supported":["PS384","ES384","RS384","HS256","HS512","ES256","RS256","HS384","ES512","PS256","PS512","RS512"],"backchannel_logout_supported":true,"backchannel_logout_session_supported":true,"device_authorization_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo/protocol/openid-connect/auth/device","backchannel_token_delivery_modes_supported":["poll","ping"],"backchannel_authentication_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo/protocol/openid-connect/ext/ciba/auth","backchannel_authentication_request_signing_alg_values_supported":["PS384","ES384","RS384","ES256","RS256","ES512","PS256","PS512","RS512"],"require_pushed_authorization_requests":false,"pushed_authorization_request_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo/protocol/openid-connect/ext/par/request","mtls_endpoint_aliases":{"token_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo/protocol/openid-connect/token","revocation_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo/protocol/openid-connect/revoke","introspection_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo/protocol/openid-connect/token/introspect","device_authorization_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo/protocol/openid-connect/auth/device","registration_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo/clients-registrations/openid-connect","userinfo_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo/protocol/openid-connect/userinfo","pushed_authorization_request_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo/protocol/openid-connect/ext/par/request","backchannel_authentication_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo/protocol/openid-connect/ext/ciba/auth"}}`)
+		})
+		// realm without a userinfo endpoint
+		http.HandleFunc("/auth/realms/sftpgo2/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"issuer":"http://127.0.0.1:11111/auth/realms/sftpgo2","authorization_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo2/protocol/openid-connect/auth","token_endpoint":"http://127.0.0.1:11111/auth/realms/sftpgo2/protocol/openid-connect/token","jwks_uri":"http://127.0.0.1:11111/auth/realms/sftpgo2/protocol/openid-connect/certs","response_types_supported":["code"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["RS256"]}`)
 		})
 		http.HandleFunc("/404", func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
@@ -28569,12 +31187,45 @@ func waitTCPListening(address string) {
 	}
 }
 
+type resetCodeCapture struct {
+	sync.RWMutex
+	code string
+}
+
+func (c *resetCodeCapture) set(code string) {
+	c.Lock()
+	defer c.Unlock()
+
+	c.code = code
+}
+
+func (c *resetCodeCapture) reset() {
+	c.set("")
+}
+
+func (c *resetCodeCapture) get() string {
+	c.RLock()
+	defer c.RUnlock()
+
+	return c.code
+}
+
+func (c *resetCodeCapture) wait() string {
+	for range 50 {
+		if code := c.get(); code != "" {
+			return code
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return c.get()
+}
+
 func startSMTPServer() {
 	go func() {
 		if err := smtpd.ListenAndServe(smtpServerAddr, func(_ net.Addr, _ string, _ []string, data []byte) error {
 			re := regexp.MustCompile(`code is ".*?"`)
 			code := strings.TrimPrefix(string(re.Find(data)), "code is ")
-			lastResetCode = strings.ReplaceAll(code, "\"", "")
+			lastResetCode.set(strings.ReplaceAll(code, "\"", ""))
 			return nil
 		}, "SFTPGo test", "localhost"); err != nil {
 			logger.ErrorToConsole("could not start SMTP server: %v", err)
@@ -28920,6 +31571,22 @@ func getJWTAPIUserTokenFromTestServer(username, password string) (string, error)
 	return responseHolder["access_token"].(string), nil
 }
 
+func getJWTAPIUserTokenFromTestServerWithAddr(username, password, remoteAddr string) (string, error) {
+	req, _ := http.NewRequest(http.MethodGet, userTokenPath, nil)
+	req.RemoteAddr = remoteAddr
+	req.SetBasicAuth(username, password)
+	rr := executeRequest(req)
+	if rr.Code != http.StatusOK {
+		return "", fmt.Errorf("unexpected status code %v", rr.Code)
+	}
+	responseHolder := make(map[string]any)
+	err := render.DecodeJSON(rr.Body, &responseHolder)
+	if err != nil {
+		return "", err
+	}
+	return responseHolder["access_token"].(string), nil
+}
+
 func getJWTWebToken(username, password string) (string, error) {
 	loginCookie, csrfToken, err := getCSRFToken(httpBaseURL + webLoginPath)
 	if err != nil {
@@ -29065,7 +31732,7 @@ func createTestFile(path string, size int64) error {
 
 func getExitCodeScriptContent(exitCode int) []byte {
 	content := []byte("#!/bin/sh\n\n")
-	content = append(content, []byte(fmt.Sprintf("exit %v", exitCode))...)
+	content = append(content, fmt.Appendf(nil, "exit %v", exitCode)...)
 	return content
 }
 
@@ -29122,8 +31789,8 @@ func createTestPNG(name string, width, height int, imgColor color.Color) error {
 	upLeft := image.Point{0, 0}
 	lowRight := image.Point{width, height}
 	img := image.NewRGBA(image.Rectangle{upLeft, lowRight})
-	for x := 0; x < width; x++ {
-		for y := 0; y < height; y++ {
+	for x := range width {
+		for y := range height {
 			img.Set(x, y, imgColor)
 		}
 	}
@@ -29140,7 +31807,7 @@ func BenchmarkSecretDecryption(b *testing.B) {
 	s.SetAdditionalData("username")
 	err := s.Encrypt()
 	require.NoError(b, err)
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		err = s.Clone().Decrypt()
 		require.NoError(b, err)
 	}
@@ -29380,3 +32047,14 @@ func TestSelfUpdateRefusesStaleSnapshot(t *testing.T) {
 	_, err = httpdtest.RemoveAdmin(admin, http.StatusOK)
 	assert.NoError(t, err)
 }
+<<<<<<< HEAD
+=======
+
+func getMaxQuotaFiles() int {
+	switch config.GetProviderConf().Driver {
+	case dataprovider.MySQLDataProviderName, dataprovider.PGSQLDataProviderName:
+		return math.MaxInt32
+	}
+	return math.MaxInt
+}
+>>>>>>> refs/upstream-tags/v2.8.0

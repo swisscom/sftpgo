@@ -37,6 +37,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/mail"
 	"net/netip"
 	"net/url"
 	"os"
@@ -48,6 +49,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/google/uuid"
@@ -61,6 +63,11 @@ const (
 	logSender    = "util"
 	osWindows    = "windows"
 	pubKeySuffix = ".pub"
+	// MaxNameLength is the maximum length for names such as usernames and folder names
+	MaxNameLength = 255
+	// MaxPathLength is the maximum length for virtual paths, as PATH_MAX
+	MaxPathLength  = 4096
+	maxEmailLength = 254
 )
 
 var (
@@ -157,7 +164,7 @@ func SanitizeCSVRow(row []string) []string {
 // IsStringPrefixInSlice searches a string prefix in a slice and returns true
 // if a matching prefix is found
 func IsStringPrefixInSlice(obj string, list []string) bool {
-	for i := 0; i < len(list); i++ {
+	for i := range list {
 		if strings.HasPrefix(obj, list[i]) {
 			return true
 		}
@@ -185,6 +192,54 @@ func RemoveDuplicates(obj []string, trim bool) []string {
 	return obj[:validIdx]
 }
 
+// IsASCII reports whether s holds only ASCII characters.
+func IsASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// EqualFoldASCII reports whether a and b are equal ignoring the letter case of
+// ASCII letters only: other characters must be equal as written.
+func EqualFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+// FoldASCII returns s with the ASCII letters in lowercase, other characters
+// are unchanged.
+func FoldASCII(s string) string {
+	for i := range len(s) {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if b[j] >= 'A' && b[j] <= 'Z' {
+					b[j] += 'a' - 'A'
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
 // IsNameValid validates that a name/username contains only safe characters.
 // Since names can be used within filesystem paths, only a restricted character
 // set is permitted. Unicode control (Cc), format (Cf) and line/paragraph
@@ -192,10 +247,17 @@ func RemoveDuplicates(obj []string, trim bool) []string {
 // newline-like codepoints, are rejected to prevent invisible, visually
 // confusable names and log injection.
 func IsNameValid(name string) bool {
+<<<<<<< HEAD
 	if name == "" {
 		return false
 	}
 	if len(name) > 255 {
+=======
+	if name == "" || !utf8.ValidString(name) {
+		return false
+	}
+	if len(name) > MaxNameLength {
+>>>>>>> refs/upstream-tags/v2.8.0
 		return false
 	}
 	for _, r := range name {
@@ -216,7 +278,7 @@ func IsNameValid(name string) bool {
 	}
 
 	upperName := strings.ToUpper(name)
-	baseName := strings.Split(upperName, ".")[0]
+	baseName, _, _ := strings.Cut(upperName, ".")
 
 	switch baseName {
 	case "CON", "PRN", "AUX", "NUL",
@@ -239,7 +301,7 @@ func GetTimeAsMsSinceEpoch(t time.Time) int64 {
 
 // GetTimeFromMsecSinceEpoch return a time struct from a unix timestamp with millisecond precision
 func GetTimeFromMsecSinceEpoch(msec int64) time.Time {
-	return time.Unix(0, msec*1000000)
+	return time.UnixMilli(msec)
 }
 
 // GetDurationAsString returns a string representation for a time.Duration
@@ -364,14 +426,23 @@ func StringToBytes(s string) []byte {
 	return unsafe.Slice(unsafe.StringData(s), len(s))
 }
 
-// GetIPFromRemoteAddress returns the IP from the remote address.
+// GetIPFromRemoteAddress returns the IP from the remote address, without the
+// port and the IPv6 zone, if any.
 // If the given remote address cannot be parsed it will be returned unchanged
 func GetIPFromRemoteAddress(remoteAddress string) string {
-	ip, _, err := net.SplitHostPort(remoteAddress)
-	if err == nil {
-		return ip
+	ip := remoteAddress
+	if strings.HasPrefix(ip, "[") {
+		if idx := strings.Index(ip, "]:"); idx >= 0 {
+			ip = ip[1:idx]
+		} else if strings.HasSuffix(ip, "]") {
+			ip = ip[1 : len(ip)-1]
+		}
+	} else if idx := strings.IndexByte(ip, ':'); idx >= 0 && strings.IndexByte(ip[idx+1:], ':') < 0 {
+		ip = ip[:idx]
 	}
-	return remoteAddress
+	// IPv6 link-local addresses include the zone, for example "fe80::1%eth0"
+	ip, _, _ = strings.Cut(ip, "%")
+	return ip
 }
 
 // GetIPFromNetAddr returns the IP from the network address
@@ -379,11 +450,7 @@ func GetIPFromNetAddr(upstream net.Addr) (net.IP, error) {
 	if upstream == nil {
 		return nil, errors.New("invalid address")
 	}
-	upstreamString, _, err := net.SplitHostPort(upstream.String())
-	if err != nil {
-		return nil, err
-	}
-
+	upstreamString := GetIPFromRemoteAddress(upstream.String())
 	upstreamIP := net.ParseIP(upstreamString)
 	if upstreamIP == nil {
 		return nil, fmt.Errorf("invalid IP address: %q", upstreamString)
@@ -560,8 +627,18 @@ func GetDirsForVirtualPath(virtualPath string) []string {
 		}
 	}
 	dirsForPath := []string{virtualPath}
+	if virtualPath == "/" {
+		return dirsForPath
+	}
+	// path.Dir cleans the whole path, call it once and then trim the last element
+	virtualPath = path.Dir(virtualPath)
+	dirsForPath = append(dirsForPath, virtualPath)
 	for virtualPath != "/" {
-		virtualPath = path.Dir(virtualPath)
+		if idx := strings.LastIndexByte(virtualPath, '/'); idx > 0 {
+			virtualPath = virtualPath[:idx]
+		} else {
+			virtualPath = "/"
+		}
 		dirsForPath = append(dirsForPath, virtualPath)
 	}
 	return dirsForPath
@@ -746,7 +823,7 @@ func EncodeTLSCertToPem(tlsCert *x509.Certificate) (string, error) {
 		Type:  "CERTIFICATE",
 		Bytes: tlsCert.Raw,
 	}
-	return BytesToString(pem.EncodeToMemory(&publicKeyBlock)), nil
+	return string(pem.EncodeToMemory(&publicKeyBlock)), nil
 }
 
 // CheckTCP4Port quits the app if bind on the given IPv4 port fails.
@@ -790,7 +867,7 @@ func GetSSHPublicKeyAsString(pubKey []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return BytesToString(ssh.MarshalAuthorizedKey(k)), nil
+	return string(ssh.MarshalAuthorizedKey(k)), nil
 }
 
 // GetRealIP returns the ip address as result of parsing the specified
@@ -891,7 +968,11 @@ func GetTLSVersion(val int) uint16 {
 
 // IsEmailValid returns true if the specified email address is valid
 func IsEmailValid(email string) bool {
-	return emailRegex.MatchString(email)
+	if len(email) > maxEmailLength || !emailRegex.MatchString(email) {
+		return false
+	}
+	_, err := mail.ParseAddress(email)
+	return err == nil
 }
 
 // SanitizeDomain return the specified domain name in a form suitable to save as file
@@ -963,7 +1044,7 @@ func JSONEscape(val string) string {
 	if err != nil {
 		return ""
 	}
-	return BytesToString(b[1 : len(b)-1])
+	return string(b[1 : len(b)-1])
 }
 
 // ReadConfigFromFile reads a configuration parameter from the specified file
@@ -984,7 +1065,19 @@ func ReadConfigFromFile(name, configDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(BytesToString(val)), nil
+	return strings.TrimSpace(string(val)), nil
+}
+
+// ResolveConfigValue returns the content of the file at filePath if filePath
+// is non-empty, otherwise it returns value unchanged. This is typically used
+// to allow sensitive configuration values (passwords, secrets) to be loaded
+// from a file (e.g. a Docker/Kubernetes secret mount) instead of being
+// provided inline.
+func ResolveConfigValue(value, filePath, configDir string) (string, error) {
+	if filePath == "" {
+		return value, nil
+	}
+	return ReadConfigFromFile(filePath, configDir)
 }
 
 // SlicesEqual checks if the provided slices contain the same elements,

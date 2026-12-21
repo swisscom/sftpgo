@@ -211,7 +211,8 @@ type profilePage struct {
 
 type changePasswordPage struct {
 	basePage
-	Error *util.I18nError
+	Error          *util.I18nError
+	RequiredAction *util.I18nError
 }
 
 type mfaPage struct {
@@ -223,6 +224,7 @@ type mfaPage struct {
 	SaveTOTPURL      string
 	RecCodesURL      string
 	RequireTwoFactor bool
+	RequiredAction   *util.I18nError
 }
 
 type maintenancePage struct {
@@ -793,6 +795,12 @@ func (s *httpdServer) renderMFAPage(w http.ResponseWriter, r *http.Request) {
 	}
 	data.TOTPConfig = admin.Filters.TOTPConfig
 	data.RequireTwoFactor = admin.Filters.RequireTwoFactor
+	if claims, claimsErr := jwt.FromContext(r.Context()); claimsErr == nil && claims.MustSetTwoFactorAuth {
+		data.RequiredAction = util.NewI18nError(
+			util.NewGenericError("Two-factor authentication setup required"),
+			util.I18nError2FARequiredGeneric,
+		)
+	}
 	renderAdminTemplate(w, templateMFA, data)
 }
 
@@ -818,7 +826,12 @@ func (s *httpdServer) renderChangePasswordPage(w http.ResponseWriter, r *http.Re
 		basePage: s.getBasePageData(util.I18nChangePwdTitle, webChangeAdminPwdPath, w, r),
 		Error:    err,
 	}
-
+	if claims, claimsErr := jwt.FromContext(r.Context()); claimsErr == nil && claims.MustChangePassword {
+		data.RequiredAction = util.NewI18nError(
+			util.NewGenericError("Password change required"),
+			util.I18nErrorChangePwdRequired,
+		)
+	}
 	renderAdminTemplate(w, templateChangePwd, data)
 }
 
@@ -1179,7 +1192,7 @@ func (s *httpdServer) renderFolderPage(w http.ResponseWriter, r *http.Request, f
 
 func getFoldersForTemplate(r *http.Request) []string {
 	var res []string
-	for k := range r.Form {
+	for _, k := range sortedRepeaterKeys(r.Form) {
 		if hasPrefixAndSuffix(k, "template_folders[", "][tpl_foldername]") {
 			r.Form.Add("tpl_foldername", r.Form.Get(k))
 		}
@@ -1242,6 +1255,7 @@ func getVirtualFoldersFromPostFields(r *http.Request) []vfs.VirtualFolder {
 	folderNames := r.Form["vfolder_name"]
 	folderQuotaSizes := r.Form["vfolder_quota_size"]
 	folderQuotaFiles := r.Form["vfolder_quota_files"]
+	folderSubpaths := r.Form["vfolder_subpath"]
 	for idx, p := range folderPaths {
 		name := ""
 		if len(folderNames) > idx {
@@ -1267,6 +1281,9 @@ func getVirtualFoldersFromPostFields(r *http.Request) []vfs.VirtualFolder {
 				if err == nil {
 					vfolder.QuotaFiles = quotaFiles
 				}
+			}
+			if len(folderSubpaths) > idx {
+				vfolder.Subpath = folderSubpaths[idx]
 			}
 			virtualFolders = append(virtualFolders, vfolder)
 		}
@@ -1386,14 +1403,14 @@ func getFilePatternsFromPostField(r *http.Request) []sdk.PatternsFilter {
 
 	for idx := range patternPaths {
 		p := patternPaths[idx]
-		filters := strings.ReplaceAll(patterns[idx], " ", "")
+		filters := getSliceFromDelimitedValues(patterns[idx], ",")
 		patternType := patternTypes[idx]
 		patternPolicy := policies[idx]
-		if p != "" && filters != "" {
+		if p != "" && len(filters) > 0 {
 			if patternType == "allowed" {
-				allowedPatterns[p] = append(allowedPatterns[p], strings.Split(filters, ",")...)
+				allowedPatterns[p] = append(allowedPatterns[p], filters...)
 			} else {
-				deniedPatterns[p] = append(deniedPatterns[p], strings.Split(filters, ",")...)
+				deniedPatterns[p] = append(deniedPatterns[p], filters...)
 			}
 			if patternPolicy != "" && patternPolicy != "0" {
 				patternPolicies[p] = patternPolicy
@@ -1549,7 +1566,7 @@ func getS3Config(r *http.Request) (vfs.S3FsConfig, error) {
 	config.Endpoint = strings.TrimSpace(r.Form.Get("s3_endpoint"))
 	config.StorageClass = strings.TrimSpace(r.Form.Get("s3_storage_class"))
 	config.ACL = strings.TrimSpace(r.Form.Get("s3_acl"))
-	config.KeyPrefix = strings.TrimSpace(strings.TrimPrefix(r.Form.Get("s3_key_prefix"), "/"))
+	config.KeyPrefix = strings.TrimSpace(r.Form.Get("s3_key_prefix"))
 	config.UploadPartSize, err = strconv.ParseInt(r.Form.Get("s3_upload_part_size"), 10, 64)
 	if err != nil {
 		return config, fmt.Errorf("invalid s3 upload part size: %w", err)
@@ -1586,7 +1603,7 @@ func getGCSConfig(r *http.Request) (vfs.GCSFsConfig, error) {
 	config.Bucket = strings.TrimSpace(r.Form.Get("gcs_bucket"))
 	config.StorageClass = strings.TrimSpace(r.Form.Get("gcs_storage_class"))
 	config.ACL = strings.TrimSpace(r.Form.Get("gcs_acl"))
-	config.KeyPrefix = strings.TrimSpace(strings.TrimPrefix(r.Form.Get("gcs_key_prefix"), "/"))
+	config.KeyPrefix = strings.TrimSpace(r.Form.Get("gcs_key_prefix"))
 	uploadPartSize, err := strconv.ParseInt(r.Form.Get("gcs_upload_part_size"), 10, 64)
 	if err == nil {
 		config.UploadPartSize = uploadPartSize
@@ -1616,7 +1633,7 @@ func getGCSConfig(r *http.Request) (vfs.GCSFsConfig, error) {
 		}
 		return config, err
 	}
-	config.Credentials = kms.NewPlainSecret(util.BytesToString(fileBytes))
+	config.Credentials = kms.NewPlainSecret(string(fileBytes))
 	config.AutomaticCredentials = 0
 	return config, err
 }
@@ -1668,7 +1685,7 @@ func getAzureConfig(r *http.Request) (vfs.AzBlobFsConfig, error) {
 	config.AccountKey = getSecretFromFormField(r, "az_account_key")
 	config.SASURL = getSecretFromFormField(r, "az_sas_url")
 	config.Endpoint = strings.TrimSpace(r.Form.Get("az_endpoint"))
-	config.KeyPrefix = strings.TrimSpace(strings.TrimPrefix(r.Form.Get("az_key_prefix"), "/"))
+	config.KeyPrefix = strings.TrimSpace(r.Form.Get("az_key_prefix"))
 	config.AccessTier = strings.TrimSpace(r.Form.Get("az_access_tier"))
 	config.UseEmulator = r.Form.Get("az_use_emulator") != ""
 	config.UploadPartSize, err = strconv.ParseInt(r.Form.Get("az_upload_part_size"), 10, 64)
@@ -1798,7 +1815,7 @@ func getAdminFromPostFields(r *http.Request) (dataprovider.Admin, error) {
 		}
 		admin.Filters.Preferences.DefaultUsersExpiration = defaultUsersExpiration
 	}
-	for k := range r.Form {
+	for _, k := range sortedRepeaterKeys(r.Form) {
 		if hasPrefixAndSuffix(k, "groups[", "][group]") {
 			groupName := strings.TrimSpace(r.Form.Get(k))
 			if groupName != "" {
@@ -1829,7 +1846,20 @@ func replacePlaceholders(field string, replacements map[string]string) string {
 	return field
 }
 
-func getFolderFromTemplate(folder vfs.BaseVirtualFolder, name string) vfs.BaseVirtualFolder {
+func checkTemplateNameLength(name string) error {
+	if len(name) > util.MaxNameLength {
+		return util.NewI18nError(
+			util.NewValidationError(fmt.Sprintf("the name cannot be longer than %d characters", util.MaxNameLength)),
+			util.I18nErrorInvalidInput,
+		)
+	}
+	return nil
+}
+
+func getFolderFromTemplate(folder vfs.BaseVirtualFolder, name string) (vfs.BaseVirtualFolder, error) {
+	if err := checkTemplateNameLength(name); err != nil {
+		return folder, err
+	}
 	folder.Name = name
 	replacements := make(map[string]string)
 	replacements["%name%"] = folder.Name
@@ -1851,7 +1881,7 @@ func getFolderFromTemplate(folder vfs.BaseVirtualFolder, name string) vfs.BaseVi
 		folder.FsConfig.HTTPConfig = getHTTPFsFromTemplate(folder.FsConfig.HTTPConfig, replacements)
 	}
 
-	return folder
+	return folder, nil
 }
 
 func getCryptFsFromTemplate(fsConfig vfs.CryptFsConfig, replacements map[string]string) vfs.CryptFsConfig {
@@ -1908,7 +1938,10 @@ func getHTTPFsFromTemplate(fsConfig vfs.HTTPFsConfig, replacements map[string]st
 	return fsConfig
 }
 
-func getUserFromTemplate(user dataprovider.User, template userTemplateFields) dataprovider.User {
+func getUserFromTemplate(user dataprovider.User, template userTemplateFields) (dataprovider.User, error) {
+	if err := checkTemplateNameLength(template.Username); err != nil {
+		return user, err
+	}
 	user.Username = template.Username
 	user.Password = template.Password
 	user.PublicKeys = template.PublicKeys
@@ -1917,6 +1950,9 @@ func getUserFromTemplate(user dataprovider.User, template userTemplateFields) da
 	replacements["%username%"] = user.Username
 	if user.Password != "" && !user.IsPasswordHashed() {
 		user.Password = replacePlaceholders(user.Password, replacements)
+		if err := dataprovider.ValidatePasswordLength(user.Password); err != nil {
+			return user, err
+		}
 		replacements["%password%"] = user.Password
 	}
 
@@ -1925,11 +1961,13 @@ func getUserFromTemplate(user dataprovider.User, template userTemplateFields) da
 	for _, vfolder := range user.VirtualFolders {
 		vfolder.Name = replacePlaceholders(vfolder.Name, replacements)
 		vfolder.VirtualPath = replacePlaceholders(vfolder.VirtualPath, replacements)
+		vfolder.Subpath = replacePlaceholders(vfolder.Subpath, replacements)
 		vfolders = append(vfolders, vfolder)
 	}
 	user.VirtualFolders = vfolders
-	user.Description = replacePlaceholders(user.Description, replacements)
-	user.AdditionalInfo = replacePlaceholders(user.AdditionalInfo, replacements)
+	infoReplacements := map[string]string{"%username%": user.Username}
+	user.Description = replacePlaceholders(user.Description, infoReplacements)
+	user.AdditionalInfo = replacePlaceholders(user.AdditionalInfo, infoReplacements)
 	user.Filters.StartDirectory = replacePlaceholders(user.Filters.StartDirectory, replacements)
 
 	switch user.FsConfig.Provider {
@@ -1947,7 +1985,7 @@ func getUserFromTemplate(user dataprovider.User, template userTemplateFields) da
 		user.FsConfig.HTTPConfig = getHTTPFsFromTemplate(user.FsConfig.HTTPConfig, replacements)
 	}
 
-	return user
+	return user, nil
 }
 
 func getTransferLimits(r *http.Request) (int64, int64, int64, error) {
@@ -1979,7 +2017,7 @@ func getQuotaLimits(r *http.Request) (int64, int, error) {
 }
 
 func updateRepeaterFormFields(r *http.Request) {
-	for k := range r.Form {
+	for _, k := range sortedRepeaterKeys(r.Form) {
 		if hasPrefixAndSuffix(k, "public_keys[", "][public_key]") {
 			key := r.Form.Get(k)
 			if strings.TrimSpace(key) != "" {
@@ -2007,6 +2045,7 @@ func updateRepeaterFormFields(r *http.Request) {
 			r.Form.Add("vfolder_name", strings.TrimSpace(r.Form.Get(base+"[vfolder_name]")))
 			r.Form.Add("vfolder_quota_files", strings.TrimSpace(r.Form.Get(base+"[vfolder_quota_files]")))
 			r.Form.Add("vfolder_quota_size", strings.TrimSpace(r.Form.Get(base+"[vfolder_quota_size]")))
+			r.Form.Add("vfolder_subpath", strings.TrimSpace(r.Form.Get(base+"[vfolder_subpath]")))
 			continue
 		}
 		if hasPrefixAndSuffix(k, "directory_permissions[", "][sub_perm_path]") {
@@ -2320,7 +2359,7 @@ func getHTTPPartsFromPostFields(r *http.Request) []dataprovider.HTTPPart {
 }
 
 func updateRepeaterFormActionFields(r *http.Request) {
-	for k := range r.Form {
+	for _, k := range sortedRepeaterKeys(r.Form) {
 		if hasPrefixAndSuffix(k, "http_headers[", "][http_header_key]") {
 			base, _ := strings.CutSuffix(k, "[http_header_key]")
 			r.Form.Add("http_header_key", strings.TrimSpace(r.Form.Get(k)))
@@ -2633,7 +2672,7 @@ func getEventRuleActionsFromPostFields(r *http.Request) []dataprovider.EventActi
 }
 
 func updateRepeaterFormRuleFields(r *http.Request) {
-	for k := range r.Form {
+	for _, k := range sortedRepeaterKeys(r.Form) {
 		if hasPrefixAndSuffix(k, "schedules[", "][schedule_hour]") {
 			base, _ := strings.CutSuffix(k, "[schedule_hour]")
 			r.Form.Add("schedule_hour", strings.TrimSpace(r.Form.Get(k)))
@@ -2991,6 +3030,19 @@ func (s *httpdServer) handleWebMaintenance(w http.ResponseWriter, r *http.Reques
 	s.renderMaintenancePage(w, r, nil)
 }
 
+func (s *httpdServer) handleWebBackup(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestSize)
+	if err := r.ParseForm(); err != nil {
+		s.renderBadRequestPage(w, r, util.NewI18nError(err, util.I18nErrorInvalidForm))
+		return
+	}
+	if err := verifyCSRFToken(r, s.csrfTokenAuth); err != nil {
+		s.renderForbiddenPage(w, r, util.NewI18nError(err, util.I18nErrorInvalidCSRF))
+		return
+	}
+	dumpDataWithParams(w, r, r.Form)
+}
+
 func (s *httpdServer) handleWebRestore(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, MaxRestoreSize)
 	claims, err := jwt.FromContext(r.Context())
@@ -3073,7 +3125,12 @@ func (s *httpdServer) handleGetWebAdmins(w http.ResponseWriter, r *http.Request)
 
 func (s *httpdServer) handleWebAdminSetupGet(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBodySize)
-	if dataprovider.HasAdmin() {
+	hasAdmin, err := dataprovider.HasAdmin()
+	if err != nil {
+		s.renderInternalServerErrorPage(w, r, err)
+		return
+	}
+	if hasAdmin {
 		http.Redirect(w, r, webAdminLoginPath, http.StatusFound)
 		return
 	}
@@ -3126,6 +3183,10 @@ func (s *httpdServer) handleWebAddAdminPost(w http.ResponseWriter, r *http.Reque
 		s.renderForbiddenPage(w, r, util.NewI18nError(err, util.I18nErrorInvalidCSRF))
 		return
 	}
+	admin.Filters.RecoveryCodes = nil
+	admin.Filters.TOTPConfig = dataprovider.AdminTOTPConfig{
+		Enabled: false,
+	}
 	err = dataprovider.AddAdmin(&admin, claims.Username, ipAddr, claims.Role)
 	if err != nil {
 		s.renderAddUpdateAdminPage(w, r, &admin, err, true)
@@ -3170,7 +3231,11 @@ func (s *httpdServer) handleWebUpdateAdminPost(w http.ResponseWriter, r *http.Re
 		return
 	}
 	executor := claims.Username
+<<<<<<< HEAD
 	if username == claims.Username {
+=======
+	if admin.Username == claims.Username {
+>>>>>>> refs/upstream-tags/v2.8.0
 		executor = dataprovider.ActionExecutorSelf
 		updatedAdmin.UpdatedAt = admin.UpdatedAt
 		if !util.SlicesEqual(admin.Permissions, updatedAdmin.Permissions) {
@@ -3296,19 +3361,8 @@ func (s *httpdServer) handleWebTemplateFolderPost(w http.ResponseWriter, r *http
 	}
 	templateFolder.FsConfig = fsConfig
 
-	var dump dataprovider.BackupData
-
 	foldersFields := getFoldersForTemplate(r)
-	for _, tmpl := range foldersFields {
-		f := getFolderFromTemplate(templateFolder, tmpl)
-		if err := dataprovider.ValidateFolder(&f); err != nil {
-			s.renderMessagePage(w, r, util.I18nTemplateFolderTitle, http.StatusBadRequest, err, "")
-			return
-		}
-		dump.Folders = append(dump.Folders, f)
-	}
-
-	if len(dump.Folders) == 0 {
+	if len(foldersFields) == 0 {
 		s.renderMessagePage(w, r, util.I18nTemplateFolderTitle, http.StatusBadRequest,
 			util.NewI18nError(
 				errors.New("no valid folder defined, unable to complete the requested action"),
@@ -3316,9 +3370,20 @@ func (s *httpdServer) handleWebTemplateFolderPost(w http.ResponseWriter, r *http
 			), "")
 		return
 	}
-	if err = RestoreFolders(dump.Folders, "", 1, 0, claims.Username, ipAddr, claims.Role); err != nil {
-		s.renderMessagePage(w, r, util.I18nTemplateFolderTitle, getRespStatus(err), err, "")
-		return
+	for _, tmpl := range foldersFields {
+		f, err := getFolderFromTemplate(templateFolder, tmpl)
+		if err != nil {
+			s.renderMessagePage(w, r, util.I18nTemplateFolderTitle, http.StatusBadRequest, err, "")
+			return
+		}
+		if err := dataprovider.ValidateFolder(&f); err != nil {
+			s.renderMessagePage(w, r, util.I18nTemplateFolderTitle, http.StatusBadRequest, err, "")
+			return
+		}
+		if err := RestoreFolders([]vfs.BaseVirtualFolder{f}, "", 1, 0, claims.Username, ipAddr, claims.Role); err != nil {
+			s.renderMessagePage(w, r, util.I18nTemplateFolderTitle, getRespStatus(err), err, "")
+			return
+		}
 	}
 	http.Redirect(w, r, webFoldersPath, http.StatusSeeOther)
 }
@@ -3381,22 +3446,8 @@ func (s *httpdServer) handleWebTemplateUserPost(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	var dump dataprovider.BackupData
-
 	userTmplFields := getUsersForTemplate(r)
-	for _, tmpl := range userTmplFields {
-		u := getUserFromTemplate(templateUser, tmpl)
-		if err := dataprovider.ValidateUser(&u); err != nil {
-			s.renderMessagePage(w, r, util.I18nTemplateUserTitle, http.StatusBadRequest, err, "")
-			return
-		}
-		if claims.Role != "" {
-			u.Role = claims.Role
-		}
-		dump.Users = append(dump.Users, u)
-	}
-
-	if len(dump.Users) == 0 {
+	if len(userTmplFields) == 0 {
 		s.renderMessagePage(w, r, util.I18nTemplateUserTitle,
 			http.StatusBadRequest, util.NewI18nError(
 				errors.New("no valid user defined, unable to complete the requested action"),
@@ -3404,9 +3455,27 @@ func (s *httpdServer) handleWebTemplateUserPost(w http.ResponseWriter, r *http.R
 			), "")
 		return
 	}
-	if err = RestoreUsers(dump.Users, "", 1, 0, claims.Username, ipAddr, claims.Role); err != nil {
-		s.renderMessagePage(w, r, util.I18nTemplateUserTitle, getRespStatus(err), err, "")
-		return
+	for _, tmpl := range userTmplFields {
+		u, err := getUserFromTemplate(templateUser, tmpl)
+		if err != nil {
+			s.renderMessagePage(w, r, util.I18nTemplateUserTitle, http.StatusBadRequest, err, "")
+			return
+		}
+		if err := checkPasswordHashImport(claims, u.IsPasswordHashed()); err != nil {
+			s.renderMessagePage(w, r, util.I18nTemplateUserTitle, http.StatusBadRequest, err, "")
+			return
+		}
+		if err := dataprovider.ValidateUser(&u); err != nil {
+			s.renderMessagePage(w, r, util.I18nTemplateUserTitle, http.StatusBadRequest, err, "")
+			return
+		}
+		if claims.Role != "" {
+			u.Role = claims.Role
+		}
+		if err := RestoreUsers([]dataprovider.User{u}, "", 1, 0, claims.Username, ipAddr, claims.Role); err != nil {
+			s.renderMessagePage(w, r, util.I18nTemplateUserTitle, getRespStatus(err), err, "")
+			return
+		}
 	}
 	http.Redirect(w, r, webUsersPath, http.StatusSeeOther)
 }
@@ -3466,12 +3535,20 @@ func (s *httpdServer) handleWebAddUserPost(w http.ResponseWriter, r *http.Reques
 		s.renderForbiddenPage(w, r, util.NewI18nError(err, util.I18nErrorInvalidCSRF))
 		return
 	}
-	user = getUserFromTemplate(user, userTemplateFields{
+	user, err = getUserFromTemplate(user, userTemplateFields{
 		Username:         user.Username,
 		Password:         user.Password,
 		PublicKeys:       user.PublicKeys,
 		RequirePwdChange: user.Filters.RequirePasswordChange,
 	})
+	if err != nil {
+		s.renderUserPage(w, r, &user, userPageModeAdd, err, nil)
+		return
+	}
+	if err := checkPasswordHashImport(claims, user.IsPasswordHashed()); err != nil {
+		s.renderUserPage(w, r, &user, userPageModeAdd, err, nil)
+		return
+	}
 	if claims.Role != "" {
 		user.Role = claims.Role
 	}
@@ -3524,12 +3601,20 @@ func (s *httpdServer) handleWebUpdateUserPost(w http.ResponseWriter, r *http.Req
 	}
 	updateEncryptedSecrets(&updatedUser.FsConfig, &user.FsConfig)
 
-	updatedUser = getUserFromTemplate(updatedUser, userTemplateFields{
+	updatedUser, err = getUserFromTemplate(updatedUser, userTemplateFields{
 		Username:         updatedUser.Username,
 		Password:         updatedUser.Password,
 		PublicKeys:       updatedUser.PublicKeys,
 		RequirePwdChange: updatedUser.Filters.RequirePasswordChange,
 	})
+	if err != nil {
+		s.renderUserPage(w, r, &updatedUser, userPageModeUpdate, err, nil)
+		return
+	}
+	if err := checkPasswordHashImport(claims, updatedUser.Password != user.Password && updatedUser.IsPasswordHashed()); err != nil {
+		s.renderUserPage(w, r, &updatedUser, userPageModeUpdate, err, nil)
+		return
+	}
 	if claims.Role != "" {
 		updatedUser.Role = claims.Role
 	}
@@ -3600,7 +3685,11 @@ func (s *httpdServer) handleWebAddFolderPost(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	folder.FsConfig = fsConfig
-	folder = getFolderFromTemplate(folder, folder.Name)
+	folder, err = getFolderFromTemplate(folder, folder.Name)
+	if err != nil {
+		s.renderFolderPage(w, r, folder, folderPageModeAdd, err)
+		return
+	}
 
 	err = dataprovider.AddFolder(&folder, claims.Username, ipAddr, claims.Role)
 	if err == nil {
@@ -3667,7 +3756,11 @@ func (s *httpdServer) handleWebUpdateFolderPost(w http.ResponseWriter, r *http.R
 	updatedFolder.FsConfig.SetEmptySecretsIfNil()
 	updateEncryptedSecrets(&updatedFolder.FsConfig, &folder.FsConfig)
 
-	updatedFolder = getFolderFromTemplate(updatedFolder, updatedFolder.Name)
+	updatedFolder, err = getFolderFromTemplate(updatedFolder, updatedFolder.Name)
+	if err != nil {
+		s.renderFolderPage(w, r, updatedFolder, folderPageModeUpdate, err)
+		return
+	}
 
 	err = dataprovider.UpdateFolder(&updatedFolder, folder.Users, folder.Groups, claims.Username, ipAddr, claims.Role)
 	if err != nil {

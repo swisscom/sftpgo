@@ -16,8 +16,18 @@ package httpd
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hkdf"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"path"
@@ -38,6 +48,7 @@ import (
 )
 
 const (
+<<<<<<< HEAD
 	oidcCookieKey          = "oidc"
 	oidcBrowserCookieKey   = "oidc_browser"
 	adminRoleFieldValue    = "admin"
@@ -45,9 +56,23 @@ const (
 	maxWebClientNextLength = 4096
 	tokenUpdateInterval    = 3 * 60 * 1000   // 3 minutes
 	tokenDeleteInterval    = 2 * 3600 * 1000 // 2 hours
+=======
+	oidcCookieKey            = "oidc"
+	oidcStateCookieKey       = "oidc_state"
+	adminRoleFieldValue      = "admin"
+	authStateValidity        = 10 * 60 * 1000 // 10 minutes
+	maxWebClientNextLength   = 4096
+	maxOIDCStateCookieLength = 2048
+	oidcStateSaltSize        = 32
+	oidcStateVersion         = byte(1)
+	emailVerifiedClaim       = "email_verified"
+	tokenUpdateInterval      = 3 * 60 * 1000   // 3 minutes
+	tokenDeleteInterval      = 2 * 3600 * 1000 // 2 hours
+>>>>>>> refs/upstream-tags/v2.8.0
 )
 
 var (
+	oidcStateKey       []byte
 	oidcTokenKey       = &contextKey{"OIDC token key"}
 	oidcGeneratedToken = &contextKey{"OIDC generated token"}
 )
@@ -96,6 +121,15 @@ type OIDC struct {
 	Scopes []string `json:"scopes" mapstructure:"scopes"`
 	// Custom token claims fields to pass to the pre-login hook
 	CustomFields []string `json:"custom_fields" mapstructure:"custom_fields"`
+	// QueryUserInfo defines whether to query the UserInfo endpoint after
+	// authentication and read the user claims from both sources.
+	// Non-empty ID token claims take precedence over UserInfo claims with the
+	// same name. The UserInfo subject must match the ID token subject.
+	QueryUserInfo bool `json:"query_userinfo" mapstructure:"query_userinfo"`
+	// RequireVerifiedEmail defines whether to accept only users whose "email_verified"
+	// claim is set to true in the ID token or, when QueryUserInfo is enabled,
+	// in the merged claims.
+	RequireVerifiedEmail bool `json:"require_verified_email" mapstructure:"require_verified_email"`
 	// InsecureSkipSignatureCheck causes SFTPGo to skip JWT signature validation.
 	// It's intended for special cases where providers, such as Azure, use the "none"
 	// algorithm. Skipping the signature validation can cause security issues
@@ -129,8 +163,8 @@ func (o *OIDC) getForcedRole(audience string) string {
 
 func (o *OIDC) getRedirectURL() string {
 	url := o.RedirectBaseURL
-	if strings.HasSuffix(o.RedirectBaseURL, "/") {
-		url = strings.TrimSuffix(o.RedirectBaseURL, "/")
+	if before, ok := strings.CutSuffix(o.RedirectBaseURL, "/"); ok {
+		url = before
 	}
 	url += webOIDCRedirectPath
 	logger.Debug(logSender, "", "oidc redirect URL: %q", url)
@@ -150,13 +184,11 @@ func (o *OIDC) initialize() error {
 	if !slices.Contains(o.Scopes, oidc.ScopeOpenID) {
 		return fmt.Errorf("oidc: required scope %q is not set", oidc.ScopeOpenID)
 	}
-	if o.ClientSecretFile != "" {
-		secret, err := util.ReadConfigFromFile(o.ClientSecretFile, configurationDir)
-		if err != nil {
-			return err
-		}
-		o.ClientSecret = secret
+	secret, err := util.ResolveConfigValue(o.ClientSecret, o.ClientSecretFile, configurationDir)
+	if err != nil {
+		return err
 	}
+	o.ClientSecret = secret
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -174,6 +206,13 @@ func (o *OIDC) initialize() error {
 			o.providerLogoutURL = val
 			logger.Debug(logSender, "", "oidc end session endpoint %q", o.providerLogoutURL)
 		}
+	}
+	if o.QueryUserInfo && provider.UserInfoEndpoint() == "" {
+		return errors.New("oidc: query_userinfo is enabled but the provider has no userinfo endpoint")
+	}
+	if o.RequireVerifiedEmail && !slices.Contains(o.Scopes, "email") {
+		logger.Warn(logSender, "", "oidc: require_verified_email is enabled and the \"email\" scope is not requested, "+
+			"ensure the provider returns the %q claim", emailVerifiedClaim)
 	}
 	o.provider = provider
 	o.verifier = nil
@@ -203,8 +242,13 @@ type oidcPendingAuth struct {
 	Nonce    string        `json:"nonce"`
 	Audience tokenAudience `json:"audience"`
 	IssuedAt int64         `json:"issued_at"`
+<<<<<<< HEAD
 	Next     string        `json:"next,omitempty"`
 	Browser  string        `json:"browser,omitempty"`
+=======
+	Verifier string        `json:"verifier"`
+	Next     string        `json:"next,omitempty"`
+>>>>>>> refs/upstream-tags/v2.8.0
 }
 
 func newOIDCPendingAuth(audience tokenAudience) oidcPendingAuth {
@@ -214,6 +258,125 @@ func newOIDCPendingAuth(audience tokenAudience) oidcPendingAuth {
 		Audience: audience,
 		IssuedAt: util.GetTimeAsMsSinceEpoch(time.Now()),
 	}
+}
+
+func deriveOIDCStateKey(signingKey []byte) ([]byte, error) {
+	return hkdf.Key(sha256.New, signingKey, nil, "SFTPGo OIDC state", 32)
+}
+
+func newOIDCStateAEAD(masterKey, salt []byte) (cipher.AEAD, error) {
+	if len(masterKey) != 32 {
+		return nil, errors.New("oidc: invalid state key")
+	}
+	key, err := hkdf.Key(sha256.New, masterKey, salt, "SFTPGo OIDC state cookie", 32)
+	if err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCMWithRandomNonce(block)
+}
+
+func encodeOIDCPendingAuth(pendingAuth oidcPendingAuth, key []byte) (string, error) {
+	payload, err := json.Marshal(pendingAuth)
+	if err != nil {
+		return "", err
+	}
+	header := make([]byte, 1+oidcStateSaltSize)
+	header[0] = oidcStateVersion
+	if _, err := io.ReadFull(rand.Reader, header[1:]); err != nil {
+		return "", err
+	}
+	aead, err := newOIDCStateAEAD(key, header[1:])
+	if err != nil {
+		return "", err
+	}
+	sealed := aead.Seal(nil, nil, payload, header)
+	return base64.RawURLEncoding.EncodeToString(append(header, sealed...)), nil
+}
+
+func decodeOIDCPendingAuth(value string, key []byte) (oidcPendingAuth, error) {
+	var pendingAuth oidcPendingAuth
+
+	data, err := base64.RawURLEncoding.Strict().DecodeString(value)
+	if err != nil {
+		return pendingAuth, err
+	}
+	if len(data) < 1+oidcStateSaltSize || data[0] != oidcStateVersion {
+		return pendingAuth, errors.New("oidc: unsupported state format")
+	}
+	header := data[:1+oidcStateSaltSize]
+	aead, err := newOIDCStateAEAD(key, header[1:])
+	if err != nil {
+		return pendingAuth, err
+	}
+	payload, err := aead.Open(nil, nil, data[len(header):], header)
+	if err != nil {
+		return pendingAuth, err
+	}
+	err = json.Unmarshal(payload, &pendingAuth)
+	return pendingAuth, err
+}
+
+func setOIDCStateCookie(w http.ResponseWriter, r *http.Request, pendingAuth oidcPendingAuth) error {
+	value, err := encodeOIDCPendingAuth(pendingAuth, oidcStateKey)
+	if err != nil {
+		return err
+	}
+	// the redirect target is dropped if it does not fit in the cookie: the
+	// encoded size depends on the escaping, so the cookie itself is measured
+	if len(value) > maxOIDCStateCookieLength && pendingAuth.Next != "" {
+		logger.Debug(logSender, "", "oidc: redirect target too long, it will be ignored, length: %d", len(pendingAuth.Next))
+		pendingAuth.Next = ""
+		value, err = encodeOIDCPendingAuth(pendingAuth, oidcStateKey)
+		if err != nil {
+			return err
+		}
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     oidcStateCookieKey,
+		Value:    value,
+		Path:     "/",
+		MaxAge:   authStateValidity / 1000,
+		HttpOnly: true,
+		Secure:   isTLS(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+	w.Header().Add("Cache-Control", `no-cache="Set-Cookie"`)
+	return nil
+}
+
+func getOIDCPendingAuth(r *http.Request, state string) (oidcPendingAuth, error) {
+	cookie, err := r.Cookie(oidcStateCookieKey)
+	if err != nil {
+		return oidcPendingAuth{}, errors.New("oidc: no auth request found for this browser")
+	}
+	pendingAuth, err := decodeOIDCPendingAuth(cookie.Value, oidcStateKey)
+	if err != nil {
+		return oidcPendingAuth{}, fmt.Errorf("oidc: invalid auth request: %w", err)
+	}
+	if util.GetTimeAsMsSinceEpoch(time.Now())-pendingAuth.IssuedAt > authStateValidity {
+		return oidcPendingAuth{}, errors.New("oidc: auth request is too old")
+	}
+	if state == "" || subtle.ConstantTimeCompare([]byte(state), []byte(pendingAuth.State)) != 1 {
+		return oidcPendingAuth{}, errors.New("oidc: the auth request does not match the specified state")
+	}
+	return pendingAuth, nil
+}
+
+func removeOIDCStateCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     oidcStateCookieKey,
+		Value:    "",
+		Path:     "/",
+		Expires:  time.Unix(0, 0),
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isTLS(r),
+		SameSite: http.SameSiteLaxMode,
+	})
 }
 
 type oidcToken struct {
@@ -234,7 +397,9 @@ type oidcToken struct {
 	Role                       any             `json:"role"`                 // oidc user role: SFTPGo user or admin
 	CustomFields               *map[string]any `json:"custom_fields,omitempty"`
 	Cookie                     string          `json:"cookie"`
+	IP                         string          `json:"ip,omitempty"` // client IP address the token was issued for
 	UsedAt                     int64           `json:"used_at"`
+	Signature                  string          `json:"signature,omitempty"` // signature of the SFTPGo account
 }
 
 func (t *oidcToken) parseClaims(claims map[string]any, usernameField, roleField string, customFields []string,
@@ -286,11 +451,59 @@ func (t *oidcToken) parseClaims(claims map[string]any, usernameField, roleField 
 	return nil
 }
 
+// mergeOIDCClaims combines the UserInfo claims with the ID token claims: ID
+// token values take precedence, and null, empty string and empty array values
+// are dropped from both sources, so an empty value never replaces the value
+// returned by the other source. OIDC Core 5.3.2 says providers SHOULD omit
+// UserInfo claims they do not return instead of sending them empty; the same
+// handling is applied to the ID token. sid, auth_time and nonce are read from
+// the ID token only: the merged claims provide the session ID and the value
+// for the max_age check.
+func mergeOIDCClaims(idTokenClaims, userInfoClaims map[string]any) map[string]any {
+	merged := make(map[string]any, len(idTokenClaims)+len(userInfoClaims))
+	for k, v := range userInfoClaims {
+		switch k {
+		case "sid", "auth_time", "nonce":
+			continue
+		}
+		if isEmptyOIDCClaim(v) {
+			continue
+		}
+		merged[k] = v
+	}
+	for k, v := range idTokenClaims {
+		if isEmptyOIDCClaim(v) {
+			continue
+		}
+		merged[k] = v
+	}
+	return merged
+}
+
+func isEmptyOIDCClaim(v any) bool {
+	if v == nil || v == "" {
+		return true
+	}
+	if s, ok := v.([]any); ok && len(s) == 0 {
+		return true
+	}
+	return false
+}
+
 func (t *oidcToken) getRoleFromField(claims map[string]any, roleField string) {
 	role, ok := getOIDCFieldFromClaims(claims, roleField)
 	if ok {
 		t.Role = role
 	}
+}
+
+func getOIDCTokenID(cookie string) string {
+	hash := sha256.Sum256([]byte(cookie))
+	return hex.EncodeToString(hash[:])
+}
+
+func (t *oidcToken) getID() string {
+	return getOIDCTokenID(t.Cookie)
 }
 
 func (t *oidcToken) isAdmin() bool {
@@ -309,6 +522,31 @@ func (t *oidcToken) isAdmin() bool {
 	}
 }
 
+func getOIDCTokenExpiration(expiry time.Time) int64 {
+	if expiry.IsZero() {
+		return util.GetTimeAsMsSinceEpoch(time.Now().Add(cookieTokenDuration))
+	}
+	return util.GetTimeAsMsSinceEpoch(expiry)
+}
+
+func (t *oidcToken) checkSignature() error {
+	var signature string
+	var err error
+	if t.isAdmin() {
+		signature, err = dataprovider.GetAdminSignature(t.Username)
+	} else {
+		signature, err = dataprovider.GetUserSignature(t.Username)
+	}
+	if err != nil {
+		return err
+	}
+	if signature == "" || signature != t.Signature {
+		return fmt.Errorf("signature mismatch for username %q, signature %q, session signature %q",
+			t.Username, signature, t.Signature)
+	}
+	return nil
+}
+
 func (t *oidcToken) isExpired() bool {
 	if t.ExpiresAt == 0 {
 		return false
@@ -318,7 +556,7 @@ func (t *oidcToken) isExpired() bool {
 
 func (t *oidcToken) refresh(ctx context.Context, config OAuth2Config, verifier OIDCTokenVerifier, r *http.Request) error {
 	if t.RefreshToken == "" {
-		logger.Debug(logSender, "", "refresh token not set, unable to refresh cookie %q", t.Cookie)
+		logger.Debug(logSender, "", "refresh token not set, unable to refresh token with id %q", t.getID())
 		return errors.New("refresh token not set")
 	}
 	oauth2Token := oauth2.Token{
@@ -332,12 +570,12 @@ func (t *oidcToken) refresh(ctx context.Context, config OAuth2Config, verifier O
 
 	newToken, err := config.TokenSource(ctx, &oauth2Token).Token()
 	if err != nil {
-		logger.Debug(logSender, "", "unable to refresh token for cookie %q: %v", t.Cookie, err)
+		logger.Debug(logSender, "", "unable to refresh token with id %q: %v", t.getID(), err)
 		return err
 	}
 	rawIDToken, ok := newToken.Extra("id_token").(string)
 	if !ok {
-		logger.Debug(logSender, "", "the refreshed token has no id token, cookie %q", t.Cookie)
+		logger.Debug(logSender, "", "the refreshed token has no id token, token id %q", t.getID())
 		return errors.New("the refreshed token has no id token")
 	}
 
@@ -345,25 +583,21 @@ func (t *oidcToken) refresh(ctx context.Context, config OAuth2Config, verifier O
 	t.TokenType = newToken.TokenType
 	t.RefreshToken = newToken.RefreshToken
 	t.IDToken = rawIDToken
-	if !newToken.Expiry.IsZero() {
-		t.ExpiresAt = util.GetTimeAsMsSinceEpoch(newToken.Expiry)
-	} else {
-		t.ExpiresAt = 0
-	}
+	t.ExpiresAt = getOIDCTokenExpiration(newToken.Expiry)
 	idToken, err := verifier.Verify(ctx, rawIDToken)
 	if err != nil {
-		logger.Debug(logSender, "", "unable to verify refreshed id token for cookie %q: %v", t.Cookie, err)
+		logger.Debug(logSender, "", "unable to verify refreshed id token for token id %q: %v", t.getID(), err)
 		return err
 	}
 	if idToken.Nonce != "" && idToken.Nonce != t.Nonce {
-		logger.Warn(logSender, "", "unable to verify refreshed id token for cookie %q: nonce mismatch, expected: %q, actual: %q",
-			t.Cookie, t.Nonce, idToken.Nonce)
+		logger.Warn(logSender, "", "unable to verify refreshed id token for token id %q: nonce mismatch, expected: %q, actual: %q",
+			t.getID(), t.Nonce, idToken.Nonce)
 		return errors.New("the refreshed token nonce mismatch")
 	}
 	claims := make(map[string]any)
 	err = idToken.Claims(&claims)
 	if err != nil {
-		logger.Warn(logSender, "", "unable to get refreshed id token claims for cookie %q: %v", t.Cookie, err)
+		logger.Warn(logSender, "", "unable to get refreshed id token claims for token id %q: %v", t.getID(), err)
 		return err
 	}
 	sid, ok := claims["sid"].(string)
@@ -372,10 +606,10 @@ func (t *oidcToken) refresh(ctx context.Context, config OAuth2Config, verifier O
 	}
 	err = t.refreshUser(r)
 	if err != nil {
-		logger.Debug(logSender, "", "unable to refresh user after token refresh for cookie %q: %v", t.Cookie, err)
+		logger.Debug(logSender, "", "unable to refresh user after token refresh for token id %q: %v", t.getID(), err)
 		return err
 	}
-	logger.Debug(logSender, "", "oidc token refreshed for user %q, cookie %q", t.Username, t.Cookie)
+	logger.Debug(logSender, "", "oidc token refreshed for user %q, token id %q", t.Username, t.getID())
 	oidcMgr.addToken(*t)
 
 	return nil
@@ -393,6 +627,7 @@ func (t *oidcToken) refreshUser(r *http.Request) error {
 		t.Permissions = admin.Permissions
 		t.TokenRole = admin.Role
 		t.HideUserPageSections = admin.Filters.Preferences.HideUserPageSections
+		t.Signature = admin.GetSignature()
 		return nil
 	}
 	user, err := dataprovider.GetUserWithGroupSettings(t.Username, "")
@@ -405,8 +640,9 @@ func (t *oidcToken) refreshUser(r *http.Request) error {
 	if err := checkHTTPClientUser(&user, r, xid.New().String(), true, false); err != nil {
 		return err
 	}
-	t.Permissions = user.Filters.WebClient
+	t.Permissions = user.EffectiveWebClientPermissions()
 	t.TokenRole = user.Role
+	t.Signature = user.GetSignature()
 	t.MustSetTwoFactorAuth = user.MustSetSecondFactor()
 	t.MustChangePassword = user.MustChangePassword()
 	t.RequiredTwoFactorProtocols = user.Filters.TwoFactorAuthProtocols
@@ -441,6 +677,7 @@ func (t *oidcToken) getUser(r *http.Request) error {
 		t.Permissions = admin.Permissions
 		t.TokenRole = admin.Role
 		t.HideUserPageSections = admin.Filters.Preferences.HideUserPageSections
+		t.Signature = admin.GetSignature()
 		dataprovider.UpdateAdminLastLogin(admin)
 		common.DelayLogin(nil)
 		return nil
@@ -479,8 +716,9 @@ func (t *oidcToken) getUser(r *http.Request) error {
 	}
 	updateLoginMetrics(user, dataprovider.LoginMethodIDP, ipAddr, nil, r)
 	dataprovider.UpdateLastLogin(user)
-	t.Permissions = user.Filters.WebClient
+	t.Permissions = user.EffectiveWebClientPermissions()
 	t.TokenRole = user.Role
+	t.Signature = user.GetSignature()
 	t.MustSetTwoFactorAuth = user.MustSetSecondFactor()
 	t.MustChangePassword = user.MustChangePassword()
 	t.RequiredTwoFactorProtocols = user.Filters.TwoFactorAuthProtocols
@@ -505,12 +743,26 @@ func (s *httpdServer) validateOIDCToken(w http.ResponseWriter, r *http.Request, 
 	}
 	token, err := oidcMgr.getToken(cookie.Value)
 	if err != nil {
-		logger.Debug(logSender, "", "error getting oidc token associated with cookie %q: %v", cookie.Value, err)
+		logger.Debug(logSender, "", "error getting oidc token: %v", err)
+		doRedirect()
+		return oidcToken{}, errInvalidToken
+	}
+	if tokenValidationMode&tokenValidationModeUserSignature != 0 {
+		if err := token.checkSignature(); err != nil {
+			logger.Debug(logSender, "", "oidc token with id %q is no longer valid: %v", token.getID(), err)
+			oidcMgr.removeToken(token.Cookie)
+			doRedirect()
+			return oidcToken{}, errInvalidToken
+		}
+	}
+	if ipAddr := util.GetIPFromRemoteAddress(r.RemoteAddr); tokenValidationMode&tokenValidationModeNoIPMatch == 0 &&
+		token.IP != ipAddr {
+		logger.Debug(logSender, "", "oidc token with id %q is not valid for IP address %q", token.getID(), ipAddr)
 		doRedirect()
 		return oidcToken{}, errInvalidToken
 	}
 	if token.isExpired() {
-		logger.Debug(logSender, "", "oidc token associated with cookie %q is expired", token.Cookie)
+		logger.Debug(logSender, "", "oidc token with id %q is expired", token.getID())
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 
@@ -524,7 +776,7 @@ func (s *httpdServer) validateOIDCToken(w http.ResponseWriter, r *http.Request, 
 	}
 	if isAdmin {
 		if !token.isAdmin() {
-			logger.Debug(logSender, "", "oidc token associated with cookie %q is not valid for admin users", token.Cookie)
+			logger.Debug(logSender, "", "oidc token with id %q is not valid for admin users", token.getID())
 			setFlashMessage(w, r, newFlashMessage(
 				"Your OpenID token is not valid for the SFTPGo Web Admin UI. Please logout from your OpenID server and log-in as an SFTPGo admin",
 				util.I18nOIDCTokenInvalidAdmin,
@@ -535,7 +787,7 @@ func (s *httpdServer) validateOIDCToken(w http.ResponseWriter, r *http.Request, 
 		return token, nil
 	}
 	if token.isAdmin() {
-		logger.Debug(logSender, "", "oidc token associated with cookie %q is valid for admin users", token.Cookie)
+		logger.Debug(logSender, "", "oidc token with id %q is valid for admin users", token.getID())
 		setFlashMessage(w, r, newFlashMessage(
 			"Your OpenID token is not valid for the SFTPGo Web Client UI. Please logout from your OpenID server and log-in as an SFTPGo user",
 			util.I18nOIDCTokenInvalidUser,
@@ -563,7 +815,7 @@ func (s *httpdServer) oidcTokenAuthenticator(audience tokenAudience) func(next h
 				Role:                 token.TokenRole,
 				HideUserPageSections: token.HideUserPageSections,
 			}
-			claims.ID = token.Cookie
+			claims.ID = token.getID()
 			if audience == tokenAudienceWebClient {
 				claims.MustSetTwoFactorAuth = token.MustSetTwoFactorAuth
 				claims.MustChangePassword = token.MustChangePassword
@@ -629,8 +881,20 @@ func (s *httpdServer) oidcLoginRedirect(w http.ResponseWriter, r *http.Request, 
 			pendingAuth.Next = target
 		}
 	}
+<<<<<<< HEAD
 	pendingAuth.Browser = setAuthBrowserID(w, r, oidcBrowserCookieKey)
 	oidcMgr.addPendingAuth(pendingAuth)
+=======
+	if err := setOIDCStateCookie(w, r, pendingAuth); err != nil {
+		logger.Warn(logSender, "", "unable to set the oidc state cookie: %v", err)
+		if audience == tokenAudienceWebAdmin {
+			s.renderInternalServerErrorPage(w, r, err)
+		} else {
+			s.renderClientInternalServerErrorPage(w, r, err)
+		}
+		return
+	}
+>>>>>>> refs/upstream-tags/v2.8.0
 	http.Redirect(w, r, s.binding.OIDC.oauth2Config.AuthCodeURL(pendingAuth.State,
 		oidc.Nonce(pendingAuth.Nonce)), http.StatusFound)
 }
@@ -645,16 +909,24 @@ func (s *httpdServer) debugTokenClaims(claims map[string]any, rawIDToken string)
 	}
 }
 
-func (s *httpdServer) handleOIDCRedirect(w http.ResponseWriter, r *http.Request) {
-	state := r.URL.Query().Get("state")
-	authReq, err := oidcMgr.getPendingAuth(state)
-	if err != nil {
-		logger.Debug(logSender, "", "oidc authentication state did not match")
-		oidcMgr.removePendingAuth(state)
+func (s *httpdServer) isOIDCLoginEnabled(audience tokenAudience) bool {
+	switch audience {
+	case tokenAudienceWebAdmin:
+		return s.enableWebAdmin && s.binding.OIDC.hasRoles() && !s.binding.isWebAdminOIDCLoginDisabled()
+	case tokenAudienceWebClient:
+		return s.enableWebClient && s.binding.OIDC.isEnabled() && !s.binding.isWebClientOIDCLoginDisabled()
+	default:
+		return false
+	}
+}
+
+func (s *httpdServer) renderOIDCRedirectError(w http.ResponseWriter, r *http.Request, err error) {
+	if s.enableWebClient {
 		s.renderClientMessagePage(w, r, util.I18nInvalidAuthReqTitle, http.StatusBadRequest,
 			util.NewI18nError(err, util.I18nInvalidAuth), "")
 		return
 	}
+<<<<<<< HEAD
 	if !checkAuthBrowserID(r, oidcBrowserCookieKey, authReq.Browser) {
 		logger.Debug(logSender, "", "oidc authentication request started by a different browser")
 		s.renderClientMessagePage(w, r, util.I18nInvalidAuthReqTitle, http.StatusBadRequest,
@@ -663,6 +935,29 @@ func (s *httpdServer) handleOIDCRedirect(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	oidcMgr.removePendingAuth(state)
+=======
+	s.renderMessagePage(w, r, util.I18nInvalidAuthReqTitle, http.StatusBadRequest,
+		util.NewI18nError(err, util.I18nInvalidAuth), "")
+}
+
+func (s *httpdServer) handleOIDCRedirect(w http.ResponseWriter, r *http.Request) {
+	// a refused callback leaves the state cookie in place, so the browser that
+	// started the request can still complete it
+	authReq, err := getOIDCPendingAuth(r, r.URL.Query().Get("state"))
+	if err != nil {
+		logger.Debug(logSender, "", "oidc authentication state did not match for the request to host %q: %v",
+			r.Host, err)
+		s.renderOIDCRedirectError(w, r, err)
+		return
+	}
+	if !s.isOIDCLoginEnabled(authReq.Audience) {
+		err = fmt.Errorf("oidc: login for audience %q is not enabled on this binding", authReq.Audience)
+		logger.Debug(logSender, "", "oidc authentication request to host %q refused: %v", r.Host, err)
+		s.renderOIDCRedirectError(w, r, err)
+		return
+	}
+	removeOIDCStateCookie(w, r)
+>>>>>>> refs/upstream-tags/v2.8.0
 
 	doRedirect := func() {
 		if authReq.Audience == tokenAudienceWebAdmin {
@@ -719,6 +1014,36 @@ func (s *httpdServer) handleOIDCRedirect(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.debugTokenClaims(claims, rawIDToken)
+	if s.binding.OIDC.QueryUserInfo {
+		userInfo, err := s.binding.OIDC.provider.UserInfo(ctx, oauth2.StaticTokenSource(oauth2Token))
+		if err != nil {
+			logger.Warn(logSender, "", "unable to query the user info endpoint: %v", err)
+			setFlashMessage(w, r, newFlashMessage("Unable to query the OpenID user info endpoint", util.I18nOIDCErrTokenExchange))
+			doRedirect()
+			doLogout(rawIDToken)
+			return
+		}
+		if userInfo.Subject != idToken.Subject {
+			logger.Debug(logSender, "", "user info subject %q does not match the id token subject %q",
+				userInfo.Subject, idToken.Subject)
+			setFlashMessage(w, r, newFlashMessage("User info subject does not match the ID token subject", util.I18nOIDCTokenInvalid))
+			doRedirect()
+			doLogout(rawIDToken)
+			return
+		}
+		userInfoClaims := make(map[string]any)
+		if err := userInfo.Claims(&userInfoClaims); err != nil {
+			logger.Debug(logSender, "", "unable to get user info claims: %v", err)
+			setFlashMessage(w, r, newFlashMessage("Unable to get OpenID user info claims", util.I18nOIDCTokenInvalid))
+			doRedirect()
+			doLogout(rawIDToken)
+			return
+		}
+		claims = mergeOIDCClaims(claims, userInfoClaims)
+		if s.binding.OIDC.Debug {
+			logger.Debug(logSender, "", "claims after user info merge %+v", claims)
+		}
+	}
 	token := oidcToken{
 		AccessToken:  oauth2Token.AccessToken,
 		TokenType:    oauth2Token.TokenType,
@@ -726,9 +1051,16 @@ func (s *httpdServer) handleOIDCRedirect(w http.ResponseWriter, r *http.Request)
 		IDToken:      rawIDToken,
 		Nonce:        idToken.Nonce,
 		Cookie:       util.GenerateOpaqueString(),
+		IP:           util.GetIPFromRemoteAddress(r.RemoteAddr),
 	}
-	if !oauth2Token.Expiry.IsZero() {
-		token.ExpiresAt = util.GetTimeAsMsSinceEpoch(oauth2Token.Expiry)
+	token.ExpiresAt = getOIDCTokenExpiration(oauth2Token.Expiry)
+	if err := validateOIDCEmailVerified(claims, s.binding.OIDC.RequireVerifiedEmail); err != nil {
+		logger.Debug(logSender, "", "unable to validate the OpenID email address: %v", err)
+		setFlashMessage(w, r, newFlashMessage(fmt.Sprintf("Unable to validate the OpenID email address: %v", err),
+			util.I18nOIDCEmailNotVerified))
+		doRedirect()
+		doLogout(rawIDToken)
+		return
 	}
 	err = token.parseClaims(claims, s.binding.OIDC.UsernameField, s.binding.OIDC.RoleField,
 		s.binding.OIDC.CustomFields, s.binding.OIDC.getForcedRole(authReq.Audience))
@@ -774,6 +1106,26 @@ func (s *httpdServer) handleOIDCRedirect(w http.ResponseWriter, r *http.Request)
 	loginOIDCUser(w, r, token, authReq.Next)
 }
 
+<<<<<<< HEAD
+=======
+func validateOIDCEmailVerified(claims map[string]any, required bool) error {
+	if !required {
+		return nil
+	}
+	switch v := claims[emailVerifiedClaim].(type) {
+	case bool:
+		if !v {
+			return errors.New("the email address is not verified by the identity provider")
+		}
+		return nil
+	case nil:
+		return fmt.Errorf("missing %q claim required to verify the email address", emailVerifiedClaim)
+	default:
+		return fmt.Errorf("invalid type for the %q claim: %T", emailVerifiedClaim, v)
+	}
+}
+
+>>>>>>> refs/upstream-tags/v2.8.0
 func loginOIDCUser(w http.ResponseWriter, r *http.Request, token oidcToken, next string) {
 	oidcMgr.addToken(token)
 
@@ -820,19 +1172,15 @@ func (s *httpdServer) logoutFromOIDCOP(idToken string) {
 }
 
 func (s *httpdServer) doOIDCFromLogout(idToken string) {
-	logoutURL, err := url.Parse(s.binding.OIDC.providerLogoutURL)
-	if err != nil {
-		logger.Warn(logSender, "", "oidc: unable to parse logout URL: %v", err)
-		return
-	}
-	query := logoutURL.Query()
+	logoutURL := s.binding.OIDC.providerLogoutURL
+	form := url.Values{}
 	if idToken != "" {
-		query.Set("id_token_hint", idToken)
+		form.Set("id_token_hint", idToken)
 	}
-	logoutURL.RawQuery = query.Encode()
-	resp, err := httpclient.RetryableGet(logoutURL.String())
+	resp, err := httpclient.RetryablePost(logoutURL, "application/x-www-form-urlencoded",
+		strings.NewReader(form.Encode()))
 	if err != nil {
-		logger.Warn(logSender, "", "oidc: error calling logout URL %q: %v", logoutURL.String(), err)
+		logger.Warn(logSender, "", "oidc: error calling logout URL %q: %v", logoutURL, err)
 		return
 	}
 	defer resp.Body.Close()

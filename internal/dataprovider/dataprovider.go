@@ -36,6 +36,8 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -51,6 +53,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/GehirnInc/crypt"
 	"github.com/GehirnInc/crypt/apr1_crypt"
@@ -113,6 +117,8 @@ const (
 	operationDelete           = "delete"
 	sqlPrefixValidChars       = "abcdefghijklmnopqrstuvwxyz_0123456789"
 	maxHookResponseSize       = 1048576 // 1MB
+	maxPasswordLength         = 255
+	passwordPrompt            = "Password: "
 )
 
 // Supported algorithms for hashing passwords.
@@ -178,6 +184,12 @@ var (
 	ValidProtocols = []string{protocolSSH, protocolFTP, protocolWebDAV, protocolHTTP}
 	// MFAProtocols defines the supported protocols for multi-factor authentication
 	MFAProtocols = []string{protocolHTTP, protocolSSH, protocolFTP}
+	// ErrPlaceholderUnset is returned when a group setting uses a placeholder
+	// the account has no value for. The login is refused
+	ErrPlaceholderUnset = errors.New("a group setting uses a placeholder the account has no value for")
+	// ErrPlaceholderValue is returned when a placeholder value adds a bracket to a
+	// permission key or a "~" to a local path. The login is refused
+	ErrPlaceholderValue = errors.New("a group setting uses a placeholder whose value contains a character not allowed there")
 	// ErrNoInitRequired defines the error returned by InitProvider if no inizialization/update is required
 	ErrNoInitRequired = errors.New("the data provider is up to date")
 	// ErrInvalidCredentials defines the error to return if the supplied credentials are invalid
@@ -240,7 +252,6 @@ var (
 	lastLoginMinDelay            = 10 * time.Minute
 	adminCheckMinDelay           = int64(time.Second / time.Millisecond)
 	usernameRegex                = regexp.MustCompile("^[a-zA-Z0-9-_.~]+$")
-	tempPath                     string
 	allowSelfConnections         int
 	fnReloadRules                FnReloadRules
 	fnRemoveRule                 FnRemoveRule
@@ -344,8 +355,9 @@ func (w *wrappedFolder) RenderAsJSON(reload bool) ([]byte, error) {
 		folder.PrepareForRendering()
 		return json.Marshal(folder)
 	}
-	w.Folder.PrepareForRendering()
-	return json.Marshal(w.Folder)
+	folder := w.Folder.GetACopy()
+	folder.PrepareForRendering()
+	return json.Marshal(folder)
 }
 
 // ObjectsActions defines the action to execute on user create, update, delete for the specified objects
@@ -380,6 +392,10 @@ type Config struct {
 	Username string `json:"username" mapstructure:"username"`
 	// Database password
 	Password string `json:"password" mapstructure:"password"`
+	// Path to a file containing the database password. If set, the password is
+	// read from this file at startup, overriding the Password field. The path
+	// can be absolute or relative to the configuration directory.
+	PasswordFile string `json:"password_file" mapstructure:"password_file"`
 	// Used for drivers mysql and postgresql.
 	// 0 disable SSL/TLS connections.
 	// 1 require ssl.
@@ -683,7 +699,7 @@ type DefenderEntry struct {
 	ID      int64     `json:"-"`
 	IP      string    `json:"ip"`
 	Score   int       `json:"score,omitempty"`
-	BanTime time.Time `json:"ban_time,omitempty"`
+	BanTime time.Time `json:"ban_time"`
 }
 
 // GetID returns an unique ID for a defender entry
@@ -782,6 +798,7 @@ type Provider interface {
 	dumpUsers() ([]User, error)
 	getRecentlyUpdatedUsers(after int64) ([]User, error)
 	getUsersForQuotaCheck(toFetch map[string]bool) ([]User, error)
+	getUsersAccountState(usernames []string) ([]User, error)
 	updateLastLogin(username string) error
 	updateAdminLastLogin(username string) error
 	setUpdatedAt(username string)
@@ -838,6 +855,7 @@ type Provider interface {
 	cleanupActiveTransfers(before time.Time) error
 	getActiveTransfers(from time.Time) ([]ActiveTransfer, error)
 	addSharedSession(session Session) error
+	addUniqueSharedSession(session Session) error
 	deleteSharedSession(key string, sessionType SessionType) error
 	getSharedSession(key string, sessionType SessionType) (Session, error)
 	cleanupSharedSessions(sessionType SessionType, before int64) error
@@ -896,11 +914,6 @@ func SetAllowSelfConnections(value int) {
 	allowSelfConnections = value
 }
 
-// SetTempPath sets the path for temporary files
-func SetTempPath(fsPath string) {
-	tempPath = fsPath
-}
-
 func checkSharedMode() {
 	if !slices.Contains(sharedProviders, config.Driver) {
 		config.IsShared = 0
@@ -931,6 +944,11 @@ func Initialize(cnf Config, basePath string, checkAdmins bool) error {
 	if err := validateHooks(); err != nil {
 		return err
 	}
+	password, err := util.ResolveConfigValue(cnf.Password, cnf.PasswordFile, basePath)
+	if err != nil {
+		return fmt.Errorf("unable to read password from file %q: %w", cnf.PasswordFile, err)
+	}
+	config.Password = password
 	if err := createProvider(basePath); err != nil {
 		return err
 	}
@@ -1182,6 +1200,9 @@ func CheckCachedUserCredentials(user *CachedUser, password, ip, loginMethod, pro
 	if err := user.User.CheckLoginConditions(); err != nil {
 		return user, nil, err
 	}
+	if loginMethod != LoginMethodTLSCertificate && user.User.MustChangePassword() {
+		return user, nil, errors.New("login not allowed, password change required")
+	}
 	if loginMethod == LoginMethodPassword && user.User.Filters.IsAnonymous {
 		return user, nil, nil
 	}
@@ -1378,9 +1399,26 @@ func CheckKeyboardInteractiveAuth(username, authHook string, client ssh.Keyboard
 	var user User
 	var err error
 	username = config.convertName(username)
-	if plugin.Handler.HasAuthScope(plugin.AuthScopeKeyboardInteractive) {
+	usePlugin := plugin.Handler.HasAuthScope(plugin.AuthScopeKeyboardInteractive)
+	useExternalAuth := !usePlugin && config.ExternalAuthHook != "" &&
+		(config.ExternalAuthScope == 0 || config.ExternalAuthScope&4 != 0)
+	// An external auth hook decides which accounts use this method: no challenge is sent
+	// before its answer, so on a refusal clients move on to the next method.
+	challengeEveryAccount := !isPartialAuth && !useExternalAuth
+	hasCustomChallenges := usePlugin || authHook != ""
+	if challengeEveryAccount && !hasCustomChallenges {
+		answers, errPrompt := client("", "", []string{passwordPrompt}, []bool{false})
+		if errPrompt != nil {
+			return user, errPrompt
+		}
+		if len(answers) != 1 {
+			return user, fmt.Errorf("unexpected number of answers: %d", len(answers))
+		}
+		client = (&prefetchedChallenge{client: client, answers: answers}).challenge
+	}
+	if usePlugin {
 		user, err = doPluginAuth(username, "", nil, ip, protocol, nil, plugin.AuthScopeKeyboardInteractive)
-	} else if config.ExternalAuthHook != "" && (config.ExternalAuthScope == 0 || config.ExternalAuthScope&4 != 0) {
+	} else if useExternalAuth {
 		user, err = doExternalAuth(username, "", nil, "1", ip, protocol, nil)
 	} else if config.PreLoginHook != "" {
 		user, err = executePreLoginHook(username, SSHLoginMethodKeyboardInteractive, ip, protocol, nil)
@@ -1388,9 +1426,12 @@ func CheckKeyboardInteractiveAuth(username, authHook string, client ssh.Keyboard
 		user, err = provider.userExists(username, "")
 	}
 	if err != nil {
+		if challengeEveryAccount && hasCustomChallenges {
+			_, _ = client("", "", []string{passwordPrompt}, []bool{false})
+		}
 		return user, err
 	}
-	return doKeyboardInteractiveAuth(&user, authHook, client, ip, protocol, isPartialAuth)
+	return doKeyboardInteractiveAuth(&user, usePlugin, authHook, client, ip, protocol, isPartialAuth)
 }
 
 // GetFTPPreAuthUser returns the SFTPGo user with the specified username
@@ -1426,6 +1467,22 @@ func GetUserAfterIDPAuth(username, ip, protocol string, oidcTokenFields *map[str
 	} else {
 		user, err = UserExists(username, "")
 	}
+	if err != nil {
+		return user, err
+	}
+	err = user.LoadAndApplyGroupSettings()
+	return user, err
+}
+
+// GetUserAfterAPIKeyAuth returns the SFTPGo user with the specified username
+// after a successful API key authentication. The pre-login hook, if defined, is
+// executed if the last login is not recent
+func GetUserAfterAPIKeyAuth(username, ip, protocol string) (User, error) {
+	user, err := GetUserWithGroupSettings(username, "")
+	if err != nil || config.PreLoginHook == "" || isLastActivityRecent(user.LastLogin, user.getLastLoginDelay()) {
+		return user, err
+	}
+	user, err = executePreLoginHook(user.Username, LoginMethodPassword, ip, protocol, nil)
 	if err != nil {
 		return user, err
 	}
@@ -1499,10 +1556,13 @@ func UpdateAPIKeyLastUse(apiKey *APIKey) error {
 // UpdateLastLogin updates the last login field for the given SFTPGo user
 func UpdateLastLogin(user *User) {
 	delay := lastLoginMinDelay
+	updatedAfterLastLogin := user.LastLogin <= user.UpdatedAt
 	if user.Filters.ExternalAuthCacheTime > 0 {
 		delay = time.Duration(user.Filters.ExternalAuthCacheTime) * time.Second
+		// the last login starts the external auth cache period, see skipExternalAuth
+		updatedAfterLastLogin = false
 	}
-	if user.LastLogin <= user.UpdatedAt || !isLastActivityRecent(user.LastLogin, delay) {
+	if updatedAfterLastLogin || !isLastActivityRecent(user.LastLogin, delay) {
 		err := provider.updateLastLogin(user.Username)
 		if err == nil {
 			webDAVUsersCache.updateLastLogin(user.Username)
@@ -1615,8 +1675,8 @@ func GetUsedQuota(username string) (int, int64, int64, int64, error) {
 	delayedFiles, delayedSize := delayedQuotaUpdater.getUserPendingQuota(username)
 	delayedUlTransferSize, delayedDLTransferSize := delayedQuotaUpdater.getUserPendingTransferQuota(username)
 
-	return files + delayedFiles, size + delayedSize, ulTransferSize + delayedUlTransferSize,
-		dlTransferSize + delayedDLTransferSize, err
+	return addToQuotaCounterInt(files, delayedFiles), addToQuotaCounter(size, delayedSize),
+		addToQuotaCounter(ulTransferSize, delayedUlTransferSize), addToQuotaCounter(dlTransferSize, delayedDLTransferSize), err
 }
 
 // GetUsedVirtualFolderQuota returns the used quota for the given virtual folder.
@@ -1629,7 +1689,7 @@ func GetUsedVirtualFolderQuota(name string) (int, int64, error) {
 		return files, size, err
 	}
 	delayedFiles, delayedSize := delayedQuotaUpdater.getFolderPendingQuota(name)
-	return files + delayedFiles, size + delayedSize, err
+	return addToQuotaCounterInt(files, delayedFiles), addToQuotaCounter(size, delayedSize), err
 }
 
 // GetConfigs returns the configurations
@@ -1769,21 +1829,13 @@ func DeleteRole(name string, executor, ipAddress, executorRole string) error {
 	if err != nil {
 		return err
 	}
-	if len(role.Admins) > 0 {
+	if len(role.Admins) > 0 || len(role.Users) > 0 {
 		errorString := fmt.Sprintf("the role %q is referenced, it cannot be removed", role.Name)
 		return util.NewValidationError(errorString)
 	}
 	err = provider.deleteRole(role)
 	if err == nil {
 		executeAction(operationDelete, executor, ipAddress, actionObjectRole, role.Name, executorRole, &role)
-		for _, user := range role.Users {
-			provider.setUpdatedAt(user)
-			u, err := provider.userExists(user, "")
-			if err == nil {
-				webDAVUsersCache.swap(&u, "")
-				executeAction(operationUpdate, executor, ipAddress, actionObjectUser, u.Username, u.Role, &u)
-			}
-		}
 	}
 	return err
 }
@@ -1829,20 +1881,12 @@ func DeleteGroup(name string, executor, ipAddress, role string) error {
 	if err != nil {
 		return err
 	}
-	if len(group.Users) > 0 {
+	if len(group.Users) > 0 || len(group.Admins) > 0 {
 		errorString := fmt.Sprintf("the group %q is referenced, it cannot be removed", group.Name)
 		return util.NewValidationError(errorString)
 	}
 	err = provider.deleteGroup(group)
 	if err == nil {
-		for _, user := range group.Users {
-			provider.setUpdatedAt(user)
-			u, err := provider.userExists(user, "")
-			if err == nil {
-				executeAction(operationUpdate, executor, ipAddress, actionObjectUser, u.Username, u.Role, &u)
-			}
-			RemoveCachedWebDAVUser(user)
-		}
 		executeAction(operationDelete, executor, ipAddress, actionObjectGroup, group.Name, role, &group)
 	}
 	return err
@@ -2053,13 +2097,20 @@ func GetNodeByName(name string) (Node, error) {
 
 // HasAdmin returns true if the first admin has been created
 // and so SFTPGo is ready to be used
+<<<<<<< HEAD
 func HasAdmin() bool {
 	if isAdminCreated.Load() {
 		return true
+=======
+func HasAdmin() (bool, error) {
+	if isAdminCreated.Load() {
+		return true, nil
+>>>>>>> refs/upstream-tags/v2.8.0
 	}
 	return checkAdminCreated()
 }
 
+<<<<<<< HEAD
 func checkAdminCreated() bool {
 	if !slices.Contains(sharedProviders, config.Driver) {
 		return false
@@ -2068,10 +2119,19 @@ func checkAdminCreated() bool {
 	lastCheck := lastAdminCheck.Load()
 	if now < lastCheck+adminCheckMinDelay || !lastAdminCheck.CompareAndSwap(lastCheck, now) {
 		return false
+=======
+// checkAdminCreated queries a shared data provider for an admin created by another
+// instance. Non-shared providers are written by this process only, so the cached
+// state is authoritative for them.
+func checkAdminCreated() (bool, error) {
+	if !slices.Contains(sharedProviders, config.Driver) {
+		return false, nil
+>>>>>>> refs/upstream-tags/v2.8.0
 	}
 	admins, err := provider.getAdmins(1, 0, OrderASC)
 	if err != nil {
 		providerLog(logger.LevelError, "unable to check if an admin exists: %v", err)
+<<<<<<< HEAD
 		return false
 	}
 	if len(admins) == 0 {
@@ -2079,14 +2139,19 @@ func checkAdminCreated() bool {
 	}
 	isAdminCreated.Store(true)
 	return true
+=======
+		return false, err
+	}
+	if len(admins) == 0 {
+		return false, nil
+	}
+	isAdminCreated.Store(true)
+	return true, nil
+>>>>>>> refs/upstream-tags/v2.8.0
 }
 
 // AddAdmin adds a new SFTPGo admin
 func AddAdmin(admin *Admin, executor, ipAddress, role string) error {
-	admin.Filters.RecoveryCodes = nil
-	admin.Filters.TOTPConfig = AdminTOTPConfig{
-		Enabled: false,
-	}
 	admin.Username = config.convertName(admin.Username)
 	err := provider.addAdmin(admin)
 	if err == nil {
@@ -2184,13 +2249,17 @@ func AddUser(user *User, executor, ipAddress, role string) error {
 
 // UpdateUserPassword updates the user password
 func UpdateUserPassword(username, plainPwd, executor, ipAddress, role string) error {
+	if plainPwd == "" {
+		return util.NewI18nError(util.NewValidationError("please set a password"), util.I18nErrorPasswordRequired)
+	}
 	user, err := provider.userExists(username, role)
 	if err != nil {
 		return err
 	}
 	userCopy := user.getACopy()
 	userCopy.Password = plainPwd
-	if err := createUserPasswordHash(&userCopy); err != nil {
+	// the password is chosen by the account owner: it is always plain text
+	if err := hashUserPassword(&userCopy); err != nil {
 		return err
 	}
 	user.LastPasswordChange = userCopy.LastPasswordChange
@@ -2242,6 +2311,7 @@ func DeleteUser(username, executor, ipAddress, role string) error {
 	if err == nil {
 		RemoveCachedWebDAVUser(user.Username)
 		delayedQuotaUpdater.resetUserQuota(user.Username)
+		delayedQuotaUpdater.resetUserTransferQuota(user.Username)
 		cachedUserPasswords.Remove(username)
 		executeAction(operationDelete, executor, ipAddress, actionObjectUser, user.Username, role, &user)
 	}
@@ -2292,8 +2362,18 @@ func GetActiveTransfers(from time.Time) ([]ActiveTransfer, error) {
 func AddSharedSession(session Session) error {
 	err := provider.addSharedSession(session)
 	if err != nil {
-		providerLog(logger.LevelError, "unable to add shared session, key %q, type: %v, err: %v",
-			session.Key, session.Type, err)
+		providerLog(logger.LevelError, "unable to add shared session, type: %v, err: %v", session.Type, err)
+	}
+	return err
+}
+
+// AddUniqueSharedSession stores a new session within the data provider unless
+// a not expired session with the same key and type already exists, in this case
+// ErrDuplicatedKey is returned. An expired session is replaced
+func AddUniqueSharedSession(session Session) error {
+	err := provider.addUniqueSharedSession(session)
+	if err != nil && !errors.Is(err, ErrDuplicatedKey) {
+		providerLog(logger.LevelError, "unable to add unique shared session, type: %v, err: %v", session.Type, err)
 	}
 	return err
 }
@@ -2301,8 +2381,8 @@ func AddSharedSession(session Session) error {
 // DeleteSharedSession deletes the session with the specified key
 func DeleteSharedSession(key string, sessionType SessionType) error {
 	err := provider.deleteSharedSession(key, sessionType)
-	if err != nil {
-		providerLog(logger.LevelError, "unable to add shared session, key %q, err: %v", key, err)
+	if err != nil && !errors.Is(err, util.ErrNotFound) {
+		providerLog(logger.LevelError, "unable to delete shared session, type: %v, err: %v", sessionType, err)
 	}
 	return err
 }
@@ -2366,6 +2446,12 @@ func GetUsersForQuotaCheck(toFetch map[string]bool) ([]User, error) {
 	return provider.getUsersForQuotaCheck(toFetch)
 }
 
+// GetUsersAccountState returns username, status, expiration date and creation
+// time of the given users. Missing and deleted users are not returned
+func GetUsersAccountState(usernames []string) ([]User, error) {
+	return provider.getUsersAccountState(usernames)
+}
+
 // AddFolder adds a new virtual folder.
 func AddFolder(folder *vfs.BaseVirtualFolder, executor, ipAddress, role string) error {
 	folder.Name = config.convertName(folder.Name)
@@ -2409,25 +2495,13 @@ func DeleteFolder(folderName, executor, ipAddress, role string) error {
 	if err != nil {
 		return err
 	}
+	if len(folder.Users) > 0 || len(folder.Groups) > 0 {
+		errorString := fmt.Sprintf("the folder %q is referenced, it cannot be removed", folder.Name)
+		return util.NewValidationError(errorString)
+	}
 	err = provider.deleteFolder(folder)
 	if err == nil {
 		executeAction(operationDelete, executor, ipAddress, actionObjectFolder, folder.Name, role, &wrappedFolder{Folder: folder})
-		users := folder.Users
-		usersInGroups, errGrp := provider.getUsersInGroups(folder.Groups)
-		if errGrp == nil {
-			users = append(users, usersInGroups...)
-			users = util.RemoveDuplicates(users, false)
-		} else {
-			providerLog(logger.LevelWarn, "unable to get users in groups %+v: %v", folder.Groups, errGrp)
-		}
-		for _, user := range users {
-			provider.setUpdatedAt(user)
-			u, err := provider.userExists(user, "")
-			if err == nil {
-				executeAction(operationUpdate, executor, ipAddress, actionObjectUser, u.Username, u.Role, &u)
-			}
-			RemoveCachedWebDAVUser(user)
-		}
 		delayedQuotaUpdater.resetFolderQuota(folderName)
 	}
 	return err
@@ -2646,6 +2720,12 @@ func GetProviderStatus() ProviderStatus {
 	return status
 }
 
+// StorePendingQuotaUpdates stores the quota updates delayed by
+// delayed_quota_update, for example before a shutdown
+func StorePendingQuotaUpdates() {
+	delayedQuotaUpdater.storePending()
+}
+
 // Close releases all provider resources.
 // This method is used in test cases.
 // Closing an uninitialized provider is not supported
@@ -2672,6 +2752,9 @@ func createProvider(basePath string) error {
 		return initializeBoltProvider(basePath)
 	case MemoryDataProviderName:
 		if err := initializeMemoryProvider(basePath); err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("unable to load the dump file %q: %w", config.Name, err)
+			}
 			logger.Warn(logSender, "", "provider initialized but data loading failed: %v", err)
 			logger.WarnToConsole("provider initialized but data loading failed: %v", err)
 		}
@@ -2692,8 +2775,12 @@ func copyBaseUserFilters(in sdk.BaseUserFilters) sdk.BaseUserFilters {
 	copy(filters.DeniedIP, in.DeniedIP)
 	filters.DeniedLoginMethods = make([]string, len(in.DeniedLoginMethods))
 	copy(filters.DeniedLoginMethods, in.DeniedLoginMethods)
-	filters.FilePatterns = make([]sdk.PatternsFilter, len(in.FilePatterns))
-	copy(filters.FilePatterns, in.FilePatterns)
+	filters.FilePatterns = make([]sdk.PatternsFilter, 0, len(in.FilePatterns))
+	for _, pattern := range in.FilePatterns {
+		pattern.AllowedPatterns = slices.Clone(pattern.AllowedPatterns)
+		pattern.DeniedPatterns = slices.Clone(pattern.DeniedPatterns)
+		filters.FilePatterns = append(filters.FilePatterns, pattern)
+	}
 	filters.DeniedProtocols = make([]string, len(in.DeniedProtocols))
 	copy(filters.DeniedProtocols, in.DeniedProtocols)
 	filters.TwoFactorAuthProtocols = make([]string, len(in.TwoFactorAuthProtocols))
@@ -2737,23 +2824,33 @@ func copyBaseUserFilters(in sdk.BaseUserFilters) sdk.BaseUserFilters {
 	return filters
 }
 
-func buildUserHomeDir(user *User) {
+// IsAccountConfigError reports whether err refuses a login because of how the
+// account is configured rather than a wrong credential: the defender does not
+// score it
+func IsAccountConfigError(err error) bool {
+	return errors.Is(err, ErrPlaceholderUnset) || errors.Is(err, ErrPlaceholderValue)
+}
+
+func buildUserHomeDir(user *User) error {
 	if user.HomeDir == "" {
 		if config.UsersBaseDir != "" {
+			if strings.Contains(user.Username, "~") {
+				return util.NewI18nError(
+					util.NewValidationError(fmt.Sprintf("home_dir is mandatory for the username %q: it contains \"~\"", user.Username)),
+					util.I18nErrorHomeRequired,
+				)
+			}
 			user.HomeDir = filepath.Join(config.UsersBaseDir, user.Username)
-			return
+			return nil
 		}
 		switch user.FsConfig.Provider {
 		case sdk.SFTPFilesystemProvider, sdk.S3FilesystemProvider, sdk.AzureBlobFilesystemProvider, sdk.GCSFilesystemProvider, sdk.HTTPFilesystemProvider:
-			if tempPath != "" {
-				user.HomeDir = filepath.Join(tempPath, user.Username)
-			} else {
-				user.HomeDir = filepath.Join(os.TempDir(), user.Username)
-			}
+			user.HomeDir = filepath.Join(os.TempDir(), user.Username)
 		}
 	} else {
 		user.HomeDir = filepath.Clean(user.HomeDir)
 	}
+	return nil
 }
 
 func validateFolderQuotaLimits(folder vfs.VirtualFolder) error {
@@ -2810,12 +2907,51 @@ func validateUserGroups(user *User) error {
 	return nil
 }
 
+// maxFolderSubpathLen matches the varchar(191) subpath column: the widest
+// utf8mb4 column whose unique index fits the 767-byte key limit of legacy
+// InnoDB row formats. The limit is enforced on every provider for uniform
+// semantics and portable dumps.
+const maxFolderSubpathLen = 191
+
+func validateFolderSubPathValue(value string) (string, error) {
+	cleaned := util.CleanPath(value)
+	if cleaned == "/" || cleaned != "/"+strings.TrimPrefix(strings.TrimSuffix(value, "/"), "/") {
+		return "", fmt.Errorf("invalid sub path %q", value)
+	}
+	return cleaned, nil
+}
+
+func validateFolderSubpath(vfolder *vfs.VirtualFolder) error {
+	if vfolder.Subpath == "" {
+		return nil
+	}
+	cleaned, err := validateFolderSubPathValue(vfolder.Subpath)
+	if err != nil || len(cleaned) > maxFolderSubpathLen {
+		return util.NewI18nError(
+			util.NewValidationError(fmt.Sprintf("invalid subpath %q for folder %q, it must be a canonical path of at most %d characters",
+				vfolder.Subpath, vfolder.Name, maxFolderSubpathLen)),
+			util.I18nErrorPathInvalid,
+		)
+	}
+	vfolder.Subpath = cleaned
+	return nil
+}
+
 func validateAssociatedVirtualFolders(vfolders []vfs.VirtualFolder) ([]vfs.VirtualFolder, error) {
 	if len(vfolders) == 0 {
 		return []vfs.VirtualFolder{}, nil
 	}
+	type folderMountKey struct {
+		name    string
+		subpath string
+	}
+	type folderQuotaLimits struct {
+		size  int64
+		files int
+	}
 	var virtualFolders []vfs.VirtualFolder
-	folderNames := make(map[string]bool)
+	folderMounts := make(map[folderMountKey]bool)
+	folderQuotas := make(map[string]folderQuotaLimits)
 
 	for _, v := range vfolders {
 		v.Name = config.convertName(v.Name)
@@ -2832,7 +2968,23 @@ func validateAssociatedVirtualFolders(vfolders []vfs.VirtualFolder) ([]vfs.Virtu
 		if v.Name == "" {
 			return nil, util.NewI18nError(util.NewValidationError("folder name is mandatory"), util.I18nErrorFolderNameRequired)
 		}
-		if folderNames[v.Name] {
+		if err := validateFolderSubpath(&v); err != nil {
+			return nil, err
+		}
+		// quota is folder-wide: every mount of the same folder must carry
+		// the same limits
+		if limits, ok := folderQuotas[v.Name]; ok {
+			if limits.size != v.QuotaSize || limits.files != v.QuotaFiles {
+				return nil, util.NewI18nError(
+					util.NewValidationError(fmt.Sprintf("quota limits for folder %q must be the same on all its mounts", v.Name)),
+					util.I18nErrorFolderQuotaMismatch,
+				)
+			}
+		} else {
+			folderQuotas[v.Name] = folderQuotaLimits{size: v.QuotaSize, files: v.QuotaFiles}
+		}
+		mountKey := folderMountKey{name: v.Name, subpath: v.Subpath}
+		if folderMounts[mountKey] {
 			return nil, util.NewI18nError(
 				util.NewValidationError(fmt.Sprintf("the folder %q is duplicated", v.Name)),
 				util.I18nErrorDuplicatedFolders,
@@ -2854,8 +3006,9 @@ func validateAssociatedVirtualFolders(vfolders []vfs.VirtualFolder) ([]vfs.Virtu
 			VirtualPath: cleanedVPath,
 			QuotaSize:   v.QuotaSize,
 			QuotaFiles:  v.QuotaFiles,
+			Subpath:     v.Subpath,
 		})
-		folderNames[v.Name] = true
+		folderMounts[mountKey] = true
 	}
 	return virtualFolders, nil
 }
@@ -2971,6 +3124,7 @@ func validatePublicKeys(user *User) error {
 				util.I18nErrorPubKeyInvalid,
 			)
 		}
+<<<<<<< HEAD
 		//lint:ignore SA1019 the check names DSA to reject it
 		if out.Type() == ssh.InsecureKeyAlgoDSA {
 			providerLog(logger.LevelError, "dsa public key not accepted, position: %d", idx)
@@ -2979,6 +3133,8 @@ func validatePublicKeys(user *User) error {
 				util.I18nErrorKeyInsecure,
 			)
 		}
+=======
+>>>>>>> refs/upstream-tags/v2.8.0
 		if k, ok := out.(ssh.CryptoPublicKey); ok {
 			cryptoKey := k.CryptoPublicKey()
 			if rsaKey, ok := cryptoKey.(*rsa.PublicKey); ok {
@@ -3302,7 +3458,22 @@ func validateCombinedUserFilters(user *User) error {
 	return nil
 }
 
+const (
+	maxUserEmails        = 10
+	maxDescriptionLength = 512
+	// MaxProfileItems is the maximum number of public keys and TLS certificates
+	// users can set in their profile and of allow from entries for shares
+	MaxProfileItems = 10
+)
+
 func validateEmails(user *User) error {
+	numEmails := len(user.Filters.AdditionalEmails)
+	if user.Email != "" {
+		numEmails++
+	}
+	if numEmails > maxUserEmails {
+		return util.NewValidationError(fmt.Sprintf("too many email addresses, the maximum allowed is %d", maxUserEmails))
+	}
 	if user.Email != "" && !util.IsEmailValid(user.Email) {
 		return util.NewI18nError(
 			util.NewValidationError(fmt.Sprintf("email %q is not valid", user.Email)),
@@ -3318,6 +3489,48 @@ func validateEmails(user *User) error {
 		}
 	}
 	return nil
+}
+
+// CheckProfileItems returns an error if users try to set more items than
+// allowed, such as public keys, TLS certificates or allow from entries. The
+// stored items are accepted even if they exceed the limit
+func CheckProfileItems(current, updated []string) error {
+	numUpdated := 0
+	for _, item := range updated {
+		if item != "" {
+			numUpdated++
+		}
+	}
+	if numUpdated > MaxProfileItems && numUpdated > len(current) {
+		return util.NewValidationError(fmt.Sprintf("too many items, the maximum allowed is %d", MaxProfileItems))
+	}
+	return nil
+}
+
+// CheckDescription returns an error if users try to set a description longer
+// than allowed. A description that is not changed is accepted
+func CheckDescription(current, updated string) error {
+	if updated != current && utf8.RuneCountInString(updated) > maxDescriptionLength {
+		return util.NewValidationError(fmt.Sprintf("description is too long, the maximum allowed length is %d characters",
+			maxDescriptionLength))
+	}
+	return nil
+}
+
+// CheckShareLimits returns an error if users try to set a description or more
+// allow from entries than allowed. current is the stored share, nil for a new
+// share
+func CheckShareLimits(current, updated *Share) error {
+	var description string
+	var allowFrom []string
+	if current != nil {
+		description = current.Description
+		allowFrom = current.AllowFrom
+	}
+	if err := CheckDescription(description, updated.Description); err != nil {
+		return err
+	}
+	return CheckProfileItems(allowFrom, updated.AllowFrom)
 }
 
 func validateBaseParams(user *User) error {
@@ -3379,7 +3592,7 @@ func hashPlainPassword(plainPwd string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("bcrypt hashing error: %w", err)
 		}
-		return util.BytesToString(pwd), nil
+		return string(pwd), nil
 	}
 	pwd, err := argon2id.CreateHash(plainPwd, argon2Params)
 	if err != nil {
@@ -3388,34 +3601,86 @@ func hashPlainPassword(plainPwd string) (string, error) {
 	return pwd, nil
 }
 
-func createUserPasswordHash(user *User) error {
-	if user.Password != "" && !user.IsPasswordHashed() {
-		for _, g := range user.Groups {
-			if g.Type == sdk.GroupTypePrimary {
-				group, err := GroupExists(g.Name)
-				if err != nil {
-					return errors.New("unable to load group password policies")
-				}
-				if minEntropy := group.UserSettings.Filters.PasswordStrength; minEntropy > 0 {
-					if err := passwordvalidator.Validate(user.Password, float64(minEntropy)); err != nil {
-						return util.NewI18nError(util.NewValidationError(err.Error()), util.I18nErrorPasswordComplexity)
-					}
-				}
-			}
-		}
-		if minEntropy := user.getMinPasswordEntropy(); minEntropy > 0 {
-			if err := passwordvalidator.Validate(user.Password, minEntropy); err != nil {
-				return util.NewI18nError(util.NewValidationError(err.Error()), util.I18nErrorPasswordComplexity)
-			}
-		}
-		hashedPwd, err := hashPlainPassword(user.Password)
-		if err != nil {
-			return err
-		}
-		user.Password = hashedPwd
-		user.LastPasswordChange = util.GetTimeAsMsSinceEpoch(time.Now())
+// ValidatePasswordLength returns an error if the plain text password is too long
+func ValidatePasswordLength(password string) error {
+	if len(password) > maxPasswordLength {
+		return util.NewI18nError(
+			util.NewValidationError(fmt.Sprintf("the password cannot be longer than %d characters", maxPasswordLength)),
+			util.I18nErrorPasswordTooLong,
+		)
 	}
 	return nil
+}
+
+// createUserPasswordHash hashes the user password, a password that is already
+// hashed is stored as is
+func createUserPasswordHash(user *User) error {
+	if user.Password != "" && (user.plainPassword || !user.IsPasswordHashed()) {
+		return hashUserPassword(user)
+	}
+	return nil
+}
+
+// hashUserPassword checks the plain text user password against the password
+// policies and replaces it with its hash, even if it looks like a hash
+func hashUserPassword(user *User) error {
+	if err := ValidatePasswordLength(user.Password); err != nil {
+		return err
+	}
+	for _, g := range user.Groups {
+		if g.Type == sdk.GroupTypePrimary {
+			group, err := GroupExists(g.Name)
+			if err != nil {
+				return errors.New("unable to load group password policies")
+			}
+			if minEntropy := group.UserSettings.Filters.PasswordStrength; minEntropy > 0 {
+				if err := passwordvalidator.Validate(user.Password, float64(minEntropy)); err != nil {
+					return util.NewI18nError(util.NewValidationError(err.Error()), util.I18nErrorPasswordComplexity)
+				}
+			}
+		}
+	}
+	if minEntropy := user.getMinPasswordEntropy(); minEntropy > 0 {
+		if err := passwordvalidator.Validate(user.Password, minEntropy); err != nil {
+			return util.NewI18nError(util.NewValidationError(err.Error()), util.I18nErrorPasswordComplexity)
+		}
+	}
+	hashedPwd, err := hashPlainPassword(user.Password)
+	if err != nil {
+		return err
+	}
+	user.Password = hashedPwd
+	user.plainPassword = false
+	user.LastPasswordChange = util.GetTimeAsMsSinceEpoch(time.Now())
+	return nil
+}
+
+func saturatingAdd(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
+func addToQuotaCounter(a, b int64) int64 {
+	return max(saturatingAdd(a, b), 0)
+}
+
+func addToQuotaCounterInt(a, b int) int {
+	return max(saturatingAddInt(a, b), 0)
+}
+
+func saturatingAddInt(a, b int) int {
+	if b > 0 && a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	if b < 0 && a < math.MinInt-b {
+		return math.MinInt
+	}
+	return a + b
 }
 
 // ValidateFolder returns an error if the folder is not valid
@@ -3446,7 +3711,7 @@ func ValidateFolder(folder *vfs.BaseVirtualFolder) error {
 		folder.MappedPath = cleanedMPath
 	}
 	if folder.HasRedactedSecret() {
-		return errors.New("cannot save a folder with a redacted secret")
+		return util.NewValidationError("cannot save a folder with a redacted secret")
 	}
 	return folder.FsConfig.Validate(folder.GetEncryptionAdditionalData())
 }
@@ -3458,7 +3723,9 @@ func ValidateUser(user *User) error {
 	user.HasPassword = false
 	user.SetEmptySecretsIfNil()
 	user.applyNamingRules()
-	buildUserHomeDir(user)
+	if err := buildUserHomeDir(user); err != nil {
+		return err
+	}
 	if err := validateBaseParams(user); err != nil {
 		return err
 	}
@@ -3693,8 +3960,8 @@ func checkUserAndPubKey(user *User, pubKey []byte, isSSHCert bool) (User, string
 	for idx, key := range user.PublicKeys {
 		storedKey, comment, _, _, err := ssh.ParseAuthorizedKey(util.StringToBytes(key))
 		if err != nil {
-			providerLog(logger.LevelError, "error parsing stored public key %d for user %s: %v", idx, user.Username, err)
-			return *user, "", err
+			providerLog(logger.LevelWarn, "error parsing stored public key %d for user %s: %v", idx, user.Username, err)
+			continue
 		}
 		if bytes.Equal(storedKey.Marshal(), pubKey) {
 			return *user, fmt.Sprintf("%s:%s", ssh.FingerprintSHA256(storedKey), comment), nil
@@ -3723,6 +3990,9 @@ func compareDigestPasswordAndHash(user *User, password string) bool {
 }
 
 func compareUnixPasswordAndHash(user *User, password string) (bool, error) {
+	if len(password) > maxPasswordLength {
+		return false, ErrInvalidCredentials
+	}
 	if strings.HasPrefix(user.Password, yescryptPwdPrefix) {
 		return compareYescryptPassword(user.Password, password)
 	}
@@ -3846,6 +4116,20 @@ func sendKeyboardAuthHTTPReq(url string, request *plugin.KeyboardAuthRequest) (*
 	return &response, err
 }
 
+type prefetchedChallenge struct {
+	client  ssh.KeyboardInteractiveChallenge
+	answers []string
+	used    bool
+}
+
+func (c *prefetchedChallenge) challenge(name, instruction string, questions []string, echos []bool) ([]string, error) {
+	if !c.used {
+		c.used = true
+		return c.answers, nil
+	}
+	return c.client(name, instruction, questions, echos)
+}
+
 func doBuiltinKeyboardInteractiveAuth(user *User, client ssh.KeyboardInteractiveChallenge,
 	ip, protocol string, isPartialAuth bool,
 ) (int, error) {
@@ -3854,7 +4138,7 @@ func doBuiltinKeyboardInteractiveAuth(user *User, client ssh.KeyboardInteractive
 	}
 	hasSecondFactor := user.Filters.TOTPConfig.Enabled && slices.Contains(user.Filters.TOTPConfig.Protocols, protocolSSH)
 	if !isPartialAuth || !hasSecondFactor {
-		answers, err := client("", "", []string{"Password: "}, []bool{false})
+		answers, err := client("", "", []string{passwordPrompt}, []bool{false})
 		if err != nil {
 			return 0, err
 		}
@@ -4025,12 +4309,35 @@ func getKeyboardInteractiveAnswers(client ssh.KeyboardInteractiveChallenge, resp
 	return answers, err
 }
 
+func isValidKeyboardInteractiveAnswer(answer string) bool {
+	if !utf8.ValidString(answer) {
+		return false
+	}
+	for _, r := range answer {
+		if r == '\t' {
+			continue
+		}
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return false
+		}
+	}
+	return true
+}
+
 func handleProgramInteractiveQuestions(client ssh.KeyboardInteractiveChallenge, response *plugin.KeyboardAuthResponse,
 	user *User, stdin io.WriteCloser, ip, protocol string,
 ) error {
 	answers, err := getKeyboardInteractiveAnswers(client, response, user, ip, protocol)
 	if err != nil {
 		return err
+	}
+	// each answer is written as a line
+	for _, answer := range answers {
+		if !isValidKeyboardInteractiveAnswer(answer) {
+			err = errors.New("keyboard interactive answers cannot contain control characters or invalid UTF-8")
+			providerLog(logger.LevelInfo, "keyboard interactive auth error: %v", err)
+			return err
+		}
 	}
 	for _, answer := range answers {
 		if runtime.GOOS == "windows" {
@@ -4101,16 +4408,15 @@ func executeKeyboardInteractiveProgram(user *User, authHook string, client ssh.K
 	stdin.Close()
 	once.Do(func() { terminateInteractiveAuthProgram(cmd, true) })
 	go func() {
-		_, err := cmd.Process.Wait()
-		if err != nil {
-			providerLog(logger.LevelWarn, "error waiting for %q process to exit: %v", authHook, err)
+		if err := cmd.Wait(); err != nil {
+			providerLog(logger.LevelDebug, "keyboard interactive program %q exited with error: %v", authHook, err)
 		}
 	}()
 
 	return authResult, err
 }
 
-func doKeyboardInteractiveAuth(user *User, authHook string, client ssh.KeyboardInteractiveChallenge,
+func doKeyboardInteractiveAuth(user *User, usePlugin bool, authHook string, client ssh.KeyboardInteractiveChallenge,
 	ip, protocol string, isPartialAuth bool,
 ) (User, error) {
 	if err := user.LoadAndApplyGroupSettings(); err != nil {
@@ -4119,7 +4425,7 @@ func doKeyboardInteractiveAuth(user *User, authHook string, client ssh.KeyboardI
 	var authResult int
 	var err error
 	if !user.Filters.Hooks.ExternalAuthDisabled {
-		if plugin.Handler.HasAuthScope(plugin.AuthScopeKeyboardInteractive) {
+		if usePlugin {
 			authResult, err = executeKeyboardInteractivePlugin(user, client, ip, protocol)
 			if authResult == 1 && err == nil {
 				authResult, err = checkKeyboardInteractiveSecondFactor(user, client, protocol)
@@ -4309,6 +4615,7 @@ func executePreLoginHook(username, loginMethod, ip, protocol string, oidcTokenFi
 	if err != nil {
 		return u, fmt.Errorf("invalid pre-login hook response %q, error: %v", out, err)
 	}
+<<<<<<< HEAD
 	// the response is saved and the login continues with the resulting account, so it
 	// must match the login username. Accounts are stored with the naming rules applied
 	u.Username = config.convertName(u.Username)
@@ -4334,6 +4641,35 @@ func executePreLoginHook(username, loginMethod, ip, protocol string, oidcTokenFi
 		u.Filters.TOTPConfig = totpConfig
 		u.Filters.RecoveryCodes = recoveryCodes
 		err = provider.updateUser(&u, updateUnconditionally)
+=======
+	// the returned user is saved and the login continues with it, so it must match
+	// the login username. Accounts are stored with the naming rules applied
+	user.Username = config.convertName(user.Username)
+	if user.Username != config.convertName(username) {
+		return u, fmt.Errorf("pre-login hook returned username %q for the login username %q", user.Username, username)
+	}
+	if u.ID > 0 {
+		user.ID = u.ID
+		user.UsedQuotaSize = u.UsedQuotaSize
+		user.UsedQuotaFiles = u.UsedQuotaFiles
+		user.UsedUploadDataTransfer = u.UsedUploadDataTransfer
+		user.UsedDownloadDataTransfer = u.UsedDownloadDataTransfer
+		user.LastQuotaUpdate = u.LastQuotaUpdate
+		user.LastLogin = u.LastLogin
+		user.LastPasswordChange = u.LastPasswordChange
+		user.FirstDownload = u.FirstDownload
+		user.FirstUpload = u.FirstUpload
+		// preserve TOTP config and recovery codes
+		user.Filters.TOTPConfig = u.Filters.TOTPConfig
+		user.Filters.RecoveryCodes = u.Filters.RecoveryCodes
+		if err := provider.updateUser(&user, updateUnconditionally); err != nil {
+			return u, err
+		}
+	} else {
+		if err := provider.addUser(&user); err != nil {
+			return u, err
+		}
+>>>>>>> refs/upstream-tags/v2.8.0
 	}
 	if err != nil {
 		return u, err
@@ -4360,8 +4696,7 @@ func ExecutePostLoginHook(user *User, loginMethod, ip, protocol string, err erro
 	if config.PostLoginScope == 2 && err != nil {
 		return
 	}
-
-	go func() {
+	go func(user User) {
 		actionsConcurrencyGuard <- struct{}{}
 		defer func() {
 			<-actionsConcurrencyGuard
@@ -4407,18 +4742,17 @@ func ExecutePostLoginHook(user *User, loginMethod, ip, protocol string, err erro
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 
-		cmd := exec.CommandContext(ctx, config.PostLoginHook, args...)
-		cmd.Env = append(env,
-			fmt.Sprintf("SFTPGO_LOGIND_USER=%s", userAsJSON),
+		env = append(env,
+			fmt.Sprintf("SFTPGO_LOGIND_USERNAME=%s", user.Username),
 			fmt.Sprintf("SFTPGO_LOGIND_IP=%s", ip),
 			fmt.Sprintf("SFTPGO_LOGIND_METHOD=%s", loginMethod),
 			fmt.Sprintf("SFTPGO_LOGIND_STATUS=%s", status),
 			fmt.Sprintf("SFTPGO_LOGIND_PROTOCOL=%s", protocol))
 		startTime := time.Now()
-		err = cmd.Run()
+		err = runHookWithObject(ctx, config.PostLoginHook, args, env, "SFTPGO_LOGIND_USER", userAsJSON)
 		providerLog(logger.LevelDebug, "post login hook executed for user %q, ip %v, protocol %v, elapsed %v err: %v",
 			user.Username, ip, protocol, time.Since(startTime), err)
-	}()
+	}(user.getACopy())
 }
 
 func getExternalAuthResponse(username, password, pkey, keyboardInteractive, ip, protocol string, cert *x509.Certificate,
@@ -4492,6 +4826,7 @@ func getExternalAuthResponse(username, password, pkey, keyboardInteractive, ip, 
 func updateUserFromExtAuthResponse(user *User, password, pkey string) {
 	if password != "" {
 		user.Password = password
+		user.plainPassword = true
 	}
 	if pkey != "" && !util.IsStringPrefixInSlice(pkey, user.PublicKeys) {
 		user.PublicKeys = append(user.PublicKeys, pkey)
@@ -4652,8 +4987,13 @@ func doPluginAuth(username, password string, pubKey []byte, ip, protocol string,
 	if err != nil {
 		return user, fmt.Errorf("invalid plugin auth response: %v", err)
 	}
+<<<<<<< HEAD
 	// the response is saved and the login continues with the resulting account, so it
 	// must match the login username. Accounts are stored with the naming rules applied
+=======
+	// the returned user is saved and the login continues with it, so it must match
+	// the login username. Accounts are stored with the naming rules applied
+>>>>>>> refs/upstream-tags/v2.8.0
 	user.Username = config.convertName(user.Username)
 	if user.Username != config.convertName(username) {
 		return u, fmt.Errorf("plugin auth returned username %q for the login username %q", user.Username, username)
@@ -4745,13 +5085,17 @@ func isExternalAuthConfigured(loginMethod string) bool {
 		if config.ExternalAuthScope == 0 {
 			return true
 		}
+		var scope int
 		switch loginMethod {
 		case LoginMethodPassword:
-			return config.ExternalAuthScope&1 != 0
+			scope = 1
 		case LoginMethodTLSCertificate:
-			return config.ExternalAuthScope&8 != 0
+			scope = 8
 		case LoginMethodTLSCertificateAndPwd:
-			return config.ExternalAuthScope&1 != 0 || config.ExternalAuthScope&8 != 0
+			scope = 1 | 8
+		}
+		if config.ExternalAuthScope&scope != 0 {
+			return true
 		}
 	}
 	switch loginMethod {

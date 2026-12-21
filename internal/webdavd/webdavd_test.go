@@ -39,10 +39,12 @@ import (
 
 	"github.com/minio/sio"
 	"github.com/pkg/sftp"
+	"github.com/rs/xid"
 	"github.com/rs/zerolog"
 	"github.com/sftpgo/sdk"
 	sdkkms "github.com/sftpgo/sdk/kms"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/studio-b12/gowebdav"
 	"golang.org/x/crypto/ssh"
 
@@ -259,6 +261,7 @@ var (
 	hookCmdPath     string
 	extAuthPath     string
 	preLoginPath    string
+	checkPwdPath    string
 	postConnectPath string
 	preDownloadPath string
 	preUploadPath   string
@@ -398,6 +401,7 @@ func TestMain(m *testing.M) {
 
 	extAuthPath = filepath.Join(homeBasePath, "extauth.sh")
 	preLoginPath = filepath.Join(homeBasePath, "prelogin.sh")
+	checkPwdPath = filepath.Join(homeBasePath, "checkpwd.sh")
 	postConnectPath = filepath.Join(homeBasePath, "postconnect.sh")
 	preDownloadPath = filepath.Join(homeBasePath, "predownload.sh")
 	preUploadPath = filepath.Join(homeBasePath, "preupload.sh")
@@ -435,6 +439,7 @@ func TestMain(m *testing.M) {
 	os.Remove(logFilePath)
 	os.Remove(extAuthPath)
 	os.Remove(preLoginPath)
+	os.Remove(checkPwdPath)
 	os.Remove(postConnectPath)
 	os.Remove(preDownloadPath)
 	os.Remove(preUploadPath)
@@ -557,7 +562,8 @@ func TestBasicHandling(t *testing.T) {
 		user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
 		assert.NoError(t, err)
 		assert.Greater(t, user.FirstUpload, int64(0))
-		assert.Greater(t, user.FirstDownload, int64(0)) // webdav read the mime type
+		// the content type is detected from the extension, the file is not read
+		assert.Equal(t, int64(0), user.FirstDownload)
 		// overwrite an existing file
 		err = uploadFileWithRawClient(testFilePath, testFileName, user.Username, defaultPassword,
 			true, testFileSize, client)
@@ -574,7 +580,11 @@ func TestBasicHandling(t *testing.T) {
 		assert.Equal(t, expectedQuotaFiles, user.UsedQuotaFiles)
 		assert.Equal(t, expectedQuotaSize, user.UsedQuotaSize)
 		assert.Greater(t, user.FirstUpload, int64(0))
-		assert.Greater(t, user.FirstDownload, int64(0))
+		// the transfer is closed after the response is sent
+		assert.Eventually(t, func() bool {
+			u, _, err := httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+			return err == nil && u.FirstDownload > 0
+		}, 2*time.Second, 50*time.Millisecond)
 		err = client.Rename(testFileName, testFileName+"1", false)
 		assert.NoError(t, err)
 		_, err = client.Stat(testFileName)
@@ -613,7 +623,7 @@ func TestBasicHandling(t *testing.T) {
 		files, err := client.ReadDir(testDir)
 		assert.NoError(t, err)
 		assert.Len(t, files, 5)
-		err = client.Copy(testDir, testDir+"_copy", false) //nolint:goconst
+		err = client.Copy(testDir, testDir+"_copy", false)
 		assert.NoError(t, err)
 		err = client.RemoveAll(testDir)
 		assert.NoError(t, err)
@@ -623,9 +633,9 @@ func TestBasicHandling(t *testing.T) {
 		err = os.Remove(localDownloadPath)
 		assert.NoError(t, err)
 		if user.Username == defaultUsername {
-			err = os.RemoveAll(user.GetHomeDir())
-			assert.NoError(t, err)
 			_, err = httpdtest.RemoveUser(user, http.StatusOK)
+			assert.NoError(t, err)
+			err = os.RemoveAll(user.GetHomeDir())
 			assert.NoError(t, err)
 			user.Password = defaultPassword
 			user.ID = 0
@@ -645,6 +655,118 @@ func TestBasicHandling(t *testing.T) {
 	assert.Equal(t, int32(0), common.Connections.GetTotalTransfers())
 	status := webdavd.GetStatus()
 	assert.True(t, status.IsActive)
+}
+
+func TestCopyMoveOverlap(t *testing.T) {
+	user, _, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
+	assert.NoError(t, err)
+	client := getWebDavClient(user, false, nil)
+	dir := "overlap"
+	filePath := path.Join(dir, testFileName)
+	assert.NoError(t, client.Mkdir(dir, os.ModePerm))
+	assert.NoError(t, client.Write(filePath, []byte("content"), os.ModePerm))
+	// replacing the parent with one of its files would remove the source
+	err = client.Copy(filePath, dir, true)
+	assert.True(t, gowebdav.IsErrCode(err, http.StatusForbidden), "unexpected error: %v", err)
+	err = client.Rename(filePath, dir, true)
+	assert.True(t, gowebdav.IsErrCode(err, http.StatusForbidden), "unexpected error: %v", err)
+	data, err := os.ReadFile(filepath.Join(user.GetHomeDir(), dir, testFileName))
+	assert.NoError(t, err)
+	assert.Equal(t, []byte("content"), data)
+	// a directory copied below itself would copy its own copy
+	err = client.Copy(dir, path.Join(dir, "sub"), false)
+	assert.True(t, gowebdav.IsErrCode(err, http.StatusForbidden), "unexpected error: %v", err)
+	_, err = os.Stat(filepath.Join(user.GetHomeDir(), dir, "sub"))
+	assert.True(t, os.IsNotExist(err))
+	// distinct paths are copied and moved
+	assert.NoError(t, client.Copy(filePath, dir+"_copy", true))
+	assert.NoError(t, client.Rename(dir+"_copy", dir+"_moved", true))
+	if _, err := os.Stat(filepath.Join(user.GetHomeDir(), strings.ToUpper(dir))); err == nil {
+		// case-insensitive storage: an ancestor spelled with a different case is the same directory
+		err = client.Copy(filePath, strings.ToUpper(dir), true)
+		assert.True(t, gowebdav.IsErrCode(err, http.StatusForbidden), "unexpected error: %v", err)
+	} else {
+		// case-sensitive storage: case variants are distinct entries
+		assert.NoError(t, client.Copy(filePath, strings.ToUpper(dir), true))
+		assert.NoError(t, client.Rename(dir+"_moved", strings.ToUpper(dir)+"_MOVED", false))
+	}
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
+func TestCopyLinks(t *testing.T) {
+	user, _, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
+	assert.NoError(t, err)
+	client := getWebDavClient(user, false, nil)
+	homeDir := user.GetHomeDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(homeDir, "dir"), os.ModePerm))
+	assert.NoError(t, os.WriteFile(filepath.Join(homeDir, "dir", "f"), []byte("content"), 0o666))
+	if err := os.Symlink("f", filepath.Join(homeDir, "dir", "lnk")); err != nil {
+		t.Skipf("unable to create a symlink: %v", err)
+	}
+	// a link inside the copied directory is skipped, as by the other protocols
+	assert.NoError(t, client.Copy("dir", "dir_copy", false))
+	data, err := os.ReadFile(filepath.Join(homeDir, "dir_copy", "f"))
+	assert.NoError(t, err)
+	assert.Equal(t, []byte("content"), data)
+	_, err = os.Lstat(filepath.Join(homeDir, "dir_copy", "lnk"))
+	assert.True(t, os.IsNotExist(err), "unexpected error: %v", err)
+	// a link as the source of a copy is refused, a move renames the link
+	err = client.Copy(path.Join("dir", "lnk"), "lnk_copy", false)
+	assert.True(t, gowebdav.IsErrCode(err, http.StatusForbidden), "unexpected error: %v", err)
+	assert.NoError(t, client.Rename(path.Join("dir", "lnk"), path.Join("dir", "lnk_moved"), false))
+	info, err := os.Lstat(filepath.Join(homeDir, "dir", "lnk_moved"))
+	if assert.NoError(t, err) {
+		assert.NotZero(t, info.Mode()&os.ModeSymlink)
+	}
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(homeDir)
+	assert.NoError(t, err)
+}
+
+func TestCopyIntoItselfThroughFolder(t *testing.T) {
+	u := getTestUser()
+	mappedPath := filepath.Join(os.TempDir(), "alias_"+xid.New().String())
+	assert.NoError(t, os.MkdirAll(filepath.Join(u.GetHomeDir(), "dst"), os.ModePerm))
+	assert.NoError(t, os.MkdirAll(filepath.Join(u.GetHomeDir(), "src"), os.ModePerm))
+	assert.NoError(t, os.WriteFile(filepath.Join(u.GetHomeDir(), "src", "f.txt"), []byte("content"), 0o666))
+	// a folder mounted inside the source reaches the parent of the target through a link
+	if err := os.Symlink(filepath.Join(u.GetHomeDir(), "dst"), mappedPath); err != nil {
+		t.Skipf("unable to create a symlink: %v", err)
+	}
+	folder, _, err := httpdtest.AddFolder(vfs.BaseVirtualFolder{
+		Name:       filepath.Base(mappedPath),
+		MappedPath: mappedPath,
+	}, http.StatusCreated)
+	assert.NoError(t, err)
+	u.VirtualFolders = append(u.VirtualFolders, vfs.VirtualFolder{
+		BaseVirtualFolder: vfs.BaseVirtualFolder{
+			Name: folder.Name,
+		},
+		VirtualPath: "/src/m",
+	})
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+	client := getWebDavClient(user, false, nil)
+
+	err = client.Copy("src", "dst/sub", false)
+	assert.True(t, gowebdav.IsErrCode(err, http.StatusForbidden), "unexpected error: %v", err)
+	// the copy stops at the target, after creating the directory it would copy into
+	entries, err := os.ReadDir(filepath.Join(user.GetHomeDir(), "dst", "sub", "m", "sub"))
+	assert.NoError(t, err)
+	assert.Empty(t, entries)
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveFolder(folder, http.StatusOK)
+	assert.NoError(t, err)
+	assert.NoError(t, os.Remove(mappedPath))
+	assert.NoError(t, os.RemoveAll(user.GetHomeDir()))
 }
 
 func TestBasicHandlingCryptFs(t *testing.T) {
@@ -911,6 +1033,87 @@ func TestLockAfterDelete(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestLockNameAliases(t *testing.T) {
+	u := getTestUser()
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+
+	client := getWebDavClient(user, false, nil)
+	assert.NoError(t, checkBasicFunc(client))
+	testFilePath := filepath.Join(homeBasePath, testFileName)
+	testFileSize := int64(65535)
+	err = createTestFile(testFilePath, testFileSize)
+	assert.NoError(t, err)
+	err = uploadFileWithRawClient(testFilePath, testFileName, user.Username, defaultPassword,
+		false, testFileSize, client)
+	assert.NoError(t, err)
+	lockBody := `<?xml version="1.0" encoding="utf-8" ?><d:lockinfo xmlns:d="DAV:"><d:lockscope><d:exclusive/></d:lockscope><d:locktype><d:write/></d:locktype></d:lockinfo>`
+	// the backslash is converted to a slash, so this is a lock on the test file
+	req, err := http.NewRequest("LOCK", fmt.Sprintf("http://%v/missing%v..%v%v", webDavServerAddr, `\`,
+		strings.Repeat(`/\`, 1000), testFileName), bytes.NewReader([]byte(lockBody)))
+	assert.NoError(t, err)
+	req.SetBasicAuth(u.Username, u.Password)
+	httpClient := httpclient.GetHTTPClient()
+	resp, err := httpClient.Do(req)
+	assert.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	response, err := io.ReadAll(resp.Body)
+	assert.NoError(t, err)
+	re := regexp.MustCompile(`\<D:locktoken><D:href>.*</D:href>`)
+	lockToken := string(re.Find(response))
+	lockToken = strings.Replace(lockToken, "<D:locktoken><D:href>", "", 1)
+	lockToken = strings.Replace(lockToken, "</D:href>", "", 1)
+	err = resp.Body.Close()
+	assert.NoError(t, err)
+	// the file is locked whatever name is used to request it
+	for _, name := range []string{testFileName, `\` + testFileName, `missing\..\` + testFileName} {
+		req, err = http.NewRequest("LOCK", fmt.Sprintf("http://%v/%v", webDavServerAddr, name), bytes.NewReader([]byte(lockBody)))
+		assert.NoError(t, err)
+		req.SetBasicAuth(u.Username, u.Password)
+		resp, err = httpClient.Do(req)
+		assert.NoError(t, err)
+		assert.Equal(t, http.StatusLocked, resp.StatusCode, name)
+		err = resp.Body.Close()
+		assert.NoError(t, err)
+
+		req, err = http.NewRequest(http.MethodDelete, fmt.Sprintf("http://%v/%v", webDavServerAddr, name), nil)
+		assert.NoError(t, err)
+		req.SetBasicAuth(u.Username, u.Password)
+		resp, err = httpClient.Do(req)
+		assert.NoError(t, err)
+		assert.Equal(t, http.StatusLocked, resp.StatusCode, name)
+		err = resp.Body.Close()
+		assert.NoError(t, err)
+	}
+	_, err = client.Stat(testFileName)
+	assert.NoError(t, err)
+	// the lock is removed with the file
+	req, err = http.NewRequest(http.MethodDelete, fmt.Sprintf("http://%v/%v%v", webDavServerAddr, `\`, testFileName), nil)
+	assert.NoError(t, err)
+	req.Header.Set("If", fmt.Sprintf("(%v)", lockToken))
+	req.SetBasicAuth(u.Username, u.Password)
+	resp, err = httpClient.Do(req)
+	assert.NoError(t, err)
+	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+	err = resp.Body.Close()
+	assert.NoError(t, err)
+	req, err = http.NewRequest("LOCK", fmt.Sprintf("http://%v/%v", webDavServerAddr, testFileName), bytes.NewReader([]byte(lockBody)))
+	assert.NoError(t, err)
+	req.SetBasicAuth(u.Username, u.Password)
+	resp, err = httpClient.Do(req)
+	assert.NoError(t, err)
+	assert.Equal(t, http.StatusCreated, resp.StatusCode)
+	err = resp.Body.Close()
+	assert.NoError(t, err)
+
+	err = os.Remove(testFilePath)
+	assert.NoError(t, err)
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
 func TestMtimeHeader(t *testing.T) {
 	u := getTestUser()
 	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
@@ -965,6 +1168,36 @@ func TestMtimeHeader(t *testing.T) {
 		assert.Equal(t, time.Unix(1666779480, 0).UTC(), info.ModTime().UTC())
 	}
 
+	// the header is ignored without the chtimes permission
+	u1 := getTestUser()
+	u1.Username += "_nochtimes"
+	u1.Permissions["/"] = []string{dataprovider.PermListItems, dataprovider.PermDownload, dataprovider.PermUpload,
+		dataprovider.PermOverwrite, dataprovider.PermCreateDirs}
+	userNoChtimes, _, err := httpdtest.AddUser(u1, http.StatusCreated)
+	assert.NoError(t, err)
+	clientNoChtimes := getWebDavClient(userNoChtimes, false, nil)
+	err = uploadFileWithRawClient(testFilePath, testFileName, userNoChtimes.Username, defaultPassword,
+		false, testFileSize, clientNoChtimes, dataprovider.KeyValue{Key: ocMtimeHeader, Value: "1668879480"})
+	assert.NoError(t, err)
+	info, err = clientNoChtimes.Stat(testFileName)
+	if assert.NoError(t, err) {
+		assert.NotEqual(t, time.Unix(1668879480, 0).UTC(), info.ModTime().UTC())
+		assert.WithinDuration(t, time.Now(), info.ModTime(), 2*time.Minute)
+	}
+	// the same on overwrite
+	err = uploadFileWithRawClient(testFilePath, testFileName, userNoChtimes.Username, defaultPassword,
+		false, testFileSize, clientNoChtimes, dataprovider.KeyValue{Key: ocMtimeHeader, Value: "1667879480"})
+	assert.NoError(t, err)
+	info, err = clientNoChtimes.Stat(testFileName)
+	if assert.NoError(t, err) {
+		assert.NotEqual(t, time.Unix(1667879480, 0).UTC(), info.ModTime().UTC())
+		assert.WithinDuration(t, time.Now(), info.ModTime(), 2*time.Minute)
+	}
+	_, err = httpdtest.RemoveUser(userNoChtimes, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(userNoChtimes.GetHomeDir())
+	assert.NoError(t, err)
+
 	_, err = httpdtest.RemoveUser(user, http.StatusOK)
 	assert.NoError(t, err)
 	err = os.RemoveAll(user.GetHomeDir())
@@ -993,6 +1226,12 @@ func TestUploadETag(t *testing.T) {
 	testFileSize := int64(65535)
 	err = createTestFile(testFilePath, testFileSize)
 	assert.NoError(t, err)
+<<<<<<< HEAD
+=======
+	smallTestFilePath := filepath.Join(homeBasePath, "small_"+testFileName)
+	err = createTestFile(smallTestFilePath, 100)
+	assert.NoError(t, err)
+>>>>>>> refs/upstream-tags/v2.8.0
 
 	for _, tc := range []struct {
 		user    dataprovider.User
@@ -1001,7 +1240,11 @@ func TestUploadETag(t *testing.T) {
 		{getTestUser(), true},
 		{getTestUserWithCryptFs(), true},
 		{cryptUserWithQuota, true},
+<<<<<<< HEAD
 		{sftpUser, false},
+=======
+		{sftpUser, true},
+>>>>>>> refs/upstream-tags/v2.8.0
 		{sftpUserWithQuota, true},
 	} {
 		user, _, err := httpdtest.AddUser(tc.user, http.StatusCreated)
@@ -1022,6 +1265,22 @@ func TestUploadETag(t *testing.T) {
 			headETag, err = getETagWithHead(testFileName, user.Username, defaultPassword)
 			assert.NoError(t, err, user.Username)
 			assert.Equal(t, etag, headETag, user.Username)
+<<<<<<< HEAD
+=======
+			body, err = getPropfindResponse(testFileName, user.Username, defaultPassword)
+			assert.NoError(t, err, user.Username)
+			assert.Contains(t, body, strings.Trim(etag, `"`), user.Username)
+			// overwrite with a file of a different size
+			etag, err = uploadFileGetETag(smallTestFilePath, testFileName, user.Username, defaultPassword)
+			assert.NoError(t, err, user.Username)
+			assert.NotEmpty(t, etag, user.Username)
+			headETag, err = getETagWithHead(testFileName, user.Username, defaultPassword)
+			assert.NoError(t, err, user.Username)
+			assert.Equal(t, etag, headETag, user.Username)
+			body, err = getPropfindResponse(testFileName, user.Username, defaultPassword)
+			assert.NoError(t, err, user.Username)
+			assert.Contains(t, body, strings.Trim(etag, `"`), user.Username)
+>>>>>>> refs/upstream-tags/v2.8.0
 		} else {
 			assert.Empty(t, etag, user.Username)
 		}
@@ -1037,6 +1296,11 @@ func TestUploadETag(t *testing.T) {
 	assert.NoError(t, err)
 	err = os.Remove(testFilePath)
 	assert.NoError(t, err)
+<<<<<<< HEAD
+=======
+	err = os.Remove(smallTestFilePath)
+	assert.NoError(t, err)
+>>>>>>> refs/upstream-tags/v2.8.0
 }
 
 func TestRenameWithLock(t *testing.T) {
@@ -1143,6 +1407,14 @@ func TestPropPatch(t *testing.T) {
 		assert.NoError(t, err)
 		_, err = httpdtest.RemoveUser(user, http.StatusOK)
 		assert.NoError(t, err)
+		// close the cached SFTP connection to the local user too, it keeps
+		// the shared home dir root open and on Windows an open root prevents
+		// the home dir removal
+		for _, stat := range common.Connections.GetStats("") {
+			common.Connections.Close(stat.ConnectionID, "")
+		}
+		assert.Eventually(t, func() bool { return len(common.Connections.GetStats("")) == 0 },
+			2*time.Second, 100*time.Millisecond)
 		err = os.RemoveAll(user.GetHomeDir())
 		assert.NoError(t, err)
 	}
@@ -1238,7 +1510,7 @@ func TestDefender(t *testing.T) {
 		assert.Equal(t, 1, host.Score)
 	}
 
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		client = getWebDavClient(user, false, nil)
 		assert.Error(t, checkBasicFunc(client))
 	}
@@ -1488,6 +1760,58 @@ func TestExternalAuthAnonymousGroupInheritance(t *testing.T) {
 	err = dataprovider.Initialize(providerConf, configDir, true)
 	assert.NoError(t, err)
 	err = os.Remove(extAuthPath)
+	assert.NoError(t, err)
+}
+
+func TestCheckPwdHookCachedUser(t *testing.T) {
+	if runtime.GOOS == osWindows {
+		t.Skip("this test is not available on Windows")
+	}
+	err := dataprovider.Close()
+	assert.NoError(t, err)
+	err = config.LoadConfig(configDir, "")
+	assert.NoError(t, err)
+	providerConf := config.GetProviderConf()
+	err = os.WriteFile(checkPwdPath, getCheckPwdScriptsContents(1), os.ModePerm)
+	assert.NoError(t, err)
+	providerConf.CheckPasswordHook = checkPwdPath
+	providerConf.CheckPasswordScope = 4
+	err = dataprovider.Initialize(providerConf, configDir, true)
+	assert.NoError(t, err)
+	user, _, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
+	assert.NoError(t, err)
+	client := getWebDavClient(user, false, nil)
+	assert.NoError(t, checkBasicFunc(client))
+	_, ok := dataprovider.GetCachedWebDAVUser(user.Username)
+	assert.True(t, ok)
+	// a password accepted by the hook replaces the cached one
+	otherUser := user
+	otherUser.Password = "another password"
+	otherClient := getWebDavClient(otherUser, false, nil)
+	assert.NoError(t, checkBasicFunc(otherClient))
+	cachedUser, ok := dataprovider.GetCachedWebDAVUser(user.Username)
+	if assert.True(t, ok) {
+		assert.Equal(t, otherUser.Password, cachedUser.Password)
+	}
+	// the hook now rejects any password: the cached one is still accepted,
+	// the other ones are checked again
+	err = os.WriteFile(checkPwdPath, getCheckPwdScriptsContents(0), os.ModePerm)
+	assert.NoError(t, err)
+	assert.NoError(t, checkBasicFunc(otherClient))
+	assert.Error(t, checkBasicFunc(client))
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+	err = dataprovider.Close()
+	assert.NoError(t, err)
+	err = config.LoadConfig(configDir, "")
+	assert.NoError(t, err)
+	providerConf = config.GetProviderConf()
+	err = dataprovider.Initialize(providerConf, configDir, true)
+	assert.NoError(t, err)
+	err = os.Remove(checkPwdPath)
 	assert.NoError(t, err)
 }
 
@@ -1778,9 +2102,25 @@ func TestMaxTransfers(t *testing.T) {
 	testFileSize := int64(65535)
 	err = createTestFile(testFilePath, testFileSize)
 	assert.NoError(t, err)
-	err = uploadFileWithRawClient(testFilePath, testFileName, user.Username, defaultPassword,
-		false, testFileSize, client)
-	assert.Error(t, err)
+	// upload over 127.0.0.1 so it shares the per-host transfer budget with the
+	// SFTP client; with two active SFTP transfers this upload must be denied.
+	// The body is buffered: an *os.File held by the transport after the
+	// denied upload would block the source removal on Windows
+	uploadData, err := os.ReadFile(testFilePath)
+	assert.NoError(t, err)
+	uploadReq, err := http.NewRequest(http.MethodPut,
+		fmt.Sprintf("http://127.0.0.1:%d/%s", webDavServerPort, testFileName), struct{ io.Reader }{bytes.NewReader(uploadData)})
+	assert.NoError(t, err)
+	uploadReq.SetBasicAuth(user.Username, defaultPassword)
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	defer httpClient.CloseIdleConnections()
+	resp, err := httpClient.Do(uploadReq)
+	assert.NoError(t, err)
+	if assert.NotNil(t, resp) {
+		assert.NotEqual(t, http.StatusCreated, resp.StatusCode)
+		err = resp.Body.Close()
+		assert.NoError(t, err)
+	}
 
 	err = os.Remove(testFilePath)
 	assert.NoError(t, err)
@@ -1978,6 +2318,70 @@ func TestUploadErrors(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestUploadAbortAtomic(t *testing.T) {
+	oldUploadMode := common.Config.UploadMode
+	common.Config.UploadMode = 1
+	defer func() {
+		common.Config.UploadMode = oldUploadMode
+	}()
+
+	user, _, err := httpdtest.AddUser(getTestUser(), http.StatusCreated)
+	assert.NoError(t, err)
+
+	body := &abortingReader{data: make([]byte, 32*1024)}
+	req, err := http.NewRequest(http.MethodPut, fmt.Sprintf("http://%v/%v", webDavServerAddr, testFileName), body)
+	assert.NoError(t, err)
+	req.SetBasicAuth(user.Username, defaultPassword)
+	// declare more bytes than the body will deliver so the server sees a truncated body
+	req.ContentLength = 1024 * 1024
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	defer httpClient.CloseIdleConnections()
+	resp, err := httpClient.Do(req)
+	if err == nil {
+		assert.NotEqual(t, http.StatusCreated, resp.StatusCode)
+		resp.Body.Close()
+	}
+
+	// the truncated upload must not be finalized
+	client := getWebDavClient(user, false, nil)
+	_, err = client.Stat(testFileName)
+	assert.Error(t, err)
+	// no orphan atomic temp file must be left behind. The server removes
+	// it when the failed transfer closes, which can complete after the
+	// client sees the aborted request
+	assert.Eventually(t, func() bool {
+		entries, err := os.ReadDir(user.GetHomeDir())
+		if err != nil {
+			return false
+		}
+		for _, entry := range entries {
+			if strings.Contains(entry.Name(), ".sftpgo-upload.") {
+				return false
+			}
+		}
+		return true
+	}, 2*time.Second, 100*time.Millisecond)
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
+type abortingReader struct {
+	data []byte
+	sent bool
+}
+
+func (r *abortingReader) Read(p []byte) (int, error) {
+	if !r.sent {
+		r.sent = true
+		n := copy(p, r.data)
+		return n, nil
+	}
+	return 0, errors.New("simulated client abort")
+}
+
 func TestDeniedLoginMethod(t *testing.T) {
 	u := getTestUser()
 	u.Filters.DeniedLoginMethods = []string{dataprovider.LoginMethodPassword}
@@ -2018,6 +2422,172 @@ func TestDeniedProtocols(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestAtomicUploadOverwrite(t *testing.T) {
+	oldUploadMode := common.Config.UploadMode
+	defer func() { common.Config.UploadMode = oldUploadMode }()
+
+	original := make([]byte, 2000)
+	_, err := rand.Read(original)
+	require.NoError(t, err)
+	newContent := make([]byte, 3000)
+	_, err = rand.Read(newContent)
+	require.NoError(t, err)
+	u := getTestUser()
+	u.QuotaSize = 4000
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	require.NoError(t, err)
+	filePath := filepath.Join(user.GetHomeDir(), testFileName)
+	hardLink := filepath.Join(homeBasePath, "atomic_hardlink")
+
+	for _, uploadMode := range []int{common.UploadModeAtomic, common.UploadModeAtomicWithResume} {
+		common.Config.UploadMode = uploadMode
+		client := getWebDavClient(user, false, nil)
+		require.NoError(t, client.Write(testFileName, original, os.ModePerm))
+		require.NoError(t, os.Link(filePath, hardLink))
+		pr, pw := io.Pipe()
+		written := make(chan struct{})
+		go func() {
+			_, err := pw.Write(newContent[:1000])
+			assert.NoError(t, err)
+			close(written)
+			_, _ = pw.Write(newContent)
+			_, _ = pw.Write(newContent)
+			pw.Close()
+		}()
+		storErr := make(chan error, 1)
+		go func() {
+			storErr <- client.WriteStream(testFileName, pr, os.ModePerm)
+		}()
+		<-written
+		content, err := os.ReadFile(filePath)
+		assert.NoError(t, err)
+		assert.Equal(t, original, content)
+		assert.Error(t, <-storErr)
+		pr.Close()
+		content, err = os.ReadFile(filePath)
+		assert.NoError(t, err)
+		assert.Equal(t, original, content)
+		assert.Eventually(t, func() bool {
+			user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+			return err == nil && user.UsedQuotaSize == int64(len(original)) && user.UsedQuotaFiles == 1
+		}, 2*time.Second, 50*time.Millisecond)
+		entries, err := os.ReadDir(user.GetHomeDir())
+		assert.NoError(t, err)
+		assert.Len(t, entries, 1)
+
+		require.NoError(t, client.Write(testFileName, newContent, os.ModePerm))
+		content, err = os.ReadFile(filePath)
+		assert.NoError(t, err)
+		assert.Equal(t, newContent, content)
+		content, err = os.ReadFile(hardLink)
+		assert.NoError(t, err)
+		assert.Equal(t, original, content)
+		assert.Eventually(t, func() bool {
+			user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+			return err == nil && user.UsedQuotaSize == int64(len(newContent)) && user.UsedQuotaFiles == 1
+		}, 2*time.Second, 50*time.Millisecond)
+		assert.NoError(t, client.Remove(testFileName))
+		assert.NoError(t, os.Remove(hardLink))
+	}
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	assert.NoError(t, os.RemoveAll(user.GetHomeDir()))
+}
+
+func TestUploadQuotaMatchesDiskUsage(t *testing.T) {
+	oldUploadMode := common.Config.UploadMode
+	defer func() { common.Config.UploadMode = oldUploadMode }()
+
+	data := func(size int) []byte {
+		b := make([]byte, size)
+		_, err := rand.Read(b)
+		require.NoError(t, err)
+		return b
+	}
+	getDiskUsage := func(root string) (int64, int) {
+		var size int64
+		var files int
+		err := filepath.Walk(root, func(_ string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			if info.Mode().IsRegular() {
+				size += info.Size()
+				files++
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		return size, files
+	}
+	upload := func(t *testing.T, client *gowebdav.Client, name string, content []byte) {
+		require.NoError(t, client.Write(name, content, os.ModePerm))
+	}
+
+	testCases := []struct {
+		name  string
+		sizes []int
+	}{
+		{"new file", []int{65535}},
+		{"empty file", []int{0}},
+		{"overwrite with a smaller file", []int{10000, 100}},
+		{"overwrite with a larger file", []int{100, 10000}},
+	}
+
+	for _, uploadMode := range []int{common.UploadModeStandard, common.UploadModeAtomic, common.UploadModeAtomicWithResume} {
+		common.Config.UploadMode = uploadMode
+		for _, quota := range []struct {
+			size  int64
+			files int
+			crypt bool
+		}{
+			{size: 100 * 1024 * 1024},
+			{files: 1000},
+			{size: 100 * 1024 * 1024, crypt: true},
+		} {
+			u := getTestUser()
+			if quota.crypt {
+				u.FsConfig.Provider = sdk.CryptedFilesystemProvider
+				u.FsConfig.CryptConfig.Passphrase = kms.NewPlainSecret("testPassphrase")
+			}
+			u.QuotaSize = quota.size
+			u.QuotaFiles = quota.files
+			user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+			require.NoError(t, err)
+			client := getWebDavClient(user, false, nil)
+			for idx, tc := range testCases {
+				desc := fmt.Sprintf("upload mode %d, quota size %d, files %d, crypt %t, case %q", uploadMode,
+					quota.size, quota.files, quota.crypt, tc.name)
+				// each case starts from a quota usage matching the disk
+				_, err = httpdtest.StartQuotaScan(user, http.StatusAccepted)
+				require.NoError(t, err)
+				assert.Eventually(t, func() bool {
+					scans, _, err := httpdtest.GetQuotaScans(http.StatusOK)
+					return err == nil && len(scans) == 0
+				}, 2*time.Second, 50*time.Millisecond)
+				name := fmt.Sprintf("file%d.dat", idx)
+				for _, size := range tc.sizes {
+					upload(t, client, name, data(size))
+				}
+				diskSize, diskFiles := getDiskUsage(user.GetHomeDir())
+				assert.Eventually(t, func() bool {
+					user, _, err = httpdtest.GetUserByUsername(user.Username, http.StatusOK)
+					return err == nil && user.UsedQuotaSize == diskSize && user.UsedQuotaFiles == diskFiles
+				}, 2*time.Second, 50*time.Millisecond, desc)
+				if user.UsedQuotaSize != diskSize || user.UsedQuotaFiles != diskFiles {
+					t.Logf("%s: quota size %d files %d, disk size %d files %d", desc, user.UsedQuotaSize,
+						user.UsedQuotaFiles, diskSize, diskFiles)
+				}
+			}
+			_, err = httpdtest.RemoveUser(user, http.StatusOK)
+			assert.NoError(t, err)
+			err = os.RemoveAll(user.GetHomeDir())
+			assert.NoError(t, err)
+		}
+	}
+}
+
 func TestQuotaLimits(t *testing.T) {
 	u := getTestUser()
 	u.QuotaFiles = 1
@@ -2044,7 +2614,7 @@ func TestQuotaLimits(t *testing.T) {
 		assert.NoError(t, err)
 		client := getWebDavClient(user, false, nil)
 		// test quota files
-		err = uploadFileWithRawClient(testFilePath, testFileName+".quota", user.Username, defaultPassword, false, //nolint:goconst
+		err = uploadFileWithRawClient(testFilePath, testFileName+".quota", user.Username, defaultPassword, false,
 			testFileSize, client)
 		if !assert.NoError(t, err, "username: %v", user.Username) {
 			info, err := os.Stat(testFilePath)
@@ -2104,9 +2674,9 @@ func TestQuotaLimits(t *testing.T) {
 		err = os.Remove(testFilePath2)
 		assert.NoError(t, err)
 		if user.Username == defaultUsername {
-			err = os.RemoveAll(user.GetHomeDir())
-			assert.NoError(t, err)
 			_, err = httpdtest.RemoveUser(user, http.StatusOK)
+			assert.NoError(t, err)
+			err = os.RemoveAll(user.GetHomeDir())
 			assert.NoError(t, err)
 			user.Password = defaultPassword
 			user.ID = 0
@@ -2206,9 +2776,9 @@ func TestUploadMaxSize(t *testing.T) {
 		err = os.Remove(testFilePath1)
 		assert.NoError(t, err)
 		if user.Username == defaultUsername {
-			err = os.RemoveAll(user.GetHomeDir())
-			assert.NoError(t, err)
 			_, err = httpdtest.RemoveUser(user, http.StatusOK)
+			assert.NoError(t, err)
+			err = os.RemoveAll(user.GetHomeDir())
 			assert.NoError(t, err)
 			user.Filters.MaxUploadFileSize = 65536000
 			user.Password = defaultPassword
@@ -2246,13 +2816,11 @@ func TestClientClose(t *testing.T) {
 		assert.NoError(t, checkBasicFunc(client))
 
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
+		wg.Go(func() {
 			err = uploadFileWithRawClient(testFilePath, testFileName, user.Username, defaultPassword,
 				true, testFileSize, client)
 			assert.Error(t, err)
-			wg.Done()
-		}()
+		})
 
 		assert.Eventually(t, func() bool {
 			for _, stat := range common.Connections.GetStats("") {
@@ -2282,12 +2850,10 @@ func TestClientClose(t *testing.T) {
 		assert.NoError(t, err)
 		localDownloadPath := filepath.Join(homeBasePath, testDLFileName)
 
-		wg.Add(1)
-		go func() {
+		wg.Go(func() {
 			err = downloadFile(testFileName, localDownloadPath, testFileSize, client)
 			assert.Error(t, err)
-			wg.Done()
-		}()
+		})
 
 		assert.Eventually(t, func() bool {
 			for _, stat := range common.Connections.GetStats("") {
@@ -2497,6 +3063,14 @@ func TestBytesRangeRequests(t *testing.T) {
 		assert.NoError(t, err)
 		_, err = httpdtest.RemoveUser(user, http.StatusOK)
 		assert.NoError(t, err)
+		// close the cached SFTP connection to the local user too, it keeps
+		// the shared home dir root open and on Windows an open root prevents
+		// the home dir removal
+		for _, stat := range common.Connections.GetStats("") {
+			common.Connections.Close(stat.ConnectionID, "")
+		}
+		assert.Eventually(t, func() bool { return len(common.Connections.GetStats("")) == 0 },
+			2*time.Second, 100*time.Millisecond)
 		err = os.RemoveAll(user.GetHomeDir())
 		assert.NoError(t, err)
 	}
@@ -2519,15 +3093,31 @@ func TestContentTypeGET(t *testing.T) {
 		true, testFileSize, client)
 	assert.NoError(t, err)
 	remotePath := fmt.Sprintf("http://%v/%v", webDavServerAddr, testFileName+".sftpgo")
-	req, err := http.NewRequest(http.MethodGet, remotePath, nil)
+	httpClient := httpclient.GetHTTPClient()
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost} {
+		req, err := http.NewRequest(method, remotePath, nil)
+		if assert.NoError(t, err) {
+			req.SetBasicAuth(user.Username, defaultPassword)
+			resp, err := httpClient.Do(req)
+			if assert.NoError(t, err) {
+				assert.Equal(t, http.StatusOK, resp.StatusCode)
+				assert.Equal(t, "application/sftpgo", resp.Header.Get("Content-Type"))
+				assert.Equal(t, "attachment", resp.Header.Get("Content-Disposition"))
+				assert.Equal(t, "nosniff", resp.Header.Get("X-Content-Type-Options"))
+				assert.Equal(t, "sandbox", resp.Header.Get("Content-Security-Policy"))
+				resp.Body.Close()
+			}
+		}
+	}
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://%v/", webDavServerAddr), nil)
 	if assert.NoError(t, err) {
-		httpClient := httpclient.GetHTTPClient()
 		req.SetBasicAuth(user.Username, defaultPassword)
 		resp, err := httpClient.Do(req)
 		if assert.NoError(t, err) {
-			defer resp.Body.Close()
 			assert.Equal(t, http.StatusOK, resp.StatusCode)
-			assert.Equal(t, "application/sftpgo", resp.Header.Get("Content-Type"))
+			assert.Empty(t, resp.Header.Get("Content-Disposition"))
+			assert.Empty(t, resp.Header.Get("Content-Security-Policy"))
+			resp.Body.Close()
 		}
 	}
 
@@ -2550,8 +3140,8 @@ func TestHEAD(t *testing.T) {
 		req.SetBasicAuth(u.Username, u.Password)
 		resp, err := httpClient.Do(req)
 		if assert.NoError(t, err) {
-			assert.Equal(t, http.StatusMultiStatus, resp.StatusCode)
-			assert.Equal(t, "text/xml; charset=utf-8", resp.Header.Get("Content-Type"))
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, "text/plain; charset=utf-8", resp.Header.Get("Content-Type"))
 			resp.Body.Close()
 		}
 	}
@@ -2562,7 +3152,48 @@ func TestHEAD(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestGETAsPROPFIND(t *testing.T) {
+func TestGETCollectionConcurrentStats(t *testing.T) {
+	u := getTestUser()
+	user, _, err := httpdtest.AddUser(u, http.StatusCreated)
+	assert.NoError(t, err)
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				common.Connections.GetStats("")
+			}
+		}
+	})
+	rootPath := fmt.Sprintf("http://%v/", webDavServerAddr)
+	httpClient := httpclient.GetHTTPClient()
+	for range 50 {
+		req, err := http.NewRequest(http.MethodGet, rootPath, nil)
+		require.NoError(t, err)
+		req.SetBasicAuth(u.Username, u.Password)
+		for i := range 200 {
+			req.Header.Set(fmt.Sprintf("X-Padding-%d", i), "a")
+		}
+		resp, err := httpClient.Do(req)
+		if assert.NoError(t, err) {
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			resp.Body.Close()
+		}
+	}
+	close(done)
+	wg.Wait()
+
+	_, err = httpdtest.RemoveUser(user, http.StatusOK)
+	assert.NoError(t, err)
+	err = os.RemoveAll(user.GetHomeDir())
+	assert.NoError(t, err)
+}
+
+func TestGETCollection(t *testing.T) {
 	u := getTestUser()
 	subDir1 := "/sub1"
 	u.Permissions[subDir1] = []string{dataprovider.PermUpload, dataprovider.PermCreateDirs}
@@ -2575,7 +3206,11 @@ func TestGETAsPROPFIND(t *testing.T) {
 		req.SetBasicAuth(u.Username, u.Password)
 		resp, err := httpClient.Do(req)
 		if assert.NoError(t, err) {
-			assert.Equal(t, http.StatusMultiStatus, resp.StatusCode)
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, "text/plain; charset=utf-8", resp.Header.Get("Content-Type"))
+			respBody, err := io.ReadAll(resp.Body)
+			assert.NoError(t, err)
+			assert.Equal(t, "OK\r\n", string(respBody))
 			resp.Body.Close()
 		}
 	}
@@ -2588,9 +3223,7 @@ func TestGETAsPROPFIND(t *testing.T) {
 		req.SetBasicAuth(u.Username, u.Password)
 		resp, err := httpClient.Do(req)
 		if assert.NoError(t, err) {
-			// before the performance patch we have a 500 here, now we have 207 but an empty list
-			//assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
-			assert.Equal(t, http.StatusMultiStatus, resp.StatusCode)
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
 			resp.Body.Close()
 		}
 	}
@@ -2601,7 +3234,7 @@ func TestGETAsPROPFIND(t *testing.T) {
 		req.SetBasicAuth(u.Username, u.Password)
 		resp, err := httpClient.Do(req)
 		if assert.NoError(t, err) {
-			// here the stat will fail, so the request will not be changed in propfind
+			// here the stat will fail, so the request is handled by the WebDAV handler
 			assert.Equal(t, http.StatusForbidden, resp.StatusCode)
 			resp.Body.Close()
 		}
@@ -2619,7 +3252,7 @@ func TestGETAsPROPFIND(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, files, 1)
 	// PROPFIND with infinity depth is forbidden
-	req, err = http.NewRequest(http.MethodGet, rootPath, nil)
+	req, err = http.NewRequest("PROPFIND", rootPath, nil)
 	if assert.NoError(t, err) {
 		req.SetBasicAuth(u.Username, u.Password)
 		req.Header.Set("Depth", "infinity")
@@ -2842,7 +3475,7 @@ func TestMiscCommands(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, 6, user.UsedQuotaFiles)
 		assert.Equal(t, 6*testFileSize, user.UsedQuotaSize)
-		err = client.Copy(dir, dir+"_copy1", false) //nolint:goconst
+		err = client.Copy(dir, dir+"_copy1", false)
 		assert.NoError(t, err)
 		err = client.Copy(dir+"_copy", dir+"_copy1", false)
 		assert.Error(t, err)
@@ -2870,9 +3503,9 @@ func TestMiscCommands(t *testing.T) {
 		err = os.Remove(testFilePath)
 		assert.NoError(t, err)
 		if user.Username == defaultUsername {
-			err = os.RemoveAll(user.GetHomeDir())
-			assert.NoError(t, err)
 			_, err = httpdtest.RemoveUser(user, http.StatusOK)
+			assert.NoError(t, err)
+			err = os.RemoveAll(user.GetHomeDir())
 			assert.NoError(t, err)
 			user.Password = defaultPassword
 			user.ID = 0
@@ -3413,6 +4046,12 @@ func TestNestedVirtualFolders(t *testing.T) {
 	assert.Equal(t, int32(0), common.Connections.GetTotalTransfers())
 }
 
+func getCheckPwdScriptsContents(status int) []byte {
+	content := []byte("#!/bin/sh\n\n")
+	content = append(content, fmt.Appendf(nil, "echo '{\"status\":%v}'\n", status)...)
+	return content
+}
+
 func checkBasicFunc(client *gowebdav.Client) error {
 	err := client.Connect()
 	if err != nil {
@@ -3436,11 +4075,16 @@ func checkFileSize(remoteDestPath string, expectedSize int64, client *gowebdav.C
 func uploadFileWithRawClient(localSourcePath string, remoteDestPath string, username, password string,
 	useTLS bool, expectedSize int64, client *gowebdav.Client, headers ...dataprovider.KeyValue,
 ) error {
-	srcFile, err := os.Open(localSourcePath)
+	// buffer the payload: the transport closes the request body
+	// asynchronously after an aborted upload, and an *os.File handle
+	// still held there makes the source file undeletable on Windows.
+	// The anonymous wrapper hides the reader's length so the request
+	// stays chunked like a file body.
+	data, err := os.ReadFile(localSourcePath)
 	if err != nil {
 		return err
 	}
-	defer srcFile.Close()
+	srcFile := struct{ io.Reader }{bytes.NewReader(data)}
 
 	var tlsConfig *tls.Config
 	rootPath := fmt.Sprintf("http://%v/", webDavServerAddr)
@@ -3705,12 +4349,12 @@ func getEncryptedFileSize(size int64) (int64, error) {
 func getExtAuthScriptContent(user dataprovider.User, password string) []byte {
 	extAuthContent := []byte("#!/bin/sh\n\n")
 	if password != "" {
-		extAuthContent = append(extAuthContent, []byte(fmt.Sprintf("if test \"$SFTPGO_AUTHD_USERNAME\" = \"%s\" -a \"$SFTPGO_AUTHD_PASSWORD\" = \"%s\"; then\n", user.Username, password))...)
+		extAuthContent = append(extAuthContent, fmt.Appendf(nil, "if test \"$SFTPGO_AUTHD_USERNAME\" = \"%s\" -a \"$SFTPGO_AUTHD_PASSWORD\" = \"%s\"; then\n", user.Username, password)...)
 	} else {
-		extAuthContent = append(extAuthContent, []byte(fmt.Sprintf("if test \"$SFTPGO_AUTHD_USERNAME\" = \"%s\"; then\n", user.Username))...)
+		extAuthContent = append(extAuthContent, fmt.Appendf(nil, "if test \"$SFTPGO_AUTHD_USERNAME\" = \"%s\"; then\n", user.Username)...)
 	}
 	u, _ := json.Marshal(user)
-	extAuthContent = append(extAuthContent, []byte(fmt.Sprintf("echo '%s'\n", string(u)))...)
+	extAuthContent = append(extAuthContent, fmt.Appendf(nil, "echo '%s'\n", string(u))...)
 	extAuthContent = append(extAuthContent, []byte("else\n")...)
 	extAuthContent = append(extAuthContent, []byte("echo '{\"username\":\"\"}'\n")...)
 	extAuthContent = append(extAuthContent, []byte("fi\n")...)
@@ -3725,14 +4369,14 @@ func getPreLoginScriptContent(user dataprovider.User, nonJSONResponse bool) []by
 	}
 	if len(user.Username) > 0 {
 		u, _ := json.Marshal(user)
-		content = append(content, []byte(fmt.Sprintf("echo '%v'\n", string(u)))...)
+		content = append(content, fmt.Appendf(nil, "echo '%v'\n", string(u))...)
 	}
 	return content
 }
 
 func getExitCodeScriptContent(exitCode int) []byte {
 	content := []byte("#!/bin/sh\n\n")
-	content = append(content, []byte(fmt.Sprintf("exit %v", exitCode))...)
+	content = append(content, fmt.Appendf(nil, "exit %v", exitCode)...)
 	return content
 }
 
